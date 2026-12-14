@@ -8,6 +8,7 @@ import type {
   LLMProvider,
 } from './types.js';
 import { generateId } from './ulid.js';
+import { assertEmbedding } from './embedding.js';
 import { insertFTSSemantic, insertFTSProcedure } from './fts.js';
 import { buildPrincipleExtractionPrompt } from './prompts.js';
 import { safeJsonParse } from './utils.js';
@@ -184,6 +185,7 @@ async function buildPreparedCluster(
   consolidationModel: string | null,
 ): Promise<PreparedCluster> {
   const vector = await embeddingProvider.embed(principle.content);
+  assertEmbedding(vector, embeddingProvider.dimensions);
   return {
     principle,
     clusterIds: cluster.map(ep => ep.id),

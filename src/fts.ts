@@ -37,7 +37,7 @@ export function insertFTSEpisode(
   tags?: string | string[] | null,
 ): void {
   const tagsText = tags ? (Array.isArray(tags) ? tags.join(' ') : tags) : '';
-  db.prepare('INSERT OR REPLACE INTO fts_episodes(id, content, tags) VALUES (?, ?, ?)').run(
+  db.prepare('INSERT INTO fts_episodes(id, content, tags) VALUES (?, ?, ?)').run(
     id,
     content,
     tagsText,
@@ -45,11 +45,11 @@ export function insertFTSEpisode(
 }
 
 export function insertFTSSemantic(db: Database, id: string, content: string): void {
-  db.prepare('INSERT OR REPLACE INTO fts_semantics(id, content) VALUES (?, ?)').run(id, content);
+  db.prepare('INSERT INTO fts_semantics(id, content) VALUES (?, ?)').run(id, content);
 }
 
 export function insertFTSProcedure(db: Database, id: string, content: string): void {
-  db.prepare('INSERT OR REPLACE INTO fts_procedures(id, content) VALUES (?, ?)').run(id, content);
+  db.prepare('INSERT INTO fts_procedures(id, content) VALUES (?, ?)').run(id, content);
 }
 
 export function deleteFTSEpisode(db: Database, id: string): void {
@@ -141,46 +141,27 @@ export function searchFTSProcedures(
     .all(...params) as FTSMatch[];
 }
 
-interface EpisodeRow {
-  id: string;
-  content: string;
-  tags: string | null;
-}
-
-interface ContentRow {
-  id: string;
-  content: string;
-}
-
-/**
- * Backfill FTS tables from existing data.
- */
+/** Rebuild all three indexes in one transaction, including on a migration retry. */
 export function backfillFTS(db: Database): void {
-  const episodes = db.prepare('SELECT id, content, tags FROM episodes').all() as EpisodeRow[];
-  const insert = db.prepare(
-    'INSERT OR IGNORE INTO fts_episodes(id, content, tags) VALUES (?, ?, ?)',
-  );
-  for (const ep of episodes) {
-    const parsed: unknown = ep.tags
-      ? typeof ep.tags === 'string'
-        ? JSON.parse(ep.tags)
-        : ep.tags
-      : [];
-    const tagsText = Array.isArray(parsed) ? (parsed as string[]).join(' ') : '';
-    insert.run(ep.id, ep.content, tagsText);
-  }
-
-  const semantics = db.prepare('SELECT id, content FROM semantics').all() as ContentRow[];
-  const insertSem = db.prepare('INSERT OR IGNORE INTO fts_semantics(id, content) VALUES (?, ?)');
-  for (const sem of semantics) {
-    insertSem.run(sem.id, sem.content);
-  }
-
-  const procedures = db.prepare('SELECT id, content FROM procedures').all() as ContentRow[];
-  const insertProc = db.prepare('INSERT OR IGNORE INTO fts_procedures(id, content) VALUES (?, ?)');
-  for (const proc of procedures) {
-    insertProc.run(proc.id, proc.content);
-  }
+  // FTS5 only enforces uniqueness on rowid. The unindexed memory id cannot
+  // prevent duplicate hits with INSERT OR IGNORE.
+  db.transaction(() => {
+    db.exec(`
+      DELETE FROM fts_episodes;
+      INSERT INTO fts_episodes(id, content, tags)
+        SELECT id, content,
+          CASE WHEN json_valid(tags) THEN
+            CASE WHEN json_type(tags) = 'array'
+              THEN coalesce((SELECT group_concat(value, ' ') FROM json_each(episodes.tags)), '')
+              ELSE '' END
+          ELSE '' END
+        FROM episodes;
+      DELETE FROM fts_semantics;
+      INSERT INTO fts_semantics(id, content) SELECT id, content FROM semantics;
+      DELETE FROM fts_procedures;
+      INSERT INTO fts_procedures(id, content) SELECT id, content FROM procedures;
+    `);
+  }).immediate();
 }
 
 /**

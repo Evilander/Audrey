@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Audrey } from '../dist/src/index.js';
+import { backfillFTS } from '../dist/src/fts.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,6 +54,16 @@ describe('FTS5 full-text search', () => {
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'fts_%'")
       .all();
     expect(tables.map(t => t.name)).toContain('fts_episodes');
+  });
+
+  it('rebuilds without duplicating results and preserves tag-only matches', () => {
+    const { db } = audrey;
+    backfillFTS(db);
+    backfillFTS(db);
+    const matches = db.prepare('SELECT id FROM fts_episodes WHERE fts_episodes MATCH ?');
+    expect(matches.all('stripe')).toHaveLength(2);
+    expect(matches.all('tags:performance')).toHaveLength(1);
+    expect(db.prepare('SELECT COUNT(*) AS total FROM fts_episodes').get().total).toBe(5);
   });
 
   it('keyword search finds exact terms that vector might miss', async () => {

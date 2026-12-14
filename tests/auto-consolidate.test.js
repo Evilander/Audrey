@@ -17,6 +17,8 @@ describe('auto-consolidation', () => {
 
   afterEach(() => {
     audrey.close();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true });
   });
 
@@ -73,6 +75,38 @@ describe('auto-consolidation', () => {
 
   it('throws if interval is too small', () => {
     expect(() => audrey.startAutoConsolidate(500)).toThrow();
+  });
+
+  it.each([NaN, Infinity, 2 ** 31])(
+    'rejects an interval that would fire every millisecond (%s)',
+    interval => {
+      expect(() => audrey.startAutoConsolidate(interval)).toThrow(/interval/);
+    },
+  );
+
+  it('skips overlapping ticks and waits for the in-flight run on shutdown', async () => {
+    vi.useFakeTimers();
+    const gate = Promise.withResolvers();
+    const run = vi.spyOn(audrey, 'consolidate').mockReturnValue(gate.promise);
+    audrey.startAutoConsolidate(1000);
+    await vi.advanceTimersByTimeAsync(3000);
+    const close = audrey.closeAsync();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(audrey.db.open).toBe(true);
+    gate.resolve({});
+    await close;
+    expect(audrey.db.open).toBe(false);
+  });
+
+  it('reports provider failures without an error listener and retries on the next tick', async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const run = vi.spyOn(audrey, 'consolidate').mockRejectedValueOnce(new Error('offline'));
+    audrey.startAutoConsolidate(1000);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('offline'));
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it('throws if already running', () => {

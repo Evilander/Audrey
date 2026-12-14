@@ -4,6 +4,59 @@ import { join } from 'node:path';
 import type { EmbeddingConfig, EmbeddingProvider } from './types.js';
 import { describeHttpError, requireApiKey } from './utils.js';
 
+/** Check the Float32 representation SQLite will use for cosine distance. */
+export function assertEmbedding(vector: number[], dimensions: number): void {
+  if ((!Array.isArray(vector) && !ArrayBuffer.isView(vector)) || vector.length !== dimensions) {
+    throw new Error(`Invalid embedding vector: expected ${dimensions} dimensions`);
+  }
+  let nonzero = false;
+  for (const value of vector) {
+    if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
+      throw new Error('Invalid embedding vector: expected finite Float32 values');
+    }
+    if (Math.fround(value) !== 0) nonzero = true;
+  }
+  if (!nonzero)
+    throw new Error('Invalid embedding vector: cosine distance requires a nonzero vector');
+}
+
+export async function embedBatchChecked(
+  provider: EmbeddingProvider,
+  texts: string[],
+): Promise<number[][]> {
+  const vectors = await provider.embedBatch(texts);
+  if (!Array.isArray(vectors) || vectors.length !== texts.length) {
+    throw new Error(
+      `embedBatch returned ${vectors?.length ?? 0} vectors for ${texts.length} inputs`,
+    );
+  }
+  for (const vector of vectors) assertEmbedding(vector, provider.dimensions);
+  return vectors;
+}
+
+/** Validate each provider response before appending it, so a short batch cannot shift later rows. */
+export async function embedRows(
+  provider: EmbeddingProvider,
+  rows: readonly { content: string }[],
+  label: string,
+): Promise<number[][]> {
+  const batchSize = 256;
+  const vectors: number[][] = [];
+  for (let offset = 0; offset < rows.length; offset += batchSize) {
+    const texts = rows.slice(offset, offset + batchSize).map(row => row.content);
+    try {
+      vectors.push(...(await embedBatchChecked(provider, texts)));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `${label}: embedBatch failed (rows ${offset}-${offset + texts.length - 1}): ${message}`,
+        { cause: error },
+      );
+    }
+  }
+  return vectors;
+}
+
 export class MockEmbeddingProvider implements EmbeddingProvider {
   dimensions: number;
   modelName: string;
@@ -58,7 +111,9 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     this.model = model ?? 'text-embedding-3-small';
     this.dimensions = dimensions ?? 1536;
     this.timeout = timeout ?? 30000;
-    this.batchSize = Math.max(1, Math.floor(batchSize ?? 256));
+    this.batchSize = batchSize ?? 256;
+    if (!Number.isSafeInteger(this.batchSize) || this.batchSize < 1)
+      throw new RangeError('OpenAI embedding batchSize must be a positive integer.');
     this.modelName = this.model;
     this.modelVersion = 'latest';
   }
@@ -109,7 +164,9 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
         });
         if (!response.ok)
           throw new Error(`OpenAI embedding failed: ${await describeHttpError(response)}`);
-        const data = (await response.json()) as { data?: { embedding?: number[] }[] };
+        const data = (await response.json()) as {
+          data?: { embedding?: number[]; index?: number }[];
+        };
         if (!Array.isArray(data.data) || data.data.length === 0) {
           throw new Error('OpenAI embedBatch response contained no embeddings');
         }
@@ -118,13 +175,28 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
             `OpenAI embedBatch returned ${data.data.length} embeddings for ${chunk.length} inputs at offset ${offset}`,
           );
         }
-        for (let i = 0; i < data.data.length; i++) {
-          const emb = data.data[i]?.embedding;
+        const indexed = data.data.some(row => row?.index !== undefined);
+        const ordered = new Array<number[]>(chunk.length);
+        for (const [i, row] of data.data.entries()) {
+          const index = indexed ? row?.index : i;
+          if (
+            index === undefined ||
+            !Number.isInteger(index) ||
+            index < 0 ||
+            index >= chunk.length ||
+            ordered[index]
+          ) {
+            throw new Error(
+              `OpenAI embedBatch returned an invalid or duplicate index at offset ${offset + i}`,
+            );
+          }
+          const emb = row?.embedding;
           if (!Array.isArray(emb)) {
             throw new Error(`OpenAI embedBatch response missing embedding at index ${offset + i}`);
           }
-          out.push(emb);
+          ordered[index] = emb;
         }
+        out.push(...ordered);
       } finally {
         clearTimeout(timer);
       }
@@ -246,7 +318,12 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
     for (let i = 0; i < texts.length; i += this.batchSize) {
       const chunk = texts.slice(i, i + this.batchSize);
       const output = await this._pipeline!(chunk, { pooling: 'mean', normalize: true });
-      results.push(...output.tolist());
+      const vectors = output.tolist();
+      if (vectors.length !== chunk.length)
+        throw new Error(
+          `Local embedBatch returned ${vectors.length} embeddings for ${chunk.length} inputs`,
+        );
+      results.push(...vectors);
     }
     return results;
   }
@@ -330,6 +407,11 @@ export class GeminiEmbeddingProvider implements EmbeddingProvider {
         if (!response.ok)
           throw new Error(`Gemini batch embedding failed: ${await describeHttpError(response)}`);
         const data = (await response.json()) as { embeddings: { values: number[] }[] };
+        if (!Array.isArray(data.embeddings) || data.embeddings.length !== chunk.length) {
+          throw new Error(
+            `Gemini embedBatch returned ${data.embeddings?.length ?? 0} embeddings for ${chunk.length} inputs`,
+          );
+        }
         results.push(...data.embeddings.map(e => e.values));
       } finally {
         clearTimeout(timer);

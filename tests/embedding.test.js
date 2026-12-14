@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import {
   createEmbeddingProvider,
   MockEmbeddingProvider,
@@ -6,6 +6,10 @@ import {
   LocalEmbeddingProvider,
   GeminiEmbeddingProvider,
 } from '../dist/src/embedding.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const RUN_LOCAL_EMBEDDING_INTEGRATION = process.env.AUDREY_RUN_LOCAL_EMBEDDING_TESTS === '1';
 const describeLocalEmbeddingIntegration = RUN_LOCAL_EMBEDDING_INTEGRATION
@@ -125,13 +129,17 @@ describe('OpenAIEmbeddingProvider timeout', () => {
   });
 
   it('aborts fetch after timeout', async () => {
-    global.fetch = vi.fn().mockImplementation(
-      (_url, opts) =>
-        new Promise((resolve, reject) => {
-          const onAbort = () => reject(new DOMException('The operation was aborted', 'AbortError'));
-          if (opts?.signal?.aborted) return onAbort();
-          opts?.signal?.addEventListener('abort', onAbort);
-        }),
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(
+        (_url, opts) =>
+          new Promise((resolve, reject) => {
+            const onAbort = () =>
+              reject(new DOMException('The operation was aborted', 'AbortError'));
+            if (opts?.signal?.aborted) return onAbort();
+            opts?.signal?.addEventListener('abort', onAbort);
+          }),
+      ),
     );
 
     const emb = new OpenAIEmbeddingProvider({ apiKey: 'test-key', timeout: 50 });
@@ -140,18 +148,62 @@ describe('OpenAIEmbeddingProvider timeout', () => {
 });
 
 describe('OpenAIEmbeddingProvider.embedBatch', () => {
+  it('uses response indexes to restore input order within each chunk', async () => {
+    const provider = new OpenAIEmbeddingProvider({
+      apiKey: 'test-key',
+      dimensions: 2,
+      batchSize: 2,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, { body }) => ({
+        ok: true,
+        json: async () => ({
+          data: JSON.parse(body)
+            .input.map((text, index) => ({ index, embedding: [text.length, 1] }))
+            .reverse(),
+        }),
+      })),
+    );
+    expect(await provider.embedBatch(['a', 'bb', 'ccc', 'dddd'])).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [4, 1],
+    ]);
+  });
+
+  it.each([
+    [0, 0],
+    [0, 2],
+    [1, undefined],
+    [0, -1],
+  ])('rejects ambiguous response indexes %s and %s', async (first, second) => {
+    const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key', dimensions: 2 });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ data: [first, second].map(index => ({ index, embedding: [1, 2] })) }),
+      })),
+    );
+    await expect(provider.embedBatch(['first', 'second'])).rejects.toThrow(/index/);
+  });
+
   it('sends batch request and returns array of embeddings', async () => {
     const mockEmbeddings = [
       [0.1, 0.2, 0.3],
       [0.4, 0.5, 0.6],
     ];
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        data: mockEmbeddings.map((embedding, i) => ({ embedding, index: i })),
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          data: mockEmbeddings.map((embedding, i) => ({ embedding, index: i })),
+        }),
       }),
-    });
+    );
 
     const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key', dimensions: 3 });
     const results = await provider.embedBatch(['hello', 'world']);
@@ -164,87 +216,69 @@ describe('OpenAIEmbeddingProvider.embedBatch', () => {
     const body = JSON.parse(callArgs[1].body);
     expect(body.input).toEqual(['hello', 'world']);
     expect(body.model).toBe('text-embedding-3-small');
-
-    global.fetch = originalFetch;
   });
 
   it('chunks requests by batchSize and preserves result order', async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn().mockImplementation(async (_url, init) => {
-      const body = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({
-          data: body.input.map((text, i) => ({ embedding: [text.length, i] })),
-        }),
-      };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        return {
+          ok: true,
+          json: async () => ({
+            data: body.input.map((text, i) => ({ embedding: [text.length, i] })),
+          }),
+        };
+      }),
+    );
+
+    const provider = new OpenAIEmbeddingProvider({
+      apiKey: 'test-key',
+      dimensions: 2,
+      batchSize: 2,
     });
+    const results = await provider.embedBatch(['a', 'bb', 'ccc', 'dddd', 'eeeee']);
 
-    try {
-      const provider = new OpenAIEmbeddingProvider({
-        apiKey: 'test-key',
-        dimensions: 2,
-        batchSize: 2,
-      });
-      const results = await provider.embedBatch(['a', 'bb', 'ccc', 'dddd', 'eeeee']);
-
-      expect(results).toEqual([
-        [1, 0],
-        [2, 1],
-        [3, 0],
-        [4, 1],
-        [5, 0],
-      ]);
-      expect(global.fetch).toHaveBeenCalledTimes(3);
-      const requestSizes = global.fetch.mock.calls.map(
-        call => JSON.parse(call[1].body).input.length,
-      );
-      expect(requestSizes).toEqual([2, 2, 1]);
-    } finally {
-      global.fetch = originalFetch;
-    }
+    expect(results).toEqual([
+      [1, 0],
+      [2, 1],
+      [3, 0],
+      [4, 1],
+      [5, 0],
+    ]);
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+    const requestSizes = global.fetch.mock.calls.map(call => JSON.parse(call[1].body).input.length);
+    expect(requestSizes).toEqual([2, 2, 1]);
   });
 
   it('returns an empty list without calling OpenAI for an empty batch', async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn();
+    vi.stubGlobal('fetch', vi.fn());
 
-    try {
-      const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key' });
-      await expect(provider.embedBatch([])).resolves.toEqual([]);
-      expect(global.fetch).not.toHaveBeenCalled();
-    } finally {
-      global.fetch = originalFetch;
-    }
+    const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key' });
+    await expect(provider.embedBatch([])).resolves.toEqual([]);
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   it('throws on non-ok response', async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 429 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 429 }));
 
-    try {
-      const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key' });
-      await expect(provider.embedBatch(['hello'])).rejects.toThrow('OpenAI embedding failed: 429');
-    } finally {
-      global.fetch = originalFetch;
-    }
+    const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key' });
+    await expect(provider.embedBatch(['hello'])).rejects.toThrow('OpenAI embedding failed: 429');
   });
 
   it('throws when OpenAI returns fewer embeddings than requested', async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ data: [{ embedding: [0.1, 0.2, 0.3] }] }),
-    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: [{ embedding: [0.1, 0.2, 0.3] }] }),
+      }),
+    );
 
-    try {
-      const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key', dimensions: 3 });
-      await expect(provider.embedBatch(['hello', 'world'])).rejects.toThrow(
-        'OpenAI embedBatch returned 1 embeddings for 2 inputs at offset 0',
-      );
-    } finally {
-      global.fetch = originalFetch;
-    }
+    const provider = new OpenAIEmbeddingProvider({ apiKey: 'test-key', dimensions: 3 });
+    await expect(provider.embedBatch(['hello', 'world'])).rejects.toThrow(
+      'OpenAI embedBatch returned 1 embeddings for 2 inputs at offset 0',
+    );
   });
 });
 
@@ -396,18 +430,19 @@ describe('LocalEmbeddingProvider device config', () => {
 });
 
 describe('GeminiEmbeddingProvider', () => {
-  it('produces 768-dimensional vectors', async () => {
-    if (!process.env.GOOGLE_API_KEY) {
-      console.log('Skipping — no GOOGLE_API_KEY');
-      return;
-    }
-    const provider = new GeminiEmbeddingProvider({ apiKey: process.env.GOOGLE_API_KEY });
-    const vec = await provider.embed('hello world');
-    expect(vec).toHaveLength(768);
+  it('returns the configured vector width from a single embedding request', async () => {
+    const provider = new GeminiEmbeddingProvider({ apiKey: 'test-key' });
+    const values = Array(3072).fill(0.1);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => ({ embedding: { values } }) })),
+    );
+    expect(await provider.embed('hello world')).toHaveLength(provider.dimensions);
   });
 
   it('throws clearly when no API key', async () => {
     const provider = new GeminiEmbeddingProvider({ apiKey: '' });
+    provider.apiKey = '';
     await expect(provider.embed('test')).rejects.toThrow('Gemini');
   });
 
@@ -417,13 +452,15 @@ describe('GeminiEmbeddingProvider', () => {
         [0.1, 0.2],
         [0.3, 0.4],
       ];
-      const originalFetch = global.fetch;
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          embeddings: mockValues.map(values => ({ values })),
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            embeddings: mockValues.map(values => ({ values })),
+          }),
         }),
-      });
+      );
 
       const provider = new GeminiEmbeddingProvider({ apiKey: 'test-key' });
       const results = await provider.embedBatch(['hello', 'world']);
@@ -434,40 +471,47 @@ describe('GeminiEmbeddingProvider', () => {
       expect(callArgs[0]).toContain('batchEmbedContents');
       const body = JSON.parse(callArgs[1].body);
       expect(body.requests).toHaveLength(2);
-
-      global.fetch = originalFetch;
     });
 
     it('chunks at 100 texts per request', async () => {
-      const originalFetch = global.fetch;
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({
-          embeddings: Array(100).fill({ values: [0.1] }),
-        }),
-      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url, { body }) => ({
+          ok: true,
+          json: async () => ({
+            embeddings: JSON.parse(body).requests.map(() => ({ values: [0.1] })),
+          }),
+        })),
+      );
 
       const provider = new GeminiEmbeddingProvider({ apiKey: 'test-key' });
       const texts = Array(150).fill('text');
-      await provider.embedBatch(texts);
+      expect(await provider.embedBatch(texts)).toHaveLength(150);
 
       expect(global.fetch).toHaveBeenCalledTimes(2);
       const body1 = JSON.parse(global.fetch.mock.calls[0][1].body);
       const body2 = JSON.parse(global.fetch.mock.calls[1][1].body);
       expect(body1.requests).toHaveLength(100);
       expect(body2.requests).toHaveLength(50);
+    });
 
-      global.fetch = originalFetch;
+    it('rejects an incomplete chunk before requesting the next one', async () => {
+      const provider = new GeminiEmbeddingProvider({ apiKey: 'test-key' });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({ ok: true, json: async () => ({ embeddings: [{ values: [1] }] }) })),
+      );
+      await expect(provider.embedBatch(Array(101).fill('text'))).rejects.toThrow(
+        '1 embeddings for 100 inputs',
+      );
+      expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('throws on non-ok response', async () => {
-      const originalFetch = global.fetch;
-      global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 429 });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 429 }));
 
       const provider = new GeminiEmbeddingProvider({ apiKey: 'test-key' });
       await expect(provider.embedBatch(['hello'])).rejects.toThrow('Gemini');
-
-      global.fetch = originalFetch;
     });
 
     it('handles empty array', async () => {

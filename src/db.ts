@@ -330,16 +330,74 @@ const VEC_TARGET_TABLE: Record<VecSyncSource, Vec0TableName> = {
  * The vec0 tables mirror live rows only. A forgotten or superseded episode,
  * or a semantic/procedural row in the superseded state, has no vector:
  * recall would filter it out after the KNN anyway, but a dead vector still
- * spends one of the k candidate slots, and memoryStatus() reads "vector
- * count equals live embedded count" as the index being healthy. In strict
- * mode Guard blocks every action while that reads false, so every writer
- * that changes a row's liveness must keep the two in step.
+ * spends one of the k candidate slots. Every writer that changes a row's
+ * liveness must keep the two in step.
  */
 export function liveRowClause(source: VecSyncSource, alias = ''): string {
   const column = alias ? `${alias}.` : '';
   return source === 'episodes'
     ? `${column}superseded_by IS NULL`
     : `${column}state != 'superseded'`;
+}
+
+// Check actual id coverage in one read snapshot. A stale vector can exactly
+// offset a missing one in the counts, even when no live row is searchable.
+export function vectorIndexStatus(db: Database, expectedDimensions: number) {
+  return db.transaction(() => {
+    const dimensions = Number(readConfigText(db, 'dimensions')) || null;
+    const schemaVersion = Number(readConfigText(db, 'schema_version')) || 0;
+    const inspect = (table: VecSyncSource) => {
+      const live = liveRowClause(table);
+      const { total, embedded } = db
+        .prepare(
+          `
+        SELECT COUNT(*) AS total,
+          COUNT(*) FILTER (WHERE length(embedding) = ?) AS embedded
+        FROM ${table} WHERE ${live}
+      `,
+        )
+        .get((dimensions ?? 0) * Float32Array.BYTES_PER_ELEMENT) as {
+        total: number;
+        embedded: number;
+      };
+      try {
+        const { vectors, covered } = db
+          .prepare(
+            `
+          SELECT COUNT(*) AS vectors,
+            COUNT(*) FILTER (WHERE id IN (SELECT id FROM ${table} WHERE ${live})) AS covered
+          FROM ${VEC_TARGET_TABLE[table]}
+        `,
+          )
+          .get() as { vectors: number; covered: number };
+        return { total, embedded, vectors, healthy: total === embedded && covered === total };
+      } catch {
+        // Keep the other counts available for diagnostics if an index is missing.
+        return { total, embedded, vectors: 0, healthy: false };
+      }
+    };
+    const episodes = inspect('episodes');
+    const semantics = inspect('semantics');
+    const procedures = inspect('procedures');
+    const indexes = [episodes, semantics, procedures];
+    const healthy = dimensions === expectedDimensions && indexes.every(index => index.healthy);
+    return {
+      episodes: episodes.total,
+      vec_episodes: episodes.vectors,
+      semantics: semantics.total,
+      vec_semantics: semantics.vectors,
+      procedures: procedures.total,
+      vec_procedures: procedures.vectors,
+      searchable_episodes: episodes.embedded,
+      searchable_semantics: semantics.embedded,
+      searchable_procedures: procedures.embedded,
+      dimensions,
+      schema_version: schemaVersion,
+      healthy,
+      // A surplus on its own is repairable without blocking strict preflight.
+      reembed_recommended: !healthy || indexes.some(index => index.vectors !== index.total),
+    };
+  })();
 }
 
 /**
@@ -912,7 +970,7 @@ function retryBusy<T>(operation: () => T): T {
 
 export function createDatabase(
   dataDir: string,
-  options: { dimensions?: number; sharedStore?: boolean } = {},
+  options: { dimensions?: number; sharedStore?: boolean; deferDimensionChange?: boolean } = {},
 ): { db: Database; migrated: boolean } {
   let { dimensions } = options;
   let migrated = false;
@@ -961,37 +1019,33 @@ export function createDatabase(
       db.exec(SCHEMA);
       runMigrations(db);
 
-      if (dimensions == null) {
-        const stored = db
-          .prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'")
-          .get() as ConfigRow | undefined;
-        if (stored) {
-          dimensions = parseInt(stored.value, 10);
-        }
+      const existing = db
+        .prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'")
+        .get() as ConfigRow | undefined;
+      const storedDims = existing ? Number(existing.value) : undefined;
+      if (storedDims !== undefined && (!Number.isSafeInteger(storedDims) || storedDims <= 0)) {
+        throw new Error(
+          'Invalid stored embedding dimensions. The vector index was left unchanged.',
+        );
       }
-
+      dimensions ??= storedDims;
       if (dimensions != null) {
-        if (!Number.isInteger(dimensions) || dimensions <= 0) {
+        if (!Number.isSafeInteger(dimensions) || dimensions <= 0) {
           throw new Error(`dimensions must be a positive integer, got: ${dimensions}`);
         }
-
-        const existing = db
-          .prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'")
-          .get() as ConfigRow | undefined;
-
-        if (existing) {
-          const storedDims = parseInt(existing.value, 10);
-          if (storedDims !== dimensions) {
+        if (storedDims === undefined) {
+          writeConfigText(db, 'dimensions', String(dimensions));
+        } else if (storedDims !== dimensions) {
+          // Audrey prepares embeddings asynchronously. Keep the previous
+          // index usable until its replacement commits. Low-level callers
+          // managing their own index retain eager setup by default.
+          if (options.deferDimensionChange) {
+            dimensions = storedDims;
+          } else {
             dropVec0Tables(db);
-            db.prepare("UPDATE audrey_config SET value = ? WHERE key = 'dimensions'").run(
-              String(dimensions),
-            );
-            migrated = true;
+            writeConfigText(db, 'dimensions', String(dimensions));
           }
-        } else {
-          db.prepare("INSERT INTO audrey_config (key, value) VALUES ('dimensions', ?)").run(
-            String(dimensions),
-          );
+          migrated = true;
         }
 
         createVec0Tables(db, dimensions);

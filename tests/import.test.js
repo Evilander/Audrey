@@ -46,6 +46,74 @@ describe('import', () => {
     expect(stats.episodic).toBe(2);
   });
 
+  it('restores a correction chain regardless of the order in the snapshot', async () => {
+    const first = source.export().episodes[0].id;
+    const second = await source.encode({
+      content: 'second version',
+      source: 'inference',
+      supersedes: first,
+    });
+    const third = await source.encode({
+      content: 'third version',
+      source: 'inference',
+      supersedes: second,
+    });
+    const snapshot = source.export();
+    snapshot.episodes.reverse();
+    dest = new Audrey({ dataDir: IMPORT_DIR, embedding: { provider: 'mock', dimensions: 8 } });
+    await dest.import(snapshot);
+    expect(
+      dest.db.prepare('SELECT supersedes FROM episodes WHERE id = ?').get(third).supersedes,
+    ).toBe(second);
+    expect(
+      dest.db.prepare('SELECT supersedes FROM episodes WHERE id = ?').get(second).supersedes,
+    ).toBe(first);
+    expect(dest.memoryStatus()).toMatchObject({ healthy: true, vec_episodes: 2 });
+  });
+
+  it('leaves both indexes empty when a correction references a missing episode', async () => {
+    const snapshot = source.export();
+    snapshot.episodes[1].supersedes = 'absent';
+    dest = new Audrey({ dataDir: IMPORT_DIR, embedding: { provider: 'mock', dimensions: 8 } });
+    await expect(dest.import(snapshot)).rejects.toThrow(/foreign key|supersedes/i);
+    for (const table of ['episodes', 'vec_episodes', 'fts_episodes']) {
+      expect(dest.db.prepare(`SELECT id FROM ${table}`).all()).toEqual([]);
+    }
+  });
+
+  it.each(['duplicate id', 'cross-agent correction', 'cycle'])(
+    'rejects a %s before embedding any rows',
+    async problem => {
+      const snapshot = source.export();
+      const [a, b] = snapshot.episodes;
+      if (problem === 'duplicate id') {
+        snapshot.semantics = [
+          { id: a.id, content: 'ambiguous', state: 'active', created_at: a.created_at },
+        ];
+      } else {
+        a.supersedes = b.id;
+        if (problem === 'cycle') b.supersedes = a.id;
+        else b.agent = 'other';
+      }
+      dest = new Audrey({ dataDir: IMPORT_DIR, embedding: { provider: 'mock', dimensions: 8 } });
+      const embed = vi.spyOn(dest.embeddingProvider, 'embedBatch');
+      await expect(dest.import(snapshot)).rejects.toThrow(/duplicate memory id|supersedes/i);
+      expect(embed).not.toHaveBeenCalled();
+      expect(dest.introspect().episodic).toBe(0);
+    },
+  );
+
+  it('resizes an empty store and drains an import before closing', async () => {
+    const config = { dataDir: IMPORT_DIR, embedding: { provider: 'mock', dimensions: 16 } };
+    new Audrey({ dataDir: IMPORT_DIR, embedding: { provider: 'mock', dimensions: 8 } }).close();
+    dest = new Audrey(config);
+    const write = dest.import(source.export());
+    const close = dest.closeAsync();
+    await Promise.all([write, close]);
+    dest = new Audrey(config);
+    expect(dest.memoryStatus()).toMatchObject({ healthy: true, vec_episodes: 2, dimensions: 16 });
+  });
+
   it('round-trips explicit usefulness history for every memory table', async () => {
     const usedAt = '2026-07-22T18:30:00.000Z';
     source.db

@@ -1,53 +1,17 @@
 import Database from './sqlite.js';
 import type { EmbeddingProvider, ReembedCounts } from './types.js';
 import { dropVec0Tables, createVec0Tables, refreshVectorRow } from './db.js';
+import { embedRows } from './embedding.js';
 
-interface EpisodeMigrateRow {
+interface MigrateRow {
   id: string;
-  agent: string;
   content: string;
-  source: string;
-  consolidated: number | null;
-  superseded_by: string | null;
 }
 
-const REEMBED_BATCH_SIZE = 256;
-
-async function embedInChunks(
-  embeddingProvider: EmbeddingProvider,
-  contents: string[],
-  label: string,
-): Promise<number[][]> {
-  if (contents.length === 0) return [];
-  const out: number[][] = [];
-  for (let i = 0; i < contents.length; i += REEMBED_BATCH_SIZE) {
-    const slice = contents.slice(i, i + REEMBED_BATCH_SIZE);
-    try {
-      const vectors = await embeddingProvider.embedBatch(slice);
-      out.push(...vectors);
-    } catch (err) {
-      const cause = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `reembedAll: embedBatch failed for ${label} (rows ${i}-${i + slice.length - 1}): ${cause}`,
-        { cause: err },
-      );
-    }
-  }
-  return out;
-}
-
-interface SemanticMigrateRow {
-  id: string;
-  agent: string;
-  content: string;
-  state: string;
-}
-
-interface ProcedureMigrateRow {
-  id: string;
-  agent: string;
-  content: string;
-  state: string;
+function storedDimensions(db: Database): number | undefined {
+  const row = db.prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'").get() as
+    { value: string } | undefined;
+  return row ? Number(row.value) : undefined;
 }
 
 export async function reembedAll(
@@ -55,47 +19,31 @@ export async function reembedAll(
   embeddingProvider: EmbeddingProvider,
   { dropAndRecreate = false }: { dropAndRecreate?: boolean } = {},
 ): Promise<ReembedCounts> {
-  const episodes = db
-    .prepare('SELECT id, agent, content, source, consolidated, superseded_by FROM episodes')
-    .all() as EpisodeMigrateRow[];
-  const semantics = db
-    .prepare('SELECT id, agent, content, state FROM semantics')
-    .all() as SemanticMigrateRow[];
-  const procedures = db
-    .prepare('SELECT id, agent, content, state FROM procedures')
-    .all() as ProcedureMigrateRow[];
-
-  const episodeVectors = await embedInChunks(
-    embeddingProvider,
-    episodes.map(ep => ep.content),
-    'episodes',
-  );
-  const semanticVectors = await embedInChunks(
-    embeddingProvider,
-    semantics.map(s => s.content),
-    'semantics',
-  );
-  const procedureVectors = await embedInChunks(
-    embeddingProvider,
-    procedures.map(p => p.content),
-    'procedures',
-  );
+  // Take one read snapshot, but never hold a SQLite lock across provider calls.
+  const { dimensions, batches } = db.transaction(() => ({
+    dimensions: storedDimensions(db),
+    batches: (['episodes', 'semantics', 'procedures'] as const).map(table => ({
+      table,
+      rows: db.prepare(`SELECT id, content FROM ${table}`).all() as MigrateRow[],
+      vectors: [] as number[][],
+    })),
+  }))();
+  for (const batch of batches) {
+    batch.vectors = await embedRows(embeddingProvider, batch.rows, `reembedAll: ${batch.table}`);
+  }
 
   // Embedding can be slow. Recheck row existence and content under the writer
   // lock before committing, then derive index metadata from the current row.
   const writeTx = db.transaction(() => {
-    const stored = db.prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'").get() as
-      { value: string } | undefined;
-    if (!dropAndRecreate && stored && Number(stored.value) !== embeddingProvider.dimensions) {
+    if (
+      storedDimensions(db) !== dimensions ||
+      (!dropAndRecreate && dimensions !== undefined && dimensions !== embeddingProvider.dimensions)
+    ) {
       throw new Error(
         'Embedding dimensions changed during re-embedding; retry with the current provider',
       );
     }
-    const batches = [
-      { table: 'episodes' as const, rows: episodes, vectors: episodeVectors },
-      { table: 'semantics' as const, rows: semantics, vectors: semanticVectors },
-      { table: 'procedures' as const, rows: procedures, vectors: procedureVectors },
-    ];
+    const counts: ReembedCounts = { episodes: 0, semantics: 0, procedures: 0 };
     if (dropAndRecreate) {
       // Refuse to drop an index when a concurrent writer added or edited rows
       // that this embedding batch did not cover.
@@ -111,7 +59,7 @@ export async function reembedAll(
       }
       dropVec0Tables(db);
       createVec0Tables(db, embeddingProvider.dimensions);
-      db.prepare("UPDATE audrey_config SET value = ? WHERE key = 'dimensions'").run(
+      db.prepare("INSERT OR REPLACE INTO audrey_config (key, value) VALUES ('dimensions', ?)").run(
         String(embeddingProvider.dimensions),
       );
     }
@@ -129,11 +77,13 @@ export async function reembedAll(
           row.id,
           row.content,
         ).changes;
-        if (changed) refreshVectorRow(db, table, row.id);
+        if (changed) {
+          refreshVectorRow(db, table, row.id);
+          counts[table]++;
+        }
       }
     }
+    return counts;
   });
-  writeTx.immediate();
-
-  return { episodes: episodes.length, semantics: semantics.length, procedures: procedures.length };
+  return writeTx.immediate();
 }

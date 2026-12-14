@@ -193,6 +193,7 @@ describe('runConsolidation', () => {
 
     const transactionStates = [];
     const checkingEmbedding = {
+      dimensions: embedding.dimensions,
       modelName: embedding.modelName,
       modelVersion: embedding.modelVersion,
       async embed(text) {

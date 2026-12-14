@@ -1,7 +1,7 @@
 import Database from './sqlite.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative } from 'node:path';
-import { ulid } from 'ulid';
+import { generateId } from './ulid.js';
 import type { MemoryType } from './types.js';
 import { isContainedIn } from './utils.js';
 
@@ -229,9 +229,23 @@ export function recordAnchors(db: Database, input: RecordAnchorsInput): number {
     VALUES (?, ?, ?, ?, ?, ?, ?, 'intact', ?, ?, ?)
   `);
   const write = db.transaction(() => {
+    const table = { episodic: 'episodes', semantic: 'semantics', procedural: 'procedures' }[
+      memoryType
+    ];
+    const live =
+      memoryType === 'episodic'
+        ? 'superseded_by IS NULL'
+        : "state IN ('active','context_dependent')";
+    if (
+      !db
+        .prepare(`SELECT 1 FROM ${table} WHERE id = ? AND agent = ? AND content = ? AND ${live}`)
+        .get(memoryId, agent, content)
+    )
+      return 0;
+    let added = 0;
     for (const anchor of verified) {
-      insert.run(
-        ulid(),
+      added += insert.run(
+        generateId(),
         memoryId,
         memoryType,
         agent,
@@ -241,11 +255,11 @@ export function recordAnchors(db: Database, input: RecordAnchorsInput): number {
         timestamp,
         timestamp,
         timestamp,
-      );
+      ).changes;
     }
+    return added;
   });
-  write();
-  return verified.length;
+  return write.immediate();
 }
 
 interface AnchorRow {

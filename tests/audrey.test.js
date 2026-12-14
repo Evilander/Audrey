@@ -305,11 +305,28 @@ describe('Audrey', () => {
     expect(brain.db.prepare('SELECT COUNT(*) AS c FROM vec_episodes').get().c).toBe(0);
   });
 
+  it('detects missing live vectors even when a stale vector keeps counts equal', async () => {
+    const [live, stale] = await brain.encodeBatch([
+      { content: 'live', source: 'inference' },
+      { content: 'stale', source: 'inference' },
+    ]);
+    await brain.waitForIdle();
+    brain.db.prepare("UPDATE episodes SET superseded_by = 'forgotten' WHERE id = ?").run(stale);
+    brain.db.prepare('DELETE FROM vec_episodes WHERE id = ?').run(live);
+    expect(brain.memoryStatus()).toMatchObject({
+      episodes: 1,
+      vec_episodes: 1,
+      healthy: false,
+      reembed_recommended: true,
+    });
+  });
+
   it('recall degrades gracefully when some vec tables are empty or unavailable', async () => {
     await brain.encode({ content: 'resilient recall test', source: 'direct-observation' });
 
     brain.db.exec('DELETE FROM vec_semantics');
     brain.db.exec('DROP TABLE vec_procedures');
+    expect(brain.memoryStatus().healthy).toBe(false);
 
     const results = await brain.recall('resilient recall test');
     expect(results.some(r => r.content === 'resilient recall test')).toBe(true);
@@ -324,30 +341,98 @@ describe('Audrey', () => {
     expect(emitted).toBe(true);
   });
 
-  // Skipped: _trackAsync / _pending are not yet implemented in the TS Audrey class.
-  // Planned as part of correctness hardening.
-  it.skip('waitForIdle drains tracked background work', async () => {
-    let releasePending;
-    const pending = new Promise(resolve => {
-      releasePending = resolve;
+  it.each(['encode', 'encodeBatch'])(
+    'waitForIdle and closeAsync include %s waiting for its provider',
+    async method => {
+      const gate = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const embed = brain.embeddingProvider.embed.bind(brain.embeddingProvider);
+      brain.embeddingProvider.embed = async text => {
+        started.resolve();
+        await gate.promise;
+        return embed(text);
+      };
+      const params = { content: 'write during shutdown', source: 'tool-result' };
+      const write = method === 'encode' ? brain.encode(params) : brain.encodeBatch([params]);
+      await started.promise;
+      const idle = vi.fn();
+      const wait = brain.waitForIdle().then(idle);
+      const completed = vi.fn();
+      brain.on('post-encode-complete', completed);
+      const close = brain.closeAsync();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(idle).not.toHaveBeenCalled();
+      expect(brain.db.open).toBe(true);
+      await expect(brain.encode(params)).rejects.toThrow(/closing|closed/i);
+      gate.resolve();
+      await Promise.all([write, wait, close]);
+      expect(completed).toHaveBeenCalledTimes(1);
+      expect(brain.db.open).toBe(false);
+    },
+  );
+
+  it('reports writes still awaiting an embedding when the close deadline expires', async () => {
+    const gate = Promise.withResolvers();
+    vi.spyOn(brain.embeddingProvider, 'embed').mockReturnValue(gate.promise);
+    const write = brain.encode({ content: 'delayed', source: 'inference' });
+    await new Promise(resolve => setImmediate(resolve));
+    await expect(brain.closeAsync(5)).resolves.toMatchObject({
+      drained: false,
+      pendingIds: [],
+      pendingWrites: 1,
     });
+    expect(brain.db.open).toBe(false);
+    gate.reject(new Error('provider timeout'));
+    await expect(write).rejects.toThrow('provider timeout');
+  });
 
-    brain._trackAsync(pending);
-    const wait = brain.waitForIdle();
+  it('can retry a failed embedding warmup', async () => {
+    brain.on('error', () => {});
+    const embed = vi
+      .spyOn(brain.embeddingProvider, 'embed')
+      .mockRejectedValueOnce(new Error('offline'));
+    await expect(brain.startEmbeddingWarmup()).rejects.toThrow('offline');
+    await brain.startEmbeddingWarmup();
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(brain.memoryStatus().embedding_warm).toBe(true);
+  });
 
-    await Promise.resolve();
-    expect(brain._pending.size).toBe(1);
-
-    releasePending();
-    await wait;
-
-    expect(brain._pending.size).toBe(0);
+  it('reports failed or invalid reflection responses even without an error listener', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      brain.llmProvider = {
+        complete: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValueOnce({ content: 'null' }),
+      };
+      await expect(brain.reflect([])).resolves.toMatchObject({ encoded: 0, skipped: 'llm error' });
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('offline'));
+      await expect(brain.reflect([])).resolves.toMatchObject({
+        encoded: 0,
+        skipped: 'invalid llm response',
+      });
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('runs consolidation', async () => {
     const result = await brain.consolidate();
     expect(result).toHaveProperty('runId');
     expect(result).toHaveProperty('status');
+  });
+
+  it('honors the configured consolidation threshold and per-call overrides', async () => {
+    brain.close();
+    brain = new Audrey({ dataDir: TEST_DIR, consolidation: { similarityThreshold: 0.94 } });
+    const first = await brain.consolidate();
+    const second = await brain.consolidate({ similarityThreshold: 0.72 });
+    const read = brain.db.prepare(
+      'SELECT similarity_threshold FROM consolidation_metrics WHERE run_id = ?',
+    );
+    expect(read.get(first.runId).similarity_threshold).toBe(0.94);
+    expect(read.get(second.runId).similarity_threshold).toBe(0.72);
   });
 
   it('rolls back all consolidation writes when a later cluster fails', async () => {
@@ -520,51 +605,77 @@ describe('Audrey with LLM', () => {
     expect(sem.content).toBe('LLM-extracted principle');
   });
 
-  it('emits contradiction event during validation', async () => {
-    const vec = await brain.embeddingProvider.embed('existing knowledge');
-    const vecBuf = brain.embeddingProvider.vectorToBuffer(vec);
-    brain.db
-      .prepare(
-        `INSERT INTO semantics (id, content, embedding, state, evidence_count,
-      supporting_count, source_type_diversity, created_at, evidence_episode_ids)
-      VALUES (?, ?, ?, 'active', 1, 1, 1, ?, ?)`,
-      )
-      .run('sem-test', 'existing knowledge', vecBuf, new Date().toISOString(), '[]');
+  it.each(['keep', 'purge episode', 'forget semantic'])(
+    'only publishes a current contradiction (%s)',
+    async action => {
+      // A cosine of 0.7 reaches the LLM check without automatic reinforcement.
+      const query = [1, 0, 0, 0, 0, 0, 0, 0];
+      const vec = brain.embeddingProvider.vectorToBuffer([0.7, Math.sqrt(0.51), 0, 0, 0, 0, 0, 0]);
+      brain.db
+        .prepare(
+          `INSERT INTO semantics (id,content,agent,embedding,state,created_at)
+      VALUES ('sem-test','existing knowledge',?,?,'active',?)`,
+        )
+        .run(brain.agent, vec, new Date().toISOString());
+      brain.db
+        .prepare(
+          "INSERT INTO vec_semantics(id,agent,embedding,state) VALUES ('sem-test', ?, ?, 'active')",
+        )
+        .run(brain.agent, vec);
+      brain.embeddingProvider.embed = async () => query;
+      const listener = vi.fn();
+      brain.on('contradiction', listener);
+      const judge = vi.fn(async () => {
+        if (action === 'purge episode')
+          brain.forget(brain.pendingConsolidationIds()[0], { purge: true });
+        if (action === 'forget semantic') brain.forget('sem-test');
+        return { contradicts: true, resolution: 'new_wins', explanation: 'changed' };
+      });
+      brain.llmProvider.json = judge;
+      const id = await brain.encode({
+        content: 'new claim',
+        source: 'told-by-user',
+        waitForConsolidation: true,
+      });
+      expect(judge).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledTimes(action === 'keep' ? 1 : 0);
+      const rows = brain.db.prepare('SELECT claim_a_id,claim_b_id FROM contradictions').all();
+      expect(rows).toEqual(action === 'keep' ? [{ claim_a_id: 'sem-test', claim_b_id: id }] : []);
+      expect(brain.db.prepare("SELECT state FROM semantics WHERE id='sem-test'").get().state).toBe(
+        action === 'keep' ? 'disputed' : action === 'forget semantic' ? 'superseded' : 'active',
+      );
+    },
+  );
 
-    const contradictBrain = new Audrey({
-      dataDir: TEST_DIR + '-contra',
-      agent: 'test',
-      embedding: { provider: 'mock', dimensions: 8 },
-      llm: {
-        provider: 'mock',
-        responses: {
-          contradictionDetection: {
-            contradicts: true,
-            explanation: 'These conflict',
-            resolution: 'new_wins',
-          },
-        },
-      },
-    });
-
-    let contradictionEmitted = false;
-    contradictBrain.on('contradiction', () => {
-      contradictionEmitted = true;
-    });
-
-    await contradictBrain.encode({
-      content: 'Some contradicting info',
-      source: 'direct-observation',
-    });
-
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    contradictBrain.close();
-    if (existsSync(TEST_DIR + '-contra')) rmSync(TEST_DIR + '-contra', { recursive: true });
-
-    // Structural test — contradiction event may or may not fire depending on mock embedding similarity
-    expect(typeof contradictionEmitted).toBe('boolean');
-  });
+  it.each(['purge', 'forget', 'another resolution'])(
+    'discards a stale truth verdict after %s',
+    async action => {
+      seedSemanticContradiction('conflict', 'left', 'right', 'disputed');
+      brain.llmProvider.json = async () => {
+        if (action === 'another resolution')
+          brain.db
+            .prepare(
+              "UPDATE contradictions SET state='resolved', resolution='earlier decision' WHERE id='conflict'",
+            )
+            .run();
+        else brain.forget('left', { purge: action === 'purge' });
+        return { resolution: 'a_wins', explanation: 'late answer' };
+      };
+      await expect(brain.resolveTruth('conflict')).rejects.toThrow(/changed|not found/i);
+      expect(brain.db.prepare("SELECT state FROM semantics WHERE id='right'").get().state).toBe(
+        'disputed',
+      );
+      if (action === 'forget')
+        expect(brain.db.prepare("SELECT state FROM semantics WHERE id='left'").get().state).toBe(
+          'superseded',
+        );
+      if (action === 'another resolution')
+        expect(
+          brain.db.prepare("SELECT resolution FROM contradictions WHERE id='conflict'").get()
+            .resolution,
+        ).toBe('earlier decision');
+    },
+  );
 
   it('resolves truth on open contradiction via LLM', async () => {
     brain.db
@@ -1272,6 +1383,60 @@ describe('encodeBatch', () => {
 
   it('returns an empty list for an empty batch', async () => {
     await expect(brain.encodeBatch([])).resolves.toEqual([]);
+  });
+
+  it('rolls back the whole batch, links, indexes and notifications on a late write error', async () => {
+    const original = await brain.encode({
+      content: 'original',
+      source: 'inference',
+      waitForConsolidation: true,
+    });
+    const notified = vi.fn();
+    for (const name of ['encode', 'redaction', 'post-encode-complete']) brain.on(name, notified);
+    await expect(
+      brain.encodeBatch([
+        { content: 'replacement', source: 'told-by-user', supersedes: original },
+        { content: 'second correction', source: 'inference', supersedes: 'missing' },
+      ]),
+    ).rejects.toThrow(/supersedes/);
+    await brain.waitForIdle();
+    expect(notified).not.toHaveBeenCalled();
+    expect(brain.db.prepare('SELECT id, superseded_by FROM episodes').all()).toEqual([
+      { id: original, superseded_by: null },
+    ]);
+    for (const table of ['vec_episodes', 'fts_episodes']) {
+      expect(brain.db.prepare(`SELECT id FROM ${table}`).all()).toEqual([{ id: original }]);
+    }
+  });
+
+  it('publishes each event after the full batch is visible', async () => {
+    const seen = [];
+    brain.on('encode', ({ id }) =>
+      seen.push([id, brain.db.inTransaction, brain.introspect().episodic]),
+    );
+    const ids = await brain.encodeBatch([
+      { content: 'first', source: 'told-by-user' },
+      { content: 'second', source: 'tool-result', waitForConsolidation: true },
+    ]);
+    expect(seen).toEqual(ids.map(id => [id, false, 2]));
+    expect(brain.pendingConsolidationIds()).toEqual([]);
+  });
+
+  it.each([
+    { source: 'not-a-source' },
+    { salience: NaN },
+    { tags: [5] },
+    { affect: { arousal: NaN } },
+  ])('validates %j before calling the provider', async bad => {
+    const provider = vi.spyOn(brain.embeddingProvider, 'embedBatch');
+    await expect(
+      brain.encodeBatch([
+        { content: 'first', source: 'inference' },
+        { content: 'bad input', source: 'inference', ...bad },
+      ]),
+    ).rejects.toThrow();
+    expect(provider).not.toHaveBeenCalled();
+    expect(brain.introspect().episodic).toBe(0);
   });
 
   it('rejects the whole batch before writing when a later item has bad context', async () => {

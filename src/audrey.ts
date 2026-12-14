@@ -30,10 +30,10 @@ import type {
   ConsolidationRunRow,
   Affect,
 } from './types.js';
-import { createDatabase, closeDatabase, liveRowClause, refreshVectorRow } from './db.js';
+import { createDatabase, closeDatabase, vectorIndexStatus } from './db.js';
 import { createEmbeddingProvider } from './embedding.js';
 import { createLLMProvider } from './llm.js';
-import { encodeEpisode, type SanitizedEncodeFields, assertEncodeInput } from './encode.js';
+import { encodeOne, encodeEpisodeBatch, type EncodedEpisode } from './encode.js';
 import { redact } from './redact.js';
 import { recall as recallFn, recallStream as recallStreamFn } from './recall.js';
 import { validateMemory } from './validate.js';
@@ -49,9 +49,10 @@ import {
 import { applyFeedback, type MemoryValidateInput, type MemoryValidateResult } from './feedback.js';
 import { buildImpactReport, type ImpactReport } from './impact.js';
 import { introspect as introspectFn } from './introspect.js';
-import { buildContextResolutionPrompt, buildReflectionPrompt } from './prompts.js';
+import { buildReflectionPrompt } from './prompts.js';
+import { resolveContradiction } from './truth.js';
 import { exportMemories } from './export.js';
-import { importMemories } from './import.js';
+import { importMemories, isDatabaseEmpty } from './import.js';
 import { suggestConsolidationParams as suggestParamsFn } from './adaptive.js';
 import { reembedAll } from './migrate.js';
 import { applyInterference } from './interference.js';
@@ -130,18 +131,6 @@ export class ValidateLineageError extends Error {
   }
 }
 
-interface ConfigRow {
-  value: string;
-}
-
-interface CountRow {
-  c: number;
-}
-
-interface ContentRow {
-  content: string;
-}
-
 function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
@@ -178,61 +167,6 @@ function writeExclusively(path: string, body: string): boolean {
   }
   closeSync(fd);
   return true;
-}
-
-function validateEncodeParams(params: EncodeParams): void {
-  assertEncodeInput(params);
-}
-
-const TRUTH_RESOLUTIONS = new Set<TruthResolution['resolution']>([
-  'a_wins',
-  'b_wins',
-  'context_dependent',
-]);
-
-function validateTruthResolution(raw: unknown): TruthResolution {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Invalid truth resolution: expected an object');
-  }
-  const record = raw as Record<string, unknown>;
-  if (
-    typeof record.resolution !== 'string' ||
-    !TRUTH_RESOLUTIONS.has(record.resolution as TruthResolution['resolution'])
-  ) {
-    throw new Error(
-      'Invalid truth resolution: resolution must be a_wins, b_wins, or context_dependent',
-    );
-  }
-  if (typeof record.explanation !== 'string' || !record.explanation.trim()) {
-    throw new Error('Invalid truth resolution: explanation must be a non-empty string');
-  }
-  if (
-    record.conditions !== undefined &&
-    record.conditions !== null &&
-    (typeof record.conditions !== 'object' || Array.isArray(record.conditions))
-  ) {
-    throw new Error('Invalid truth resolution: conditions must be an object or null when provided');
-  }
-  if (
-    record.resolution === 'context_dependent' &&
-    (!record.conditions ||
-      typeof record.conditions !== 'object' ||
-      Array.isArray(record.conditions) ||
-      Object.keys(record.conditions).length === 0)
-  ) {
-    throw new Error(
-      'Invalid truth resolution: context_dependent requires a non-empty conditions object',
-    );
-  }
-
-  const result: TruthResolution = {
-    resolution: record.resolution as TruthResolution['resolution'],
-    explanation: record.explanation.trim(),
-  };
-  if (record.conditions !== undefined && record.conditions !== null) {
-    result.conditions = record.conditions as Record<string, unknown>;
-  }
-  return result;
 }
 
 const REFLECTION_SOURCES = new Set<EncodeParams['source']>([
@@ -303,6 +237,8 @@ function messagesToLegacyPrompt(messages: Array<{ role: string; content: string 
 export interface PostEncodeQueueDrainResult {
   drained: boolean;
   pendingIds: string[];
+  pendingWrites?: number;
+  autoConsolidationPending?: boolean;
 }
 
 export interface PostEncodeQueueEvent {
@@ -352,7 +288,7 @@ export class Audrey extends EventEmitter {
   db: Database;
   llmProvider: LLMProvider | null;
   confidenceConfig: ConfidenceConfig;
-  consolidationConfig: { minEpisodes: number };
+  consolidationConfig: { minEpisodes: number; similarityThreshold: number };
   decayConfig: { dormantThreshold: number };
   interferenceConfig: { enabled: boolean; k: number; threshold: number; weight: number };
   contextConfig: { enabled: boolean; weight: number };
@@ -368,6 +304,9 @@ export class Audrey extends EventEmitter {
   private _migrationPending: boolean;
   private _migrationPromise: Promise<void> | null = null;
   private _autoConsolidateTimer: ReturnType<typeof setInterval> | null;
+  private _autoConsolidation: Promise<unknown> | null = null;
+  private readonly _pendingWrites = new Set<Promise<unknown>>();
+  private _closing: Promise<PostEncodeQueueDrainResult | undefined> | null = null;
   private _closed: boolean;
   private _postEncodeQueue: Promise<void>;
   private _pendingPostEncodeIds: Set<string>;
@@ -394,7 +333,7 @@ export class Audrey extends EventEmitter {
     super();
 
     const dormantThreshold = decay.dormantThreshold ?? 0.1;
-    if (dormantThreshold < 0 || dormantThreshold > 1) {
+    if (!Number.isFinite(dormantThreshold) || dormantThreshold < 0 || dormantThreshold > 1) {
       throw new Error(`dormantThreshold must be between 0 and 1, got: ${dormantThreshold}`);
     }
 
@@ -403,11 +342,20 @@ export class Audrey extends EventEmitter {
       throw new Error(`minEpisodes must be a positive integer, got: ${minEpisodes}`);
     }
 
+    const similarityThreshold = consolidation.similarityThreshold ?? 0.8;
+    if (
+      !Number.isFinite(similarityThreshold) ||
+      similarityThreshold < 0 ||
+      similarityThreshold > 1
+    ) {
+      throw new Error('consolidation similarityThreshold must be between 0 and 1');
+    }
     this.agent = requireAgent(agent);
     this.dataDir = dataDir;
     this.embeddingProvider = createEmbeddingProvider(embedding);
     const { db, migrated } = createDatabase(dataDir, {
       dimensions: this.embeddingProvider.dimensions,
+      deferDimensionChange: true,
       sharedStore,
     });
     this.db = db;
@@ -434,9 +382,7 @@ export class Audrey extends EventEmitter {
       contextWeight: context.weight ?? 0.3,
       affectWeight: affect.weight ?? 0.2,
     };
-    this.consolidationConfig = {
-      minEpisodes,
-    };
+    this.consolidationConfig = { minEpisodes, similarityThreshold };
     this.decayConfig = { dormantThreshold };
     this._autoConsolidateTimer = null;
     this._closed = false;
@@ -474,7 +420,9 @@ export class Audrey extends EventEmitter {
 
   async _ensureMigrated(): Promise<void> {
     if (!this._migrationPending) return;
-    this._migrationPromise ??= reembedAll(this.db, this.embeddingProvider)
+    this._migrationPromise ??= reembedAll(this.db, this.embeddingProvider, {
+      dropAndRecreate: true,
+    })
       .then(counts => {
         this._migrationPending = false;
         this.emit('migration', counts);
@@ -498,10 +446,11 @@ export class Audrey extends EventEmitter {
       this._embeddingWarm = true;
     })()
       .catch(err => {
-        this._emitQueueError(err);
+        this._reportError(err, 'warmup');
         throw err;
       })
       .finally(() => {
+        this._embeddingWarmupPromise = null;
         this._warmupDurationMs = roundMs(performance.now() - startedAt);
       });
     return this._embeddingWarmupPromise;
@@ -532,11 +481,12 @@ export class Audrey extends EventEmitter {
     const validation = await validateMemory(
       this.db,
       this.embeddingProvider,
-      { id, ...params },
+      { ...params, id },
       {
         llmProvider: this.llmProvider,
         embeddingVector: embedding?.vector,
         embeddingBuffer: embedding?.buffer,
+        requireStoredEpisode: true,
       },
     );
     if (validation.action === 'reinforced') {
@@ -557,10 +507,11 @@ export class Audrey extends EventEmitter {
   }
 
   async _runPostEncodeStage(name: string, run: () => Promise<void>): Promise<void> {
+    if (this._closed) return;
     try {
       await run();
     } catch (err) {
-      this._emitQueueError(
+      this._reportError(
         Object.assign(err instanceof Error ? err : new Error(String(err)), {
           stage: name,
         }),
@@ -573,6 +524,13 @@ export class Audrey extends EventEmitter {
     params: EncodeParams,
     embedding: EncodedEmbedding,
   ): Promise<void> {
+    // An encode listener or another connection may have already forgotten
+    // this row while it was waiting behind earlier background work.
+    if (
+      this._closed ||
+      !this.db.prepare('SELECT 1 FROM episodes WHERE id = ? AND superseded_by IS NULL').get(id)
+    )
+      return;
     if (this.interferenceConfig.enabled) {
       await this._runPostEncodeStage('interference', async () => {
         const affected = await applyInterference(
@@ -660,12 +618,12 @@ export class Audrey extends EventEmitter {
 
     const task = this._postEncodeQueue.then(run, run);
     this._postEncodeQueue = task.catch(err => {
-      this._emitQueueError(err);
+      this._reportError(err);
     });
     return task;
   }
 
-  _emitQueueError(err: unknown): void {
+  private _reportError(err: unknown, operation = 'post-encode'): void {
     if (this.listenerCount('error') > 0) {
       // Caller has opted into error handling; let them route logging.
       this.emit('error', err);
@@ -675,7 +633,7 @@ export class Audrey extends EventEmitter {
     // surface failures by default but don't double-log for apps with structured
     // error pipelines. The MCP server registers a logger listener at startup.
     const stage = (err as { stage?: string })?.stage;
-    const prefix = stage ? `[audrey:post-encode:${stage}]` : '[audrey:post-encode]';
+    const prefix = stage ? `[audrey:${operation}:${stage}]` : `[audrey:${operation}]`;
     const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
     console.error(`${prefix} ${message}`);
   }
@@ -684,114 +642,108 @@ export class Audrey extends EventEmitter {
     return [...this._pendingPostEncodeIds];
   }
 
-  async drainPostEncodeQueue(timeoutMs = 5000): Promise<PostEncodeQueueDrainResult> {
-    if (this._pendingPostEncodeIds.size === 0) {
-      return { drained: true, pendingIds: [] };
+  private async _trackWrite<T>(run: () => Promise<T>): Promise<T> {
+    if (this._closed || this._closing) throw new Error('Audrey is closing or closed');
+    const task = run();
+    this._pendingWrites.add(task);
+    try {
+      return await task;
+    } finally {
+      this._pendingWrites.delete(task);
     }
+  }
 
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = Symbol('timed-out');
-    const timeoutPromise = new Promise<typeof timedOut>(resolve => {
-      timeout = setTimeout(() => resolve(timedOut), timeoutMs);
-    });
+  // Work can enqueue more work. Re-read the queue after each await, under a
+  // single deadline, including writes that have not yet received an ID.
+  private async _drain(
+    includeWrites: boolean,
+    timeoutMs?: number,
+  ): Promise<PostEncodeQueueDrainResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired =
+      timeoutMs === undefined
+        ? undefined
+        : new Promise<false>(resolve => {
+            timer = setTimeout(() => resolve(false), timeoutMs);
+          });
+    try {
+      while (true) {
+        const pending: Promise<unknown>[] = includeWrites ? [...this._pendingWrites] : [];
+        if (includeWrites && this._autoConsolidation) pending.push(this._autoConsolidation);
+        if (this._pendingPostEncodeIds.size) pending.push(this._postEncodeQueue);
+        if (!pending.length) return { drained: true, pendingIds: [] };
+        const done = Promise.allSettled(pending);
+        if ((await (expired ? Promise.race([done, expired]) : done)) === false) {
+          return {
+            drained: false,
+            pendingIds: this.pendingConsolidationIds(),
+            ...(includeWrites && this._pendingWrites.size
+              ? { pendingWrites: this._pendingWrites.size }
+              : {}),
+            ...(includeWrites && this._autoConsolidation ? { autoConsolidationPending: true } : {}),
+          };
+        }
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
-    const result = await Promise.race([this._postEncodeQueue.then(() => true), timeoutPromise]);
-    if (timeout) clearTimeout(timeout);
-
-    const drained = result === true && this._pendingPostEncodeIds.size === 0;
-    return {
-      drained,
-      pendingIds: this.pendingConsolidationIds(),
-    };
+  drainPostEncodeQueue(timeoutMs = 5000): Promise<PostEncodeQueueDrainResult> {
+    return this._drain(false, timeoutMs);
   }
 
   async encode(params: EncodeParams): Promise<string> {
-    return this._encodeInternal(params);
+    return (await this.encodeDetailed(params)).id;
   }
 
   async encodeWithDiagnostics(
     params: EncodeParams,
   ): Promise<{ id: string; diagnostics: ProfileDiagnostics; redaction: RedactionSummary }> {
     const profile = new ProfileRecorder('memory_encode');
-    let redaction: RedactionSummary = { redacted: false, classes: [], count: 0 };
-    const id = await this._encodeInternal(params, profile, summary => {
-      redaction = summary;
-    });
-    return { id, diagnostics: profile.finish(), redaction };
+    const result = await this._trackWrite(() => this._encodeInternal(params, profile));
+    return { ...result, diagnostics: profile.finish() };
   }
 
   async encodeDetailed(params: EncodeParams): Promise<{ id: string; redaction: RedactionSummary }> {
-    let redaction: RedactionSummary = { redacted: false, classes: [], count: 0 };
-    const id = await this._encodeInternal(params, undefined, summary => {
-      redaction = summary;
-    });
-    return { id, redaction };
+    return this._trackWrite(() => this._encodeInternal(params));
   }
 
-  async _encodeInternal(
-    params: EncodeParams,
-    profile?: ProfileRecorder,
-    onRedaction?: (summary: RedactionSummary) => void,
-  ): Promise<string> {
-    await this._waitForEmbeddingWarmup(profile, 'encode.wait_for_warmup');
-    if (profile) await profile.measure('encode.ensure_migrated', () => this._ensureMigrated());
-    else await this._ensureMigrated();
-
-    const encodeParams = {
+  private _encodeParams(params: EncodeParams): EncodeParams {
+    return {
       ...params,
       agent: requireAgent(params.agent, this.agent),
       arousalWeight: this.affectConfig.arousalWeight,
     };
-    let encodedVector: number[] | undefined;
-    let encodedBuffer: Buffer | undefined;
-    let redactionSummary: RedactionSummary | undefined;
-    let sanitizedFields: SanitizedEncodeFields | undefined;
-    const captureRedaction = (summary: RedactionSummary) => {
-      redactionSummary = summary;
-      onRedaction?.(summary);
-    };
-    const captureSanitized = (sanitized: SanitizedEncodeFields) => {
-      sanitizedFields = sanitized;
-    };
-    const id = profile
-      ? await profile.measure('encode.episode', () =>
-          encodeEpisode(this.db, this.embeddingProvider, encodeParams, {
-            profile,
-            onVector: (vector, buffer) => {
-              encodedVector = vector;
-              encodedBuffer = buffer;
-            },
-            onRedaction: captureRedaction,
-            onSanitized: captureSanitized,
-          }),
-        )
-      : await encodeEpisode(this.db, this.embeddingProvider, encodeParams, {
-          onVector: (vector, buffer) => {
-            encodedVector = vector;
-            encodedBuffer = buffer;
-          },
-          onRedaction: captureRedaction,
-          onSanitized: captureSanitized,
-        });
-    const encodedEmbedding: EncodedEmbedding = { vector: encodedVector, buffer: encodedBuffer };
-    if (redactionSummary?.redacted) this.emit('redaction', { id, ...redactionSummary });
-    this.emit('encode', { id, ...params, ...sanitizedFields });
-    // The background pipeline (grounding, validation, the contradiction
-    // prompt sent to the cloud LLM) must only ever see what the row stores.
-    // Handing it the raw params would leak a secret redaction just scrubbed.
-    const postEncodeParams = sanitizedFields
-      ? { ...encodeParams, ...sanitizedFields }
-      : encodeParams;
-    const postEncodeTask = profile
-      ? profile.measureSync('encode.enqueue_background', () =>
-          this._enqueuePostEncode(id, postEncodeParams, encodedEmbedding),
-        )
-      : this._enqueuePostEncode(id, postEncodeParams, encodedEmbedding);
-    if (params.waitForConsolidation) {
-      if (profile) await profile.measure('encode.wait_for_consolidation', () => postEncodeTask);
-      else await postEncodeTask;
+  }
+
+  // Publish only committed rows. The background stages and listeners see
+  // the same sanitized fields the embedding provider and SQLite received.
+  private _publishEncoded(row: EncodedEpisode, profile?: ProfileRecorder): Promise<void> {
+    const { id, redaction, params, vector, buffer } = row;
+    if (redaction.redacted) this.emit('redaction', { id, ...redaction });
+    this.emit('encode', { ...params, id });
+    const enqueue = () => this._enqueuePostEncode(id, params, { vector, buffer });
+    return profile ? profile.measureSync('encode.enqueue_background', enqueue) : enqueue();
+  }
+
+  private async _encodeInternal(
+    params: EncodeParams,
+    profile?: ProfileRecorder,
+  ): Promise<{ id: string; redaction: RedactionSummary }> {
+    await this._waitForEmbeddingWarmup(profile, 'encode.wait_for_warmup');
+    if (profile) await profile.measure('encode.ensure_migrated', () => this._ensureMigrated());
+    else await this._ensureMigrated();
+
+    const write = () =>
+      encodeOne(this.db, this.embeddingProvider, this._encodeParams(params), { profile });
+    const row = profile ? await profile.measure('encode.episode', write) : await write();
+    const task = this._publishEncoded(row, profile);
+    if (row.params.waitForConsolidation) {
+      if (profile) await profile.measure('encode.wait_for_consolidation', () => task);
+      else await task;
     }
-    return id;
+    return { id: row.id, redaction: row.redaction };
   }
 
   async reflect(
@@ -817,7 +769,7 @@ export class Audrey extends EventEmitter {
         return { encoded: 0, memories: [], skipped: 'llm provider missing completion method' };
       }
     } catch (err) {
-      this.emit('error', err);
+      this._reportError(err, 'reflect');
       return { encoded: 0, memories: [], skipped: 'llm error' };
     }
 
@@ -828,6 +780,9 @@ export class Audrey extends EventEmitter {
       return { encoded: 0, memories: [], skipped: 'invalid llm response' };
     }
 
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { encoded: 0, memories: [], skipped: 'invalid llm response' };
+    }
     const memories = Array.isArray(parsed.memories)
       ? parsed.memories
           .map(normalizeReflectionMemory)
@@ -848,73 +803,26 @@ export class Audrey extends EventEmitter {
         });
         encoded++;
       } catch (err) {
-        this.emit('error', err);
+        this._reportError(err, 'reflect');
       }
     }
 
     return { encoded, memories };
   }
 
-  async encodeBatch(paramsList: EncodeParams[]): Promise<string[]> {
-    await this._waitForEmbeddingWarmup();
-    await this._ensureMigrated();
-    if (paramsList.length === 0) return [];
-    for (const params of paramsList) {
-      validateEncodeParams(params);
-    }
-
-    const normalized = paramsList.map(params => ({
-      ...params,
-      agent: requireAgent(params.agent, this.agent),
-      arousalWeight: this.affectConfig.arousalWeight,
-    }));
-    // Embed the redacted text so the vector never encodes a secret the stored row scrubbed.
-    const vectors = await this.embeddingProvider.embedBatch(
-      normalized.map(params => redact(params.content).text),
-    );
-    if (vectors.length !== normalized.length) {
-      throw new Error(
-        `embedBatch returned ${vectors.length} vectors for ${normalized.length} inputs`,
+  encodeBatch(paramsList: EncodeParams[]): Promise<string[]> {
+    return this._trackWrite(async () => {
+      await this._waitForEmbeddingWarmup();
+      await this._ensureMigrated();
+      const rows = await encodeEpisodeBatch(
+        this.db,
+        this.embeddingProvider,
+        paramsList.map(params => this._encodeParams(params)),
       );
-    }
-
-    const ids: string[] = [];
-    const tasks: Array<Promise<void>> = [];
-    for (let i = 0; i < normalized.length; i++) {
-      const encodeParams = normalized[i]!;
-      let encodedVector: number[] | undefined;
-      let encodedBuffer: Buffer | undefined;
-      let redactionSummary: RedactionSummary | undefined;
-      let sanitizedFields: SanitizedEncodeFields | undefined;
-      const id = await encodeEpisode(this.db, this.embeddingProvider, encodeParams, {
-        vector: vectors[i]!,
-        onVector: (vector, buffer) => {
-          encodedVector = vector;
-          encodedBuffer = buffer;
-        },
-        onRedaction: summary => {
-          redactionSummary = summary;
-        },
-        onSanitized: sanitized => {
-          sanitizedFields = sanitized;
-        },
-      });
-      ids.push(id);
-      if (redactionSummary?.redacted) this.emit('redaction', { id, ...redactionSummary });
-      this.emit('encode', { id, ...paramsList[i], ...sanitizedFields });
-      const encodedEmbedding: EncodedEmbedding = { vector: encodedVector, buffer: encodedBuffer };
-      // Same boundary as _encodeInternal: background stages see stored values only.
-      const postEncodeParams = sanitizedFields
-        ? { ...encodeParams, ...sanitizedFields }
-        : encodeParams;
-      tasks.push(this._enqueuePostEncode(id, postEncodeParams, encodedEmbedding));
-    }
-
-    if (paramsList.some(p => p.waitForConsolidation)) {
-      await Promise.all(tasks);
-    }
-
-    return ids;
+      const tasks = rows.map(row => this._publishEncoded(row));
+      if (rows.some(row => row.params.waitForConsolidation)) await Promise.all(tasks);
+      return rows.map(row => row.id);
+    });
   }
 
   async recall(query: string, options: RecallOptions = {}): Promise<RecallResults> {
@@ -979,12 +887,13 @@ export class Audrey extends EventEmitter {
     await this._ensureMigrated();
     const result = await runConsolidation(this.db, this.embeddingProvider, {
       minClusterSize: options.minClusterSize ?? this.consolidationConfig.minEpisodes,
-      similarityThreshold: options.similarityThreshold ?? 0.8,
+      similarityThreshold:
+        options.similarityThreshold ?? this.consolidationConfig.similarityThreshold,
       agent: requireAgent(options.agent, this.agent),
       extractPrinciple: options.extractPrinciple,
       llmProvider: options.llmProvider ?? this.llmProvider ?? undefined,
     });
-    const run = db_prepare_get_status(this.db, result.runId);
+    const run = readConsolidationStatus(this.db, result.runId);
     const output = { ...result, status: run?.status ?? 'completed' };
     this.emit('consolidation', output);
     return output;
@@ -1016,120 +925,12 @@ export class Audrey extends EventEmitter {
       throw new Error('resolveTruth requires an LLM provider');
     }
 
-    const contradiction = this.db
-      .prepare('SELECT * FROM contradictions WHERE id = ?')
-      .get(contradictionId) as
-      | { claim_a_id: string; claim_a_type: string; claim_b_id: string; claim_b_type: string }
-      | undefined;
-    if (!contradiction) throw new Error(`Contradiction not found: ${contradictionId}`);
-
-    const agent = requireAgent(options.agent, this.agent);
-    let claimA: { content: string; isPrivate: boolean };
-    let claimB: { content: string; isPrivate: boolean };
-    try {
-      claimA = this._loadClaimContent(contradiction.claim_a_id, contradiction.claim_a_type, agent);
-      claimB = this._loadClaimContent(contradiction.claim_b_id, contradiction.claim_b_type, agent);
-    } catch {
-      throw new Error(`Contradiction not found: ${contradictionId}`);
-    }
-
-    // Same rule as consolidation and the post-encode contradiction check:
-    // private memory content never goes into a cloud LLM prompt.
-    if (claimA.isPrivate || claimB.isPrivate) {
-      throw new Error(
-        'resolveTruth: a claim in this contradiction is private and cannot be sent to the LLM provider',
-      );
-    }
-
-    const messages = buildContextResolutionPrompt(claimA.content, claimB.content);
-    const result = validateTruthResolution(await this.llmProvider.json(messages));
-
-    const now = new Date().toISOString();
-    const newState = result.resolution === 'context_dependent' ? 'context_dependent' : 'resolved';
-    const conditions = result.conditions ? JSON.stringify(result.conditions) : null;
-    const updateTruth = this.db.transaction(() => {
-      const activate = (id: string, type: string): void => {
-        if (type === 'semantic') {
-          this.db
-            .prepare("UPDATE semantics SET state = 'active', conditions = NULL WHERE id = ?")
-            .run(id);
-          refreshVectorRow(this.db, 'semantics', id);
-        } else {
-          this.db.prepare('UPDATE episodes SET superseded_by = NULL WHERE id = ?').run(id);
-          refreshVectorRow(this.db, 'episodes', id);
-        }
-      };
-      const supersede = (id: string, type: string, winnerId: string): void => {
-        if (type === 'semantic') {
-          this.db
-            .prepare("UPDATE semantics SET state = 'superseded', conditions = NULL WHERE id = ?")
-            .run(id);
-          refreshVectorRow(this.db, 'semantics', id);
-        } else {
-          this.db.prepare('UPDATE episodes SET superseded_by = ? WHERE id = ?').run(winnerId, id);
-          refreshVectorRow(this.db, 'episodes', id);
-        }
-      };
-      const markContextDependent = (id: string, type: string): void => {
-        if (type === 'semantic') {
-          this.db
-            .prepare(
-              "UPDATE semantics SET state = 'context_dependent', conditions = ? WHERE id = ?",
-            )
-            .run(conditions, id);
-          refreshVectorRow(this.db, 'semantics', id);
-        } else {
-          this.db.prepare('UPDATE episodes SET superseded_by = NULL WHERE id = ?').run(id);
-          refreshVectorRow(this.db, 'episodes', id);
-        }
-      };
-
-      if (result.resolution === 'a_wins') {
-        activate(contradiction.claim_a_id, contradiction.claim_a_type);
-        supersede(contradiction.claim_b_id, contradiction.claim_b_type, contradiction.claim_a_id);
-      } else if (result.resolution === 'b_wins') {
-        activate(contradiction.claim_b_id, contradiction.claim_b_type);
-        supersede(contradiction.claim_a_id, contradiction.claim_a_type, contradiction.claim_b_id);
-      } else {
-        markContextDependent(contradiction.claim_a_id, contradiction.claim_a_type);
-        markContextDependent(contradiction.claim_b_id, contradiction.claim_b_type);
-      }
-
-      this.db
-        .prepare(
-          `
-          UPDATE contradictions SET state = ?, resolution = ?, resolved_at = ?
-          WHERE id = ?
-        `,
-        )
-        .run(newState, JSON.stringify(result), now, contradictionId);
-    });
-    updateTruth();
-
-    return result;
-  }
-
-  _loadClaimContent(
-    claimId: string,
-    claimType: string,
-    agent?: string,
-  ): { content: string; isPrivate: boolean } {
-    const agentClause = agent ? ' AND agent = ?' : '';
-    const params = agent ? [claimId, agent] : [claimId];
-    if (claimType === 'semantic') {
-      const row = this.db
-        .prepare(`SELECT content, "private" FROM semantics WHERE id = ?${agentClause}`)
-        .get(...params) as (ContentRow & { private: number }) | undefined;
-      if (!row) throw new Error(`Semantic memory not found: ${claimId}`);
-      return { content: row.content, isPrivate: row.private === 1 };
-    } else if (claimType === 'episodic') {
-      const row = this.db
-        .prepare(`SELECT content, "private" FROM episodes WHERE id = ?${agentClause}`)
-        .get(...params) as (ContentRow & { private: number }) | undefined;
-      if (!row) throw new Error(`Episode not found: ${claimId}`);
-      return { content: row.content, isPrivate: row.private === 1 };
-    }
-    throw new Error(`Unknown claim type: ${claimType}`);
+    return resolveContradiction(
+      this.db,
+      this.llmProvider,
+      contradictionId,
+      requireAgent(options.agent, this.agent),
+    );
   }
 
   consolidationHistory(): ConsolidationRunRow[] {
@@ -1141,79 +942,9 @@ export class Audrey extends EventEmitter {
   }
 
   memoryStatus(): MemoryStatusResult {
-    // Live rows only: a forgotten or superseded row has no vector by design
-    // (db.ts liveRowClause), so counting it here would report a healthy
-    // index as broken — and in strict mode Guard blocks on that report.
-    const count = (sql: string): number => (this.db.prepare(sql).get() as CountRow).c;
-    const episodes = count(`SELECT COUNT(*) as c FROM episodes WHERE ${liveRowClause('episodes')}`);
-    const semantics = count(
-      `SELECT COUNT(*) as c FROM semantics WHERE ${liveRowClause('semantics')}`,
-    );
-    const procedures = count(
-      `SELECT COUNT(*) as c FROM procedures WHERE ${liveRowClause('procedures')}`,
-    );
-    const searchableEpisodes = count(
-      `SELECT COUNT(*) as c FROM episodes WHERE embedding IS NOT NULL AND ${liveRowClause('episodes')}`,
-    );
-    const searchableSemantics = count(
-      `SELECT COUNT(*) as c FROM semantics WHERE embedding IS NOT NULL AND ${liveRowClause('semantics')}`,
-    );
-    const searchableProcedures = count(
-      `SELECT COUNT(*) as c FROM procedures WHERE embedding IS NOT NULL AND ${liveRowClause('procedures')}`,
-    );
-
-    let vecEpisodes = 0,
-      vecSemantics = 0,
-      vecProcedures = 0;
-    try {
-      vecEpisodes = (this.db.prepare('SELECT COUNT(*) as c FROM vec_episodes').get() as CountRow).c;
-      vecSemantics = (this.db.prepare('SELECT COUNT(*) as c FROM vec_semantics').get() as CountRow)
-        .c;
-      vecProcedures = (
-        this.db.prepare('SELECT COUNT(*) as c FROM vec_procedures').get() as CountRow
-      ).c;
-    } catch {
-      // vec tables may not exist if no dimensions configured
-    }
-
-    const dimsRow = this.db
-      .prepare("SELECT value FROM audrey_config WHERE key = 'dimensions'")
-      .get() as ConfigRow | undefined;
-    const dimensions = dimsRow ? parseInt(dimsRow.value, 10) : null;
-    const versionRow = this.db
-      .prepare("SELECT value FROM audrey_config WHERE key = 'schema_version'")
-      .get() as ConfigRow | undefined;
-    const schemaVersion = versionRow ? parseInt(versionRow.value, 10) : 0;
-
-    const device = this.embeddingProvider._actualDevice ?? this.embeddingProvider.device ?? null;
-
-    // A live row with no vector is a hole in recall: unhealthy, and in
-    // strict mode Guard blocks on it. A vector whose row has since been
-    // superseded is the other way round, invisible to recall and cleared by
-    // the next maintenance sweep, and an older writer can put one back at
-    // any time, so a surplus only asks for a re-embed.
-    const healthy =
-      vecEpisodes >= episodes && vecSemantics >= semantics && vecProcedures >= procedures;
-    const reembedRecommended =
-      searchableEpisodes !== vecEpisodes ||
-      searchableSemantics !== vecSemantics ||
-      searchableProcedures !== vecProcedures;
-
     return {
-      episodes,
-      vec_episodes: vecEpisodes,
-      semantics,
-      vec_semantics: vecSemantics,
-      procedures,
-      vec_procedures: vecProcedures,
-      searchable_episodes: searchableEpisodes,
-      searchable_semantics: searchableSemantics,
-      searchable_procedures: searchableProcedures,
-      dimensions,
-      schema_version: schemaVersion,
-      device: device ?? null,
-      healthy,
-      reembed_recommended: reembedRecommended,
+      ...vectorIndexStatus(this.db, this.embeddingProvider.dimensions),
+      device: this.embeddingProvider._actualDevice ?? this.embeddingProvider.device ?? null,
       pending_consolidation_count: this._pendingPostEncodeIds.size,
       embedding_warm: this._embeddingWarm,
       warmup_duration_ms: this._warmupDurationMs,
@@ -1352,19 +1083,32 @@ export class Audrey extends EventEmitter {
     return exportMemories(this.db);
   }
 
-  async import(snapshot: unknown): Promise<void> {
-    return importMemories(this.db, this.embeddingProvider, snapshot);
+  import(snapshot: unknown): Promise<void> {
+    return this._trackWrite(async () => {
+      // Resize an empty store only. An occupied store rejects the import
+      // without sending its existing memories to the new provider.
+      if (this._migrationPending && isDatabaseEmpty(this.db)) await this._ensureMigrated();
+      await importMemories(this.db, this.embeddingProvider, snapshot);
+    });
   }
 
   startAutoConsolidate(intervalMs: number, options: Partial<ConsolidationOptions> = {}): void {
-    if (intervalMs < 1000) {
-      throw new Error('Auto-consolidation interval must be at least 1000ms');
+    if (this._closed || this._closing) throw new Error('Audrey is closing or closed');
+    if (!Number.isInteger(intervalMs) || intervalMs < 1000 || intervalMs > 2_147_483_647) {
+      throw new Error(
+        'Auto-consolidation interval must be an integer between 1000 and 2147483647 ms',
+      );
     }
     if (this._autoConsolidateTimer) {
       throw new Error('Auto-consolidation is already running');
     }
     this._autoConsolidateTimer = setInterval(() => {
-      this.consolidate(options).catch(err => this.emit('error', err));
+      if (this._autoConsolidation) return;
+      this._autoConsolidation = this.consolidate(options)
+        .catch(err => this._reportError(err, 'auto-consolidate'))
+        .finally(() => {
+          this._autoConsolidation = null;
+        });
     }, intervalMs);
     if (typeof this._autoConsolidateTimer.unref === 'function') {
       this._autoConsolidateTimer.unref();
@@ -1540,20 +1284,23 @@ export class Audrey extends EventEmitter {
     closeDatabase(this.db);
   }
 
-  async closeAsync(timeoutMs = 5000): Promise<PostEncodeQueueDrainResult | undefined> {
-    if (this._closed) return undefined;
-    let result: PostEncodeQueueDrainResult | undefined;
-    if (this._pendingPostEncodeIds.size > 0) {
-      result = await this.drainPostEncodeQueue(timeoutMs);
-    }
-    this._closed = true;
+  closeAsync(timeoutMs = 5000): Promise<PostEncodeQueueDrainResult | undefined> {
+    if (this._closed) return Promise.resolve(undefined);
+    if (this._closing) return this._closing;
     this.stopAutoConsolidate();
-    closeDatabase(this.db);
-    return result;
+    this._closing = (async () => {
+      const busy =
+        this._pendingWrites.size || this._autoConsolidation || this._pendingPostEncodeIds.size;
+      const result = busy ? await this._drain(true, timeoutMs) : undefined;
+      this._closed = true;
+      closeDatabase(this.db);
+      return result;
+    })();
+    return this._closing;
   }
 
   async waitForIdle(): Promise<void> {
-    await this._postEncodeQueue;
+    await this._drain(true);
   }
 
   observeTool(
@@ -1888,7 +1635,7 @@ export interface PromoteResult {
 // Re-exports so the rules-compiler output is easy to consume by callers.
 export type { RuleDoc };
 
-function db_prepare_get_status(db: Database, runId: string): StatusRow | undefined {
+function readConsolidationStatus(db: Database, runId: string): StatusRow | undefined {
   return db.prepare('SELECT status FROM consolidation_runs WHERE id = ?').get(runId) as
     StatusRow | undefined;
 }

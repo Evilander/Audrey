@@ -37,6 +37,7 @@ export async function validateMemory(
     llmProvider?: LLMProvider | null;
     embeddingVector?: number[];
     embeddingBuffer?: Buffer;
+    requireStoredEpisode?: boolean;
   } = {},
 ): Promise<ValidateResult> {
   const {
@@ -53,10 +54,18 @@ export async function validateMemory(
       embeddingVector ?? (await embeddingProvider.embed(episode.content)),
     );
 
-  const episodeRow = db
-    .prepare('SELECT agent, "private" FROM episodes WHERE id = ?')
-    .get(episode.id) as (AgentRow & { private: number }) | undefined;
+  const readEpisode = db.prepare(
+    'SELECT agent, "private", superseded_by FROM episodes WHERE id = ?',
+  );
+  const episodeRow = readEpisode.get(episode.id) as
+    (AgentRow & { private: number; superseded_by: string | null }) | undefined;
   const episodeAgent = requireAgent(episode.agent ?? episodeRow?.agent, 'default');
+  if (
+    (options.requireStoredEpisode && !episodeRow) ||
+    (episodeRow && (episodeRow.superseded_by || episodeRow.agent !== episodeAgent))
+  ) {
+    return { action: 'none' };
+  }
   // Fail closed: an episode whose row cannot be read is treated as private,
   // so a missing/late row can never open the cloud contradiction path.
   const episodeIsPrivate = episodeRow ? episodeRow.private === 1 : true;
@@ -104,9 +113,19 @@ export async function validateMemory(
     const reinforce = db.transaction(() => {
       // Re-read evidence inside the transaction to avoid lost updates under concurrency.
       const current = db
-        .prepare('SELECT evidence_episode_ids FROM semantics WHERE id = ?')
-        .get(matchId) as { evidence_episode_ids: string | null } | undefined;
-      const existing = safeJsonParse<string[]>(current?.evidence_episode_ids ?? null, []);
+        .prepare(
+          "SELECT evidence_episode_ids FROM semantics WHERE id = ? AND agent = ? AND state IN ('active','context_dependent')",
+        )
+        .get(matchId, episodeAgent) as { evidence_episode_ids: string | null } | undefined;
+      if (!current) return false;
+      if (
+        options.requireStoredEpisode &&
+        !db
+          .prepare('SELECT 1 FROM episodes WHERE id = ? AND agent = ? AND superseded_by IS NULL')
+          .get(episode.id, episodeAgent)
+      )
+        return false;
+      const existing = safeJsonParse<string[]>(current.evidence_episode_ids, []);
       const wasAdded = !existing.includes(episode.id);
       if (wasAdded) {
         existing.push(episode.id);
@@ -137,8 +156,9 @@ export async function validateMemory(
         episodeIsPrivate ? 1 : 0,
         matchId,
       );
+      return true;
     });
-    reinforce();
+    if (!reinforce.immediate()) return { action: 'none' };
 
     return {
       action: 'reinforced',
@@ -198,16 +218,32 @@ export async function validateMemory(
             ? { type: verdict.resolution, explanation: verdict.explanation }
             : null;
 
-      let contradictionId = '';
+      const match = bestMatch;
       const recordContradiction = db.transaction(() => {
-        contradictionId = createContradiction(
-          db,
-          matchId,
-          'semantic',
-          episode.id,
-          'episodic',
-          resolution,
-        );
+        // The LLM call released control. A purge or an earlier verdict must
+        // not be undone by a stale background task.
+        const live = db
+          .prepare(
+            `
+          SELECT 1 FROM episodes e, semantics s
+          WHERE e.id = ? AND e.agent = ? AND e.content = ?
+            AND e.superseded_by IS NULL AND e."private" = 0
+            AND s.id = ? AND s.agent = ? AND s.content = ?
+            AND s.state = ? AND s.conditions IS ? AND s."private" = 0
+        `,
+          )
+          .get(
+            episode.id,
+            episodeAgent,
+            episode.content,
+            match.id,
+            episodeAgent,
+            match.content,
+            match.state,
+            match.conditions,
+          );
+        if (!live) return;
+        const id = createContradiction(db, matchId, 'semantic', episode.id, 'episodic', resolution);
         if (verdict.resolution === 'new_wins') {
           db.prepare("UPDATE semantics SET state = 'disputed' WHERE id = ?").run(matchId);
         } else if (verdict.resolution === 'context_dependent' && verdict.conditions) {
@@ -215,8 +251,10 @@ export async function validateMemory(
             "UPDATE semantics SET state = 'context_dependent', conditions = ? WHERE id = ?",
           ).run(JSON.stringify(verdict.conditions), matchId);
         }
+        return id;
       });
-      recordContradiction();
+      const contradictionId = recordContradiction.immediate();
+      if (!contradictionId) return { action: 'none' };
 
       return {
         action: 'contradiction',
