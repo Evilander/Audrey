@@ -3183,6 +3183,9 @@ describe('MCP doctor automation: hook version skew (6d)', () => {
       },
       nodeVersion: '22.16.0',
       projectDir: workDir,
+      // This fixture checks package versions. A real app-server probe can
+      // outlive the test and hold its temporary Codex home open on Windows.
+      codexHooksProbe: () => ({ hooks: [], warnings: [], errors: [] }),
       codexCliRunner: args => {
         if (args.join(' ') === 'features --help') {
           return 'Commands:\n  list\n  enable\n  disable\n';

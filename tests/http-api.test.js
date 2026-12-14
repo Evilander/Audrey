@@ -766,6 +766,32 @@ describe('HTTP API', () => {
     expect(res.status).toBe(403);
   });
 
+  it('rejects malformed deletion options before making any change', async () => {
+    const adminApp = createApp(audrey, { adminToolsEnabled: true });
+    const query = 'keep this note';
+    const id = await audrey.encode({
+      content: query,
+      source: 'inference',
+      waitForConsolidation: true,
+    });
+    for (const body of [
+      { id, purge: 'false' },
+      { query, minSimilarity: 'oops' },
+      { query: '   ', purge: true },
+      { query, purge: 1 },
+    ]) {
+      const res = await adminApp.request('/v1/forget', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      expect(audrey.db.prepare('SELECT id, superseded_by FROM episodes').all()).toEqual([
+        { id, superseded_by: null },
+      ]);
+    }
+  });
+
   it('POST /v1/forget returns error for missing params when admin tools are enabled', async () => {
     const adminApp = createApp(audrey, { adminToolsEnabled: true });
     const res = await adminApp.request('/v1/forget', {

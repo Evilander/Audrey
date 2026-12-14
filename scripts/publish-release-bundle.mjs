@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = process.cwd();
-const DEFAULT_VERSION = '1.1.1';
+const DEFAULT_VERSION = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version;
 const DEFAULT_REMOTE = 'https://github.com/Evilander/Audrey.git';
 
 function defaultReleaseBundle(version = DEFAULT_VERSION) {

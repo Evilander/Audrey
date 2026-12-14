@@ -1,5 +1,7 @@
 import Database from './sqlite.js';
 import type { EmbeddingProvider, ForgetResult, MemoryType, PurgeResult } from './types.js';
+import { assertEmbedding, MockEmbeddingProvider } from './embedding.js';
+import { requireAgent, safeJsonParse } from './utils.js';
 import { deleteFTSEpisode, deleteFTSSemantic, deleteFTSProcedure } from './fts.js';
 import { commandFromFailureRecord, profileShellCommand } from './shell-command.js';
 
@@ -15,10 +17,36 @@ interface DerivedRow {
 interface SimilarityRow {
   id: string;
   similarity: number;
-  type: MemoryType;
 }
 
-function deleteAnchors(db: Database, memoryId: string): void {
+const MEMORY_TABLES = ['episodes', 'semantics', 'procedures'] as const;
+type MemoryTable = (typeof MEMORY_TABLES)[number];
+const MEMORY_TYPES: Record<MemoryTable, MemoryType> = {
+  episodes: 'episodic',
+  semantics: 'semantic',
+  procedures: 'procedural',
+};
+const REMOVE_TEXT = {
+  episodes: deleteFTSEpisode,
+  semantics: deleteFTSSemantic,
+  procedures: deleteFTSProcedure,
+};
+
+function removeFromIndexes(db: Database, table: MemoryTable, id: string): void {
+  db.prepare(`DELETE FROM vec_${table} WHERE id = ?`).run(id);
+  REMOVE_TEXT[table](db, id);
+}
+
+function purgeRow(db: Database, table: MemoryTable, id: string): void {
+  removeFromIndexes(db, table, id);
+  if (table === 'episodes') {
+    db.prepare('UPDATE episodes SET supersedes = NULL WHERE supersedes = ?').run(id);
+  }
+  db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+  deleteRelatedRecords(db, id);
+}
+
+function deleteRelatedRecords(db: Database, memoryId: string): void {
   db.prepare('DELETE FROM memory_anchors WHERE memory_id = ?').run(memoryId);
   db.prepare('DELETE FROM causal_links WHERE cause_id = ? OR effect_id = ?').run(
     memoryId,
@@ -30,7 +58,7 @@ function deleteAnchors(db: Database, memoryId: string): void {
 }
 
 /**
- * Purge every semantic/procedural row derived from the given episode. The
+ * Purge an episode and every semantic/procedural row derived from it. The
  * derived content was extracted from a cluster that included the purged
  * episode, so it can restate what the episode said — deleting the episode
  * alone would leave that text recallable forever. Surviving evidence
@@ -38,10 +66,7 @@ function deleteAnchors(db: Database, memoryId: string): void {
  * the next consolidation pass can re-derive a principle without the purged
  * content.
  */
-function purgeDerivedFromEpisode(
-  db: Database,
-  episodeId: string,
-): { semantics: number; procedures: number } {
+function purgeEpisode(db: Database, episodeId: string): { semantics: number; procedures: number } {
   const findDerived = (table: 'semantics' | 'procedures'): DerivedRow[] =>
     db
       .prepare(
@@ -56,40 +81,20 @@ function purgeDerivedFromEpisode(
       .all(episodeId) as DerivedRow[];
 
   const survivors = new Set<string>();
-  const collectSurvivors = (row: DerivedRow): void => {
-    let ids: unknown;
-    try {
-      ids = row.evidence_episode_ids ? JSON.parse(row.evidence_episode_ids) : [];
-    } catch {
-      ids = [];
-    }
-    if (!Array.isArray(ids)) return;
-    for (const evidenceId of ids) {
-      if (typeof evidenceId === 'string' && evidenceId !== episodeId) {
-        survivors.add(evidenceId);
+  const counts = { semantics: 0, procedures: 0 };
+  for (const table of ['semantics', 'procedures'] as const) {
+    for (const row of findDerived(table)) {
+      const ids = safeJsonParse<unknown>(row.evidence_episode_ids, []);
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === 'string' && id !== episodeId) survivors.add(id);
+        }
       }
+      purgeRow(db, table, row.id);
+      counts[table]++;
     }
-  };
-
-  let semantics = 0;
-  for (const row of findDerived('semantics')) {
-    collectSurvivors(row);
-    db.prepare('DELETE FROM vec_semantics WHERE id = ?').run(row.id);
-    db.prepare('DELETE FROM semantics WHERE id = ?').run(row.id);
-    deleteFTSSemantic(db, row.id);
-    deleteAnchors(db, row.id);
-    semantics++;
   }
-
-  let procedures = 0;
-  for (const row of findDerived('procedures')) {
-    collectSurvivors(row);
-    db.prepare('DELETE FROM vec_procedures WHERE id = ?').run(row.id);
-    db.prepare('DELETE FROM procedures WHERE id = ?').run(row.id);
-    deleteFTSProcedure(db, row.id);
-    deleteAnchors(db, row.id);
-    procedures++;
-  }
+  purgeRow(db, 'episodes', episodeId);
 
   if (survivors.size > 0) {
     const ids = [...survivors];
@@ -111,7 +116,7 @@ function purgeDerivedFromEpisode(
     ).run(...ids);
   }
 
-  return { semantics, procedures };
+  return counts;
 }
 
 export function forgetMemory(
@@ -119,65 +124,37 @@ export function forgetMemory(
   id: string,
   { purge = false }: { purge?: boolean } = {},
 ): ForgetResult {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string');
+  if (typeof purge !== 'boolean') throw new Error('purge must be a boolean');
   const performForget = db.transaction((): ForgetResult => {
-    const episode = db.prepare('SELECT id FROM episodes WHERE id = ?').get(id) as IdRow | undefined;
-    if (episode) {
-      if (purge) {
-        // Cascade before deleting the episode so its id is still resolvable.
-        const cascaded = purgeDerivedFromEpisode(db, id);
-        db.prepare('DELETE FROM vec_episodes WHERE id = ?').run(id);
-        db.prepare('UPDATE episodes SET supersedes = NULL WHERE supersedes = ?').run(id);
-        db.prepare('DELETE FROM episodes WHERE id = ?').run(id);
-        deleteFTSEpisode(db, id);
-        deleteAnchors(db, id);
-        return {
-          id,
-          type: 'episodic',
-          purged: true,
-          cascadedSemantics: cascaded.semantics,
-          cascadedProcedures: cascaded.procedures,
-        };
-      }
-      // Soft forget deliberately does not cascade: the episode row itself
-      // survives as superseded, so derived rows hold nothing the database
-      // no longer holds. Purge is the erasure path.
-      db.prepare("UPDATE episodes SET superseded_by = 'forgotten' WHERE id = ?").run(id);
-      db.prepare('DELETE FROM vec_episodes WHERE id = ?').run(id);
-      deleteFTSEpisode(db, id);
-      return { id, type: 'episodic', purged: false };
+    // Older snapshots could reuse an id across types. Reject ambiguous ids
+    // before touching any data, including for a nearest-neighbor match.
+    const matches = MEMORY_TABLES.filter(table =>
+      db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id),
+    );
+    const [table] = matches;
+    if (!table) throw new Error(`Memory not found: ${id}`);
+    if (matches.length !== 1) throw new Error(`Ambiguous memory id: ${id}`);
+    const type = MEMORY_TYPES[table];
+    if (purge && table === 'episodes') {
+      const cascaded = purgeEpisode(db, id);
+      return {
+        id,
+        type,
+        purged: true,
+        cascadedSemantics: cascaded.semantics,
+        cascadedProcedures: cascaded.procedures,
+      };
     }
-
-    const semantic = db.prepare('SELECT id FROM semantics WHERE id = ?').get(id) as
-      IdRow | undefined;
-    if (semantic) {
-      if (purge) {
-        db.prepare('DELETE FROM vec_semantics WHERE id = ?').run(id);
-        db.prepare('DELETE FROM semantics WHERE id = ?').run(id);
-        deleteAnchors(db, id);
-      } else {
-        db.prepare("UPDATE semantics SET state = 'superseded' WHERE id = ?").run(id);
-        db.prepare('DELETE FROM vec_semantics WHERE id = ?').run(id);
-      }
-      deleteFTSSemantic(db, id);
-      return { id, type: 'semantic', purged: purge };
+    if (purge) {
+      purgeRow(db, table, id);
+    } else {
+      // Soft forget leaves the source row and its derived memories intact.
+      const change = table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
+      db.prepare(`UPDATE ${table} SET ${change} WHERE id = ?`).run(id);
+      removeFromIndexes(db, table, id);
     }
-
-    const procedure = db.prepare('SELECT id FROM procedures WHERE id = ?').get(id) as
-      IdRow | undefined;
-    if (procedure) {
-      if (purge) {
-        db.prepare('DELETE FROM vec_procedures WHERE id = ?').run(id);
-        db.prepare('DELETE FROM procedures WHERE id = ?').run(id);
-        deleteAnchors(db, id);
-      } else {
-        db.prepare("UPDATE procedures SET state = 'superseded' WHERE id = ?").run(id);
-        db.prepare('DELETE FROM vec_procedures WHERE id = ?').run(id);
-      }
-      deleteFTSProcedure(db, id);
-      return { id, type: 'procedural', purged: purge };
-    }
-
-    throw new Error(`Memory not found: ${id}`);
+    return { id, type, purged: purge };
   });
 
   return performForget.immediate();
@@ -235,55 +212,88 @@ export function retireReadOnlyProbeFailures(db: Database): number {
 }
 
 export function purgeMemories(db: Database): PurgeResult {
-  const selectDeadEpisodes = db.prepare('SELECT id FROM episodes WHERE superseded_by IS NOT NULL');
-  const selectDeadSemantics = db.prepare(
-    "SELECT id FROM semantics WHERE state IN ('superseded', 'dormant', 'rolled_back')",
-  );
-  const selectDeadProcedures = db.prepare(
-    "SELECT id FROM procedures WHERE state IN ('superseded', 'dormant', 'rolled_back')",
-  );
+  // Select dead rows under the same lock as deletion. Episode cascades
+  // run first, so derived rows are counted exactly once.
+  return db
+    .transaction(() => {
+      const counts = { episodes: 0, semantics: 0, procedures: 0 };
+      const dead = db
+        .prepare('SELECT id FROM episodes WHERE superseded_by IS NOT NULL')
+        .all() as IdRow[];
+      for (const { id } of dead) {
+        const cascaded = purgeEpisode(db, id);
+        counts.episodes++;
+        counts.semantics += cascaded.semantics;
+        counts.procedures += cascaded.procedures;
+      }
+      for (const table of ['semantics', 'procedures'] as const) {
+        const rows = db
+          .prepare(
+            `SELECT id FROM ${table} WHERE state IN ('superseded', 'dormant', 'rolled_back')`,
+          )
+          .all() as IdRow[];
+        for (const { id } of rows) {
+          purgeRow(db, table, id);
+          counts[table]++;
+        }
+      }
+      return counts;
+    })
+    .immediate();
+}
 
-  let episodes = 0;
-  let semantics = 0;
-  let procedures = 0;
+function eligibleRows(table: MemoryTable, owner?: string): string {
+  const live =
+    table === 'episodes' ? 'superseded_by IS NULL' : "state IN ('active', 'context_dependent')";
+  return owner ? `${live} AND agent = ?` : live;
+}
 
-  // Read inside the transaction so we never delete something a concurrent
-  // writer just resurrected, and so the returned counts match what we
-  // actually purged.
-  const purgeAll = db.transaction(() => {
-    for (const row of selectDeadEpisodes.all() as IdRow[]) {
-      // The soft-forget -> purge flow is the standard erasure path, so the
-      // bulk purge must cascade exactly like forgetMemory's purge branch:
-      // derived rows restating a dead episode's content go with it.
-      const cascaded = purgeDerivedFromEpisode(db, row.id);
-      semantics += cascaded.semantics;
-      procedures += cascaded.procedures;
-      db.prepare('DELETE FROM vec_episodes WHERE id = ?').run(row.id);
-      db.prepare('UPDATE episodes SET supersedes = NULL WHERE supersedes = ?').run(row.id);
-      db.prepare('DELETE FROM episodes WHERE id = ?').run(row.id);
-      deleteFTSEpisode(db, row.id);
-      deleteAnchors(db, row.id);
-      episodes++;
+// Mock embeddings hash the entire input. Cosine distance between two hashes
+// is unrelated to meaning and cannot justify deleting a row. Require a unique
+// literal match with the requested fraction of the stored text covered.
+function literalMatch(db: Database, query: string, minimum: number, owner?: string): string | null {
+  let id: string | null = null;
+  for (const table of MEMORY_TABLES) {
+    const matches = db
+      .prepare(
+        `
+      SELECT id FROM ${table}
+      WHERE ${eligibleRows(table, owner)}
+        AND instr(lower(content), lower(?)) > 0 AND length(?) >= length(content) * ?
+      LIMIT 2
+    `,
+      )
+      .all(...(owner ? [owner] : []), query, query, minimum) as IdRow[];
+    for (const match of matches) {
+      if (id !== null) return null;
+      id = match.id;
     }
-    for (const row of selectDeadSemantics.all() as IdRow[]) {
-      db.prepare('DELETE FROM vec_semantics WHERE id = ?').run(row.id);
-      db.prepare('DELETE FROM semantics WHERE id = ?').run(row.id);
-      deleteFTSSemantic(db, row.id);
-      deleteAnchors(db, row.id);
-      semantics++;
-    }
-    for (const row of selectDeadProcedures.all() as IdRow[]) {
-      db.prepare('DELETE FROM vec_procedures WHERE id = ?').run(row.id);
-      db.prepare('DELETE FROM procedures WHERE id = ?').run(row.id);
-      deleteFTSProcedure(db, row.id);
-      deleteAnchors(db, row.id);
-      procedures++;
-    }
-  });
+  }
+  return id;
+}
 
-  purgeAll.immediate();
-
-  return { episodes, semantics, procedures };
+function nearestMatch(db: Database, query: Buffer, minimum: number, owner?: string): string | null {
+  const candidates: SimilarityRow[] = [];
+  for (const table of MEMORY_TABLES) {
+    // Filter by liveness before KNN so a closer retired row cannot hide a
+    // match. Two candidates per table suffice to detect a tied best score.
+    const rows = db
+      .prepare(
+        `
+      SELECT v.id, (1.0 - v.distance) AS similarity
+      FROM vec_${table} v
+      WHERE v.embedding MATCH ? AND k = 2
+        ${owner ? 'AND v.agent = ?' : ''}
+        AND v.id IN (SELECT id FROM ${table} WHERE ${eligibleRows(table, owner)})
+    `,
+      )
+      .all(query, ...(owner ? [owner, owner] : [])) as SimilarityRow[];
+    candidates.push(...rows.filter(row => Number.isFinite(row.similarity)));
+  }
+  candidates.sort((a, b) => b.similarity - a.similarity);
+  const [best, next] = candidates;
+  if (!best || best.similarity < minimum || best.similarity === next?.similarity) return null;
+  return best.id;
 }
 
 export async function forgetByQuery(
@@ -296,57 +306,26 @@ export async function forgetByQuery(
     agent,
   }: { minSimilarity?: number; purge?: boolean; agent?: string } = {},
 ): Promise<ForgetResult | null> {
-  const queryVector = await embeddingProvider.embed(query);
-  const queryBuffer = embeddingProvider.vectorToBuffer(queryVector);
-
-  const candidates: SimilarityRow[] = [];
-  // Destructive lookups scope to the calling agent when one is given: a
-  // query embedded by one agent must not be able to delete another agent's
-  // closest memory. Unscoped remains available for explicit admin use.
-  const agentParams = agent ? [agent, agent] : [];
-
-  const epMatch = db
-    .prepare(
-      `
-    SELECT e.id, (1.0 - v.distance) AS similarity, 'episodic' AS type
-    FROM vec_episodes v JOIN episodes e ON e.id = v.id
-    WHERE v.embedding MATCH ? AND k = 1 AND e.superseded_by IS NULL
-      ${agent ? 'AND v.agent = ? AND e.agent = ?' : ''}
-  `,
-    )
-    .get(queryBuffer, ...agentParams) as SimilarityRow | undefined;
-  if (epMatch) candidates.push(epMatch);
-
-  const semMatch = db
-    .prepare(
-      `
-    SELECT s.id, (1.0 - v.distance) AS similarity, 'semantic' AS type
-    FROM vec_semantics v JOIN semantics s ON s.id = v.id
-    WHERE v.embedding MATCH ? AND k = 1 AND (s.state = 'active' OR s.state = 'context_dependent')
-      ${agent ? 'AND v.agent = ? AND s.agent = ?' : ''}
-  `,
-    )
-    .get(queryBuffer, ...agentParams) as SimilarityRow | undefined;
-  if (semMatch) candidates.push(semMatch);
-
-  const procMatch = db
-    .prepare(
-      `
-    SELECT p.id, (1.0 - v.distance) AS similarity, 'procedural' AS type
-    FROM vec_procedures v JOIN procedures p ON p.id = v.id
-    WHERE v.embedding MATCH ? AND k = 1 AND (p.state = 'active' OR p.state = 'context_dependent')
-      ${agent ? 'AND v.agent = ? AND p.agent = ?' : ''}
-  `,
-    )
-    .get(queryBuffer, ...agentParams) as SimilarityRow | undefined;
-  if (procMatch) candidates.push(procMatch);
-
-  if (candidates.length === 0) return null;
-
-  candidates.sort((a, b) => b.similarity - a.similarity);
-  const best = candidates[0]!;
-
-  if (best.similarity < minSimilarity) return null;
-
-  return forgetMemory(db, best.id, { purge });
+  if (typeof query !== 'string' || !query.trim())
+    throw new Error('query must be a non-empty string');
+  if (typeof purge !== 'boolean') throw new Error('purge must be a boolean');
+  if (!Number.isFinite(minSimilarity) || minSimilarity < 0 || minSimilarity > 1) {
+    throw new Error('minSimilarity must be a finite number between 0 and 1');
+  }
+  const owner = agent === undefined ? undefined : requireAgent(agent);
+  let buffer: Buffer | undefined;
+  if (!(embeddingProvider instanceof MockEmbeddingProvider)) {
+    const vector = await embeddingProvider.embed(query);
+    assertEmbedding(vector, embeddingProvider.dimensions);
+    buffer = embeddingProvider.vectorToBuffer(vector);
+  }
+  // Select and forget under the same writer lock.
+  return db
+    .transaction(() => {
+      const id = buffer
+        ? nearestMatch(db, buffer, minSimilarity, owner)
+        : literalMatch(db, query, minSimilarity, owner);
+      return id ? forgetMemory(db, id, { purge }) : null;
+    })
+    .immediate();
 }

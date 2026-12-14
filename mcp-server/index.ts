@@ -243,7 +243,9 @@ async function reembed(): Promise<void> {
     await initializeEmbeddingProvider(audrey.embeddingProvider);
     const { reembedAll } = await import('../src/migrate.js');
     const counts = await reembedAll(audrey.db, audrey.embeddingProvider, {
-      dropAndRecreate: dimensionsChanged,
+      // Rebuild all three indexes, including any orphan vectors left by
+      // older writers. The replacement is atomic even when the width changes.
+      dropAndRecreate: true,
     });
     console.log(
       `Done. Re-embedded: ${counts.episodes} episodes, ${counts.semantics} semantics, ${counts.procedures} procedures`,

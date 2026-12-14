@@ -67,6 +67,15 @@ describe('forgetMemory', () => {
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true });
   });
 
+  it('refuses an ambiguous memory id from an older snapshot', async () => {
+    const id = await encodeEpisode(db, embedding, { content: 'one', source: 'inference' });
+    await insertSemantic(db, embedding, id, 'two');
+    expect(() => forgetMemory(db, id, { purge: true })).toThrow(/ambiguous/i);
+    for (const table of ['episodes', 'vec_episodes', 'semantics', 'vec_semantics']) {
+      expect(db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(id)).toEqual({ id });
+    }
+  });
+
   it('soft-deletes an episode', async () => {
     const id = await encodeEpisode(db, embedding, {
       content: 'Stripe API returned 429',
@@ -279,6 +288,87 @@ describe('forgetByQuery', () => {
     });
 
     expect(result).toBeNull();
+  });
+
+  it.each([NaN, -1, Infinity, 1.1, null, 'invalid'])(
+    'rejects an invalid deletion threshold (%s)',
+    async minSimilarity => {
+      const id = await encodeEpisode(db, embedding, {
+        content: 'Keep this',
+        source: 'told-by-user',
+      });
+      await expect(
+        forgetByQuery(db, embedding, 'Keep this', { minSimilarity, purge: true }),
+      ).rejects.toThrow(/minSimilarity/);
+      expect(db.prepare('SELECT id FROM episodes').all()).toEqual([{ id }]);
+    },
+  );
+
+  it('never uses hash proximity to choose a deletion with mock embeddings', async () => {
+    const id = await encodeEpisode(db, embedding, {
+      content: 'The release train leaves tomorrow.',
+      source: 'inference',
+    });
+    const other = await encodeEpisode(db, embedding, {
+      content: 'Retain the release notes.',
+      source: 'inference',
+    });
+    await expect(
+      forgetByQuery(db, embedding, 'release train', { minSimilarity: 0.8 }),
+    ).resolves.toBeNull();
+    await expect(
+      forgetByQuery(db, embedding, 'release', { minSimilarity: 0, purge: true }),
+    ).resolves.toBeNull();
+    await expect(
+      forgetByQuery(db, embedding, 'unrelated text', { minSimilarity: 0, purge: true }),
+    ).resolves.toBeNull();
+    const match = await forgetByQuery(db, embedding, 'release train', { minSimilarity: 0.3 });
+    expect(match?.id).toBe(id);
+    expect(db.prepare('SELECT id FROM episodes WHERE superseded_by IS NULL').all()).toEqual([
+      { id: other },
+    ]);
+  });
+
+  it.each(['semantic', 'procedural'])(
+    'finds the nearest active %s even when a retired row is closer',
+    async type => {
+      const insert = type === 'semantic' ? insertSemantic : insertProcedure;
+      await insert(db, embedding, 'retired', 'exact match', 'dormant');
+      await insert(db, embedding, 'active', 'another memory');
+      const buffer = embedding.vectorToBuffer(await embedding.embed('exact match'));
+      const table = type === 'semantic' ? 'semantics' : 'procedures';
+      const almost = embedding.bufferToVector(buffer);
+      almost[0] += 0.1;
+      db.prepare(`DELETE FROM vec_${table} WHERE id='active'`).run();
+      db.prepare(
+        `INSERT INTO vec_${table}(id,agent,embedding,state) VALUES ('active','default',?,'active')`,
+      ).run(embedding.vectorToBuffer(almost));
+      // A semantic provider for which the inactive row ranks first.
+      const provider = {
+        dimensions: embedding.dimensions,
+        embed: async () => embedding.bufferToVector(buffer),
+        vectorToBuffer: vector => embedding.vectorToBuffer(vector),
+      };
+      const match = await forgetByQuery(db, provider, 'exact match', { agent: 'default' });
+      expect(match).toMatchObject({ id: 'active', type });
+      expect(db.prepare(`SELECT state FROM ${table} WHERE id='retired'`).get().state).toBe(
+        'dormant',
+      );
+    },
+  );
+
+  it('abstains when two live memories share the best vector score', async () => {
+    const vector = await embedding.embed('same');
+    for (const content of ['one', 'two']) {
+      await encodeEpisode(db, embedding, { content, source: 'told-by-user' }, { vector });
+    }
+    const provider = {
+      dimensions: embedding.dimensions,
+      embed: async () => vector,
+      vectorToBuffer: value => embedding.vectorToBuffer(value),
+    };
+    await expect(forgetByQuery(db, provider, 'same', { purge: true })).resolves.toBeNull();
+    expect(db.prepare('SELECT id FROM episodes').all()).toHaveLength(2);
   });
 
   it('supports purge on forgetByQuery', async () => {

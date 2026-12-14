@@ -13,11 +13,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   Audrey,
   LocalEmbeddingProvider,
+  readStoredDimensions,
   reembedAll,
   addCausalLink,
   runAutopilotHook,
@@ -468,6 +469,49 @@ describe('database lifecycle', () => {
     expect(a.memoryStatus().healthy).toBe(true);
   });
 
+  it('keeps the existing index until a CLI dimension change succeeds', async () => {
+    const a = store('cli-migration');
+    const id = await encode(a, 'still searchable after a failed migration');
+    const original = a.db.prepare('SELECT id, embedding FROM vec_episodes').get();
+    await a.closeAsync();
+    const run = provider =>
+      spawnSync(process.execPath, [cliPath, 'reembed'], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          AUDREY_DATA_DIR: a.dataDir,
+          AUDREY_EMBEDDING_PROVIDER: provider,
+          OPENAI_API_KEY: '',
+        },
+      });
+    const failed = run('openai');
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('OPENAI_API_KEY');
+    expect(readStoredDimensions(a.dataDir)).toBe(8);
+    const reopened = store('cli-migration');
+    expect(reopened.db.prepare('SELECT id, embedding FROM vec_episodes').get()).toEqual(original);
+    await reopened.closeAsync();
+    const retry = run('mock');
+    expect(retry.status, retry.stderr).toBe(0);
+    expect(readStoredDimensions(a.dataDir)).toBe(64);
+    const migrated = store('cli-migration', { embedding: { provider: 'mock', dimensions: 64 } });
+    expect(
+      migrated.db.prepare('SELECT id, length(embedding) bytes FROM vec_episodes').get(),
+    ).toEqual({ id, bytes: 256 });
+  });
+
+  it('retries a failed lazy dimension change without discarding live vectors', async () => {
+    const a = store('lazy');
+    const id = await encode(a, 'migration retry');
+    const next = store('lazy', { embedding: { provider: 'mock', dimensions: 16 } });
+    vi.spyOn(next.embeddingProvider, 'embedBatch').mockRejectedValueOnce(new Error('offline'));
+    await expect(next.recall('migration retry')).rejects.toThrow('offline');
+    expect(readStoredDimensions(a.dataDir)).toBe(8);
+    expect((await a.recall('migration retry', { retrieval: 'vector' }))[0].id).toBe(id);
+    expect((await next.recall('migration retry', { retrieval: 'vector' }))[0].id).toBe(id);
+    expect(readStoredDimensions(next.dataDir)).toBe(16);
+  });
+
   it('preserves the old index when an explicit re-embedding fails', async () => {
     const a = store(),
       id = await encode(a, 'retained vector');
@@ -589,6 +633,16 @@ describe('grounding and session changes', () => {
     ).toBe(branch);
   });
 
+  it('does not recreate records for an episode purged before background processing', async () => {
+    const a = store();
+    const cwd = project('ephemeral');
+    a.once('encode', ({ id }) => a.forget(id, { purge: true }));
+    await encode(a, 'See src/check.ts.', { context: { cwd } });
+    expect(a.export().memoryAnchors).toEqual([]);
+    const restored = store();
+    await restored.import(a.export());
+  });
+
   it('advances past unknown anchors without changing their last known truth', async () => {
     const a = store(),
       gone = project('gone'),
@@ -609,9 +663,8 @@ describe('grounding and session changes', () => {
     ).toBe('broken');
   });
 
-  it.each(['leaf', 'directory'])(
-    'refuses promotion through a %s symlink without overwriting its target',
-    async (kind, ctx) => {
+  for (const kind of ['leaf', 'directory']) {
+    it(`refuses promotion through a ${kind} symlink without overwriting its target`, async ctx => {
       const a = store(),
         cwd = project('promotion'),
         outside = project('outside');
@@ -637,8 +690,8 @@ describe('grounding and session changes', () => {
       await expect(a.promote({ yes: true, projectDir: cwd })).rejects.toThrow(/symlink|outside/);
       expect(readFileSync(victim, 'utf8')).toBe('keep this');
       expect(existsSync(join(outside, 'rules'))).toBe(false);
-    },
-  );
+    });
+  }
 
   it('reinjects changed standing and then suppresses the unchanged version', async () => {
     const a = store(),

@@ -37,7 +37,7 @@ const PAPER_FILES = [
   'docs/paper/output/arxiv/arxiv-manifest.json',
   'docs/paper/output/arxiv-compile-report.json',
 ];
-const OPTIONAL_PAPER_FILES = [
+const COMPILE_FILES = [
   'docs/paper/output/arxiv-compile/main.pdf',
   'docs/paper/output/arxiv-compile/arxiv-compile.log',
 ];
@@ -137,8 +137,11 @@ export async function writePaperSubmissionBundle(options = {}) {
 
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
-  const optionalFiles = OPTIONAL_PAPER_FILES.filter(source => existsSync(fromRoot(source)));
-  const files = [...PAPER_FILES, ...optionalFiles, ...BENCHMARK_FILES, ...SCHEMA_FILES]
+  // A pending or failed compile can leave files from an older run on disk.
+  // Only package the PDF and log when this report certifies a completed run.
+  const report = readJson('docs/paper/output/arxiv-compile-report.json');
+  const compileFiles = report.status === 'passed' ? COMPILE_FILES : [];
+  const files = [...PAPER_FILES, ...compileFiles, ...BENCHMARK_FILES, ...SCHEMA_FILES]
     .map(source => copyIntoBundle(source, outDir))
     .sort((a, b) => a.path.localeCompare(b.path));
   const guardSummary = readJson('benchmarks/output/guardbench-summary.json');

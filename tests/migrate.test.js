@@ -201,6 +201,25 @@ describe('reembedAll', () => {
     });
   });
 
+  it.each([
+    ['extra result', [Array(8).fill(1), Array(8).fill(2)]],
+    ['missing result', []],
+    ['non-finite', [Array(8).fill(NaN)]],
+    ['Float32 overflow', [Array(8).fill(1e100)]],
+    ['wrong dimension', [[1, 2]]],
+    ['zero norm', [Array(8).fill(0)]],
+  ])('preserves the old index on an invalid batch (%s)', async (_, vectors) => {
+    ({ db } = createDatabase(TEST_DIR, { dimensions: 8 }));
+    await encodeEpisode(db, provider8, { content: 'preserve me', source: 'told-by-user' });
+    const previous = db.prepare('SELECT id, embedding FROM vec_episodes').get();
+    provider8.embedBatch = async () => vectors;
+    await expect(reembedAll(db, provider8, { dropAndRecreate: true })).rejects.toThrow(
+      /embedBatch/,
+    );
+    expect(db.prepare('SELECT id, embedding FROM vec_episodes').get()).toEqual(previous);
+    expect(db.prepare('SELECT id, embedding FROM episodes').get()).toEqual(previous);
+  });
+
   it('uses embedBatch instead of per-row embed', async () => {
     ({ db } = createDatabase(TEST_DIR, { dimensions: 8 }));
     const emb = provider8.vectorToBuffer(await provider8.embed('ep one'));

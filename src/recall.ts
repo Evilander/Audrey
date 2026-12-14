@@ -12,6 +12,7 @@ import type {
   SemanticRow,
 } from './types.js';
 import { sourceReliability } from './confidence.js';
+import { assertEmbedding } from './embedding.js';
 import { groundingForMemories, describeBrokenGrounding, groundingModifier } from './grounding.js';
 import { requireAgent, resolveMemoryScope, safeJsonParse } from './utils.js';
 import { ftsIdsByType, fuseResults } from './hybrid-recall.js';
@@ -780,6 +781,7 @@ export async function* recallStream(
     const queryVector = profile
       ? await profile.measure('recall.embedding', () => embeddingProvider.embed(query))
       : await embeddingProvider.embed(query);
+    assertEmbedding(queryVector, embeddingProvider.dimensions);
     queryBuffer = profile
       ? profile.measureSync('recall.vector_to_buffer', () =>
           embeddingProvider.vectorToBuffer(queryVector),

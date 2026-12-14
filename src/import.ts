@@ -9,8 +9,7 @@ import { requireAgent } from './utils.js';
 import { redact, redactJson } from './redact.js';
 import { stripReservedTrustKeys } from './trust.js';
 import { restorePromotionLedger } from './events.js';
-
-const IMPORT_EMBED_BATCH_SIZE = 256;
+import { embedRows } from './embedding.js';
 
 const sourceSchema = z.enum([
   'direct-observation',
@@ -267,10 +266,6 @@ export const importSnapshotSchema = z.object({
 
 type ImportSnapshot = z.infer<typeof importSnapshotSchema>;
 
-interface CountRow {
-  c: number;
-}
-
 function jsonOrNull(value: unknown): string | null {
   return value == null ? null : JSON.stringify(value);
 }
@@ -292,7 +287,7 @@ function actionKeyFromMetadata(metadata: string | null | undefined): string | nu
   return actionKey && /^[a-f0-9]{64}$/.test(actionKey) ? actionKey : null;
 }
 
-function isDatabaseEmpty(db: Database): boolean {
+export function isDatabaseEmpty(db: Database): boolean {
   const tables = [
     'episodes',
     'semantics',
@@ -305,9 +300,39 @@ function isDatabaseEmpty(db: Database): boolean {
     'memory_anchors',
   ];
 
-  return tables.every(
-    table => (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as CountRow).c === 0,
-  );
+  return tables.every(table => !db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
+}
+
+// Forget, anchors and links look up memories by id alone. A collision across
+// tables would make those operations affect a different memory after restore.
+function validateMemoryIds({ episodes, semantics = [], procedures = [] }: ImportSnapshot): void {
+  const ids = new Set<string>();
+  for (const rows of [episodes, semantics, procedures]) {
+    for (const { id } of rows) {
+      if (ids.has(id)) throw new Error(`Duplicate memory id in snapshot: ${id}`);
+      ids.add(id);
+    }
+  }
+  const byId = new Map(episodes.map(episode => [episode.id, episode]));
+  const checked = new Set<string>();
+  for (const episode of episodes) {
+    if (!episode.supersedes || checked.has(episode.id)) continue;
+    const chain = new Set<string>();
+    let current = episode;
+    while (current.supersedes && !checked.has(current.id)) {
+      if (chain.has(current.id)) throw new Error('Cycle in snapshot supersedes chain');
+      chain.add(current.id);
+      const prior = byId.get(current.supersedes);
+      if (
+        !prior ||
+        requireAgent(prior.agent, 'default') !== requireAgent(current.agent, 'default')
+      ) {
+        throw new Error('supersedes must identify an episode owned by the acting agent');
+      }
+      current = prior;
+    }
+    for (const id of chain) checked.add(id);
+  }
 }
 
 /**
@@ -390,33 +415,6 @@ function sanitizeImportedMemories(snapshot: ImportSnapshot): void {
   }
 }
 
-async function embedImportedRows(
-  embeddingProvider: EmbeddingProvider,
-  rows: Array<{ content: string }>,
-): Promise<number[][]> {
-  const vectors: number[][] = [];
-  for (let offset = 0; offset < rows.length; offset += IMPORT_EMBED_BATCH_SIZE) {
-    const contents = rows.slice(offset, offset + IMPORT_EMBED_BATCH_SIZE).map(row => row.content);
-    const batch = await embeddingProvider.embedBatch(contents);
-    if (batch.length !== contents.length) {
-      throw new Error(
-        `Import embedding batch returned ${batch.length} vectors for ${contents.length} rows`,
-      );
-    }
-    if (
-      batch.some(
-        vector =>
-          vector.length !== embeddingProvider.dimensions ||
-          vector.some(value => !Number.isFinite(value)),
-      )
-    ) {
-      throw new Error('Import embedding batch returned an invalid vector');
-    }
-    vectors.push(...batch);
-  }
-  return vectors;
-}
-
 export async function importMemories(
   db: Database,
   embeddingProvider: EmbeddingProvider,
@@ -429,6 +427,7 @@ export async function importMemories(
   }
 
   const snapshot: ImportSnapshot = importSnapshotSchema.parse(rawSnapshot);
+  validateMemoryIds(snapshot);
   sanitizeImportedMemories(snapshot);
   const episodes = snapshot.episodes;
   const semantics = snapshot.semantics || [];
@@ -446,9 +445,9 @@ export async function importMemories(
   const isPrivateDerived = (row: { private?: number; evidence_episode_ids?: string[] }): number =>
     row.private === 1 || row.evidence_episode_ids?.some(id => privateEvidence.has(id)) ? 1 : 0;
 
-  const episodeVectors = await embedImportedRows(embeddingProvider, episodes);
-  const semanticVectors = await embedImportedRows(embeddingProvider, semantics);
-  const procedureVectors = await embedImportedRows(embeddingProvider, procedures);
+  const episodeVectors = await embedRows(embeddingProvider, episodes, 'Import episodes');
+  const semanticVectors = await embedRows(embeddingProvider, semantics, 'Import semantics');
+  const procedureVectors = await embedRows(embeddingProvider, procedures, 'Import procedures');
 
   const insertEpisode = db.prepare(`
     INSERT INTO episodes (id, content, embedding, source, agent, source_reliability, salience, context, affect, tags,
@@ -524,6 +523,9 @@ export async function importMemories(
       throw new Error('Cannot import into a database that is not empty');
     }
 
+    // Snapshots have no required row order. Link corrections only after every
+    // episode exists, keeping the foreign key check inside the transaction.
+    const linkCorrection = db.prepare('UPDATE episodes SET supersedes = ? WHERE id = ?');
     for (let i = 0; i < episodes.length; i++) {
       const ep = episodes[i]!;
       const ownerAgent = requireAgent(ep.agent, 'default');
@@ -544,7 +546,7 @@ export async function importMemories(
         ep.created_at,
         embeddingProvider.modelName,
         embeddingProvider.modelVersion,
-        ep.supersedes ?? null,
+        null,
         ep.superseded_by ?? null,
         ep.consolidated ?? 0,
         ep.private ?? 0,
@@ -562,6 +564,10 @@ export async function importMemories(
         );
       }
       insertFTSEpisode(db, ep.id, ep.content, ep.tags ?? null);
+    }
+
+    for (const ep of episodes) {
+      if (ep.supersedes) linkCorrection.run(ep.supersedes, ep.id);
     }
 
     for (let i = 0; i < semantics.length; i++) {
