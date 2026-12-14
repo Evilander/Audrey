@@ -28,6 +28,22 @@ function publicationPlan(args) {
 }
 
 describe('release source bundle defaults', () => {
+  it('uses the package version by default for both planning and source bundles', () => {
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+    const plan = spawnSync(process.execPath, ['scripts/prepare-release-cut.mjs', '--json'], {
+      encoding: 'utf8',
+    });
+    expect(plan.status, plan.stderr).toBe(0);
+    expect(JSON.parse(plan.stdout)).toMatchObject({
+      ok: true,
+      apply: false,
+      targetVersion: pkg.version,
+    });
+    expect(publicationPlan([]).bundle).toBe(
+      `.tmp/release-artifacts/audrey-${pkg.version}.git.bundle`,
+    );
+  });
+
   it('derives the default bundle from the selected release version', () => {
     expect(publicationPlan(['--version', '2.0.0']).bundle).toBe(
       '.tmp/release-artifacts/audrey-2.0.0.git.bundle',

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyArxivCompile } from '../../scripts/verify-arxiv-compile.mjs';
@@ -40,13 +40,35 @@ function ensure(relPath, build) {
   if (!existsSync(resolve(root, relPath))) build();
 }
 
-export default async function ensureReleaseArtifacts() {
-  // Force a deterministic, PDF-free arXiv compile state. A prior real LaTeX
-  // compile may have left a poisoned PDF behind; remove it so the paper bundle
-  // built by the tests never embeds a machine-local absolute path.
-  rmSync(resolve(root, 'docs/paper/output/arxiv-compile/main.pdf'), { force: true });
-  rmSync(resolve(root, 'docs/paper/output/arxiv-compile/arxiv-compile.log'), { force: true });
+async function preparePaperFixtures() {
+  const output = resolve(root, 'docs/paper/output');
+  const saved = mkdtempSync(resolve(output, '.before-vitest-'));
+  const originals = ['arxiv-compile-report.json', 'submission-bundle'];
+  const restore = () => {
+    for (const name of originals) {
+      const backup = resolve(saved, name);
+      if (!existsSync(backup)) continue;
+      const target = resolve(output, name);
+      rmSync(target, { force: true, recursive: true });
+      renameSync(backup, target);
+    }
+    rmSync(saved, { recursive: true, force: true });
+  };
+  try {
+    for (const name of originals) {
+      const target = resolve(output, name);
+      if (existsSync(target)) renameSync(target, resolve(saved, name));
+    }
+    await verifyArxivCompile({ commandExists: () => false, allowMissing: true });
+    generate('scripts/create-paper-submission-bundle.mjs');
+    return restore;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
 
+export default async function ensureReleaseArtifacts() {
   ensure('benchmarks/output/summary.json', () => generate('benchmarks/run.js'));
   ensure('benchmarks/output/guardbench-summary.json', () =>
     generate('benchmarks/guardbench.js', ['--check']),
@@ -69,9 +91,7 @@ export default async function ensureReleaseArtifacts() {
     generate('scripts/create-arxiv-source.mjs'),
   );
 
-  // Always (re)write a deterministic pending compile report and a fresh paper
-  // bundle so a prior real compile cannot leave a stale "compiled" report or a
-  // poisoned bundle behind.
-  await verifyArxivCompile({ commandExists: () => false, allowMissing: true });
-  generate('scripts/create-paper-submission-bundle.mjs');
+  // Vitest runs the returned teardown after all suites. Keep any real PDF,
+  // compiler log, report and completed submission bundle intact.
+  return preparePaperFixtures();
 }

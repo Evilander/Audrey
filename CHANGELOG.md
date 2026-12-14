@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Memory integrity
+
+- Batch encodes commit all rows, corrections and search indexes together. Failed batches emit no encode events.
+- Provider switches through the SDK and CLI preserve the existing vector index on failure. Embedding checks reject incomplete batches, ambiguous response ordering and invalid vectors. Health checks detect missing live IDs even when stale vectors keep the totals equal.
+- Snapshot imports restore out-of-order corrections and reject duplicate memory IDs, cycles and cross-agent correction links. Repeated full-text index rebuilds no longer duplicate results.
+- Forget operations validate deletion options, limit search to eligible memories and decline tied matches. Mock embeddings use a unique text match for deletion because hash proximity carries no meaning.
+- Queued checks and delayed model responses recheck their evidence before writing.
+- Asynchronous shutdown waits for pending encodes, imports and scheduled consolidation. Slow scheduled runs no longer overlap. Consolidation honors the configured similarity threshold.
+
+### Maintenance
+
+- Release plans default to the package version. Test setup preserves prior paper builds. Python packaging uses an SPDX license identifier.
+
 ## 2.1.1 - 2026-10-28
 
 ### ChatGPT sign-in

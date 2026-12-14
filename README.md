@@ -317,6 +317,14 @@ console.log(before.decision, before.evidence_ids, before.receipt_id);
 await memory.closeAsync();
 ```
 
+### Writing and closing a store
+
+Use `await memory.encodeBatch(rows)` when the rows belong together. Audrey validates and embeds the batch first, then commits episodes, correction links, vectors and text search entries together. A failed write leaves the entire batch out of the store. Encode events and background checks begin after commit.
+
+Use `await memory.waitForIdle()` to wait for in-flight encodes, imports, post-encode checks and scheduled consolidation. Await other SDK calls before shutdown. `await memory.closeAsync(timeoutMs)` stops the schedule and waits up to five seconds by default. If it returns `drained: false`, the store has closed with work outstanding. Check `pendingIds`, `pendingWrites` and `autoConsolidationPending` before retrying any write.
+
+`forgetByQuery` searches the acting agent's live memories by default. Its `minSimilarity` must be a finite number from 0 to 1. Semantic providers use cosine similarity and abstain if the best score is tied. The mock provider hashes text, so it requires a unique literal match and uses the fraction of stored text covered by the query as its score. Use a memory ID for an exact match. Only the boolean `purge: true` requests permanent deletion.
+
 ### REST sidecar
 
 ```bash
@@ -430,6 +438,8 @@ Local models download into the per-user cache on first use. Allow that first run
 
 Snapshot format 2 preserves grounding anchors, their last known state, and consolidation undo journals; older snapshots remain importable. Worktrees share a repository identity for recall, while grounding checks the checkout where an anchor was recorded. Rollback preserves earlier knowledge when undoing a merge. Legacy merges without an undo journal are refused when they cannot be reversed safely.
 
+To switch embedding models, back up the store, pause writers, configure the new provider and run `audrey reembed`. Run this even if both models use the same dimensions. The CLI and the `Audrey` SDK keep the previous index until all replacement vectors pass validation and the database transaction commits. If the provider fails, you can retry or reopen with the original provider. Check `audrey status --json --fail-on-unhealthy` before resuming writes.
+
 The REST API requires JSON request bodies and rejects cross-origin browser requests. Unauthenticated requests require a loopback host unless `AUDREY_ALLOW_NO_AUTH=1` is explicitly set. Configure `AUDREY_API_KEY` for network deployments.
 
 ### Production checklist
@@ -506,6 +516,6 @@ npm run python:release:check
 
 Live Zep runs require `ZEP_API_KEY`; `ZEP_GUARDBENCH_INGEST_DELAY_MS` tunes ingestion settling time. The external dry-run matrix proves adapter shape without credentials, while external evidence verification distinguishes pending runs from verified live evidence.
 
-Publication packaging verifies artifact hashes, source bundles, and path redaction. Release readiness separately reports source-control state, live remote-head verification, npm registry/auth readiness, and PyPI publish readiness. Pass `-- --target-version <version>` to the readiness commands when checking a release; the script's legacy default is `1.1.1`.
+Publication packaging verifies artifact hashes, source bundles, and path redaction. Release readiness separately reports source-control state, live remote-head verification, npm registry/auth readiness, and PyPI publish readiness. Release tools default to the version in `package.json`. To plan a new version, pass `-- --target-version <version>` to the cut and readiness commands. Review the plan before using `release:cut:apply` with the same target.
 
 MIT licensed. Built for agents that should get better at the work without becoming less accountable.

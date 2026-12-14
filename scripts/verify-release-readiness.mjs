@@ -10,7 +10,7 @@ import { verifyPaperClaims } from './verify-paper-claims.mjs';
 import { verifyPaperSubmissionBundle } from './verify-paper-submission-bundle.mjs';
 
 const ROOT = process.cwd();
-const DEFAULT_TARGET_VERSION = '1.1.1';
+const DEFAULT_TARGET_VERSION = readJson('package.json').version;
 const PYPI_CREDENTIAL_ENVS = ['TWINE_PASSWORD', 'PYPI_API_TOKEN', 'UV_PUBLISH_TOKEN'];
 const NPM_REGISTRY = 'https://registry.npmjs.org/';
 const PYPI_JSON_BASE = 'https://pypi.org/pypi';
@@ -416,7 +416,7 @@ function versionChecks(targetVersion) {
   }
   if (!uniqueVersions.has(targetVersion)) {
     return pending('target-version', `Target release version is ${targetVersion}`, evidence, [
-      `Local version is ${versions.packageJson}; bump all release surfaces to ${targetVersion} only when 1.0 publish is being cut`,
+      `Local version is ${versions.packageJson}. Update all release files when cutting ${targetVersion}.`,
     ]);
   }
   return ok('target-version', `Target release version is ${targetVersion}`, evidence);
@@ -542,7 +542,7 @@ function changelogCheck(targetVersion) {
     'changelog-target',
     `CHANGELOG has a final ${targetVersion} section`,
     ['CHANGELOG.md'],
-    [`Add the final ${targetVersion} changelog section when the 1.0 release is actually cut`],
+    [`Add the final ${targetVersion} changelog section when cutting the release`],
   );
 }
 
@@ -839,7 +839,7 @@ export async function verifyReleaseReadiness(options = {}) {
 
   return {
     schemaVersion: '1.0.0',
-    suite: 'Audrey 1.0 release readiness',
+    suite: 'Audrey release readiness',
     generatedAt: new Date().toISOString(),
     targetVersion,
     allowPending: options.allowPending === true,

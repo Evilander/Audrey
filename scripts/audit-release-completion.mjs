@@ -9,7 +9,7 @@ import { verifyExternalGuardBenchEvidence } from '../benchmarks/verify-external-
 import { verifyReleaseReadiness } from './verify-release-readiness.mjs';
 
 const ROOT = process.cwd();
-const DEFAULT_VERSION = '1.1.1';
+const DEFAULT_VERSION = readJson('package.json').version;
 const DEFAULT_OUT = '.tmp/release-artifacts/completion-audit.json';
 const NPM_REGISTRY = 'https://registry.npmjs.org/';
 
