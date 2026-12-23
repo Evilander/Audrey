@@ -43,7 +43,8 @@ interface Word {
   expands: boolean;
   /**
    * The word as the shell passes it on, without the backslashes `text` keeps,
-   * and with EXPANSION_MARK for each `$` that expands inside double quotes.
+   * and with EXPANSION_MARK for each `$` that expands inside double quotes. In
+   * the target of a redirect it stands for every `$` that expands.
    */
   passed: string;
 }
@@ -66,6 +67,8 @@ const ESCAPABLE = new Set([...' \t\n"\'$`\\|&;()<>#*?[]~!{}']);
 // A private-use character for a `$` that expands inside double quotes. In an
 // awk or sed program it stands for text the check cannot see.
 const EXPANSION_MARK = '\uE002';
+// The same for a `$'...'`, whose escapes are not decoded.
+const ANSI_MARK = '\uE003';
 
 // `${name}` and the forms that only default, slice or trim it. The others
 // assign (`${x:=y}`), look up another name (`${!x}`) or run what x holds
@@ -85,7 +88,20 @@ function plainParameterAt(command: string, at: number): string | undefined {
 function expansionRuns(command: string, at: number): boolean {
   const next = command.charAt(at + 1);
   if (next === '{') return LAST_ARGUMENT.test(plainParameterAt(command, at) ?? '_');
-  return /[([~]/.test(next) || (next === '_' && !/\w/.test(command.charAt(at + 2)));
+  if (/[([~]/.test(next) || (next === '_' && !/\w/.test(command.charAt(at + 2)))) return true;
+  // zsh's `$=x` splits x into words even in quotes, and its subscript in
+  // `$x[...]` is arithmetic, which assigns and runs what it holds.
+  if (/[=^+]/.test(next)) return /[\w{]/.test(command.charAt(at + 2));
+  SUBSCRIPT_START.lastIndex = PLAIN_SUBSCRIPT.lastIndex = at;
+  return SUBSCRIPT_START.test(command) && !PLAIN_SUBSCRIPT.test(command);
+}
+
+const SUBSCRIPT_START = /\$(?:#?\w+|[@*#?$!-])\[/y;
+const PLAIN_SUBSCRIPT =
+  /\$(?:#?\w+|[@*#?$!-])\[\^?(?:\[:\w+:\]|\$\w+|\$\{\w+\}|-(?!-)|[\w.,*@:/])*\]/y;
+
+function startsParameter(command: string, at: number): boolean {
+  return /[\w{@*#?$!-]/.test(command.charAt(at + 1));
 }
 
 const LAST_ARGUMENT = /(?<!\w)_(?!\w)/;
@@ -102,17 +118,18 @@ const QUOTED_EXPANSION = /\uE002(?:\{[^}]*\}|\w+|[@*#?$!-])/;
 const LEADING_EXPANSIONS = new RegExp(`^(?:${QUOTED_EXPANSION.source})+`);
 
 // Whether a quoted expansion can make an option of a word that does not read
-// as one. A plain `"$f"` cannot: headerIsReadOnly refuses the values that
-// would. But `"$@"` is several words, `"${x:--o}"` and `"$unset-o"` are both
-// `-o`, and `"-$x"` is any short option.
+// as one. A plain `"$f"` cannot: valuesFit judges what the command puts in f.
+// But `"$@"` is several words, `"${x:--o}"` and `"$unset-o"` are both `-o`, and
+// `"-$x"` is any short option. In zsh so are `"$x[3,4]"`, which cuts a piece
+// out of x, and `"$unset:t-o"`.
 function quotedExpansionHidesOption(passed: string): boolean {
   if (/\uE002(?:[@*]|\{[@*]|\{\w+\[[@*])/.test(passed)) return true;
   if (/^-(?!-[\w-]+=)/.test(passed)) return passed.includes(EXPANSION_MARK);
   const leading = passed.match(LEADING_EXPANSIONS)?.[0];
-  return (
-    leading !== undefined &&
-    (/\{\w+[^\w}]/.test(leading) || /^[-+]/.test(passed.slice(leading.length)))
-  );
+  if (leading === undefined) return false;
+  const rest = passed.slice(leading.length);
+  if (/\{\w+[^\w}]/.test(leading) || /^[-+]/.test(rest)) return true;
+  return !leading.endsWith('}') && /^(?:\[|:.*[-+])/s.test(rest);
 }
 
 const EMPTY_OR_ARITHMETIC = /\((?:\(|\s*\))/y;
@@ -178,6 +195,7 @@ function tokenize(command: string): Token[] {
   function readWord(): Word | undefined {
     while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i++;
     let text = '';
+    let marked = '';
     let wasQuoted = false;
     let wordExpands = false;
     let found = false;
@@ -187,6 +205,7 @@ function tokenize(command: string): Token[] {
         const start = ch === "'" ? i + 1 : i + 2;
         const end = ch === "'" ? indexOrEnd(command, "'", start) : ansiQuoteEnd(command, start);
         text += command.slice(start, end);
+        marked += (ch === '$' ? ANSI_MARK : '') + command.slice(start, end);
         if (end >= command.length) tokens.push({ kind: 'subst' });
         i = Math.min(end + 1, command.length);
         wasQuoted = found = true;
@@ -201,6 +220,7 @@ function tokenize(command: string): Token[] {
           const c = command.charAt(i);
           if (c === '\\' && i + 1 < command.length) {
             text += command.charAt(i + 1);
+            marked += command.charAt(i + 1);
             i += 2;
             continue;
           }
@@ -208,6 +228,7 @@ function tokenize(command: string): Token[] {
             tokens.push({ kind: 'subst' });
           }
           text += c;
+          marked += c === '$' && startsParameter(command, i) ? EXPANSION_MARK : c;
           i++;
         }
         if (i >= command.length) tokens.push({ kind: 'subst' });
@@ -217,18 +238,21 @@ function tokenize(command: string): Token[] {
       }
       if (ch === '\\' && i + 1 < command.length) {
         text += command.charAt(i + 1);
+        marked += command.charAt(i + 1);
         i += 2;
         wasQuoted = found = true;
         continue;
       }
       if (/[ \t\n;&|<>()]/.test(ch)) break;
+      if (ch === '\r' && command[i + 1] !== '\n') tokens.push({ kind: 'subst' });
       if (ch === '`' || (ch === '$' && expansionRuns(command, i))) tokens.push({ kind: 'subst' });
       if (ch === '$' || ch === '*' || ch === '?' || ch === '[') wordExpands = true;
       text += ch;
+      marked += ch === '$' && startsParameter(command, i) ? EXPANSION_MARK : ch;
       found = true;
       i++;
     }
-    return found ? { text, quoted: wasQuoted, expands: wordExpands, passed: text } : undefined;
+    return found ? { text, quoted: wasQuoted, expands: wordExpands, passed: marked } : undefined;
   }
 
   function lineRuns(line: string): boolean {
@@ -275,7 +299,8 @@ function tokenize(command: string): Token[] {
       if (end >= command.length || command.slice(i + 2, end).includes("\\'")) {
         tokens.push({ kind: 'subst' });
       }
-      append(`$${command.slice(i + 2, end)}`);
+      const inside = command.slice(i + 2, end);
+      append(`$${inside}`, `${ANSI_MARK}${inside}`);
       i = Math.min(end + 1, command.length);
       quoted = expands = true;
       continue;
@@ -310,8 +335,7 @@ function tokenize(command: string): Token[] {
         }
         // Command substitution still expands inside double quotes.
         if (c === '`' || (c === '$' && expansionRuns(command, i))) tokens.push({ kind: 'subst' });
-        const parameterStarts = c === '$' && /[\w{@*#?$!-]/.test(command.charAt(i + 1));
-        append(c, parameterStarts ? EXPANSION_MARK : c);
+        append(c, c === '$' && startsParameter(command, i) ? EXPANSION_MARK : c);
         i++;
       }
       // Nothing says where a quote that is never closed was meant to end.
@@ -467,15 +491,10 @@ interface Segment {
   writes: boolean;
   /** The files those redirects name. */
   targets: string[];
-  /** A redirect may read from bash's /dev/tcp or /dev/udp, which is a host. */
-  connects: boolean;
+  /** The files its input is read from. */
+  sources: Word[];
   /** The segment reads another segment's output through a pipe. */
   consumer: boolean;
-}
-
-// Two expansions, or one before the rest of the name, can spell the path too.
-function opensConnection({ text }: Word): boolean {
-  return /\/(?:tcp|udp)\/|\$.*\$/.test(text);
 }
 
 function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: boolean } {
@@ -484,11 +503,18 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
     words: [],
     writes: false,
     targets: [],
-    connects: false,
+    sources: [],
     consumer: false,
   };
   let substitution = false;
   let pendingRedirect: string | undefined;
+
+  function finishSegment(): void {
+    settleRedirect();
+    if (current.words.length > 0 || current.writes || current.sources.length > 0) {
+      result.push(current);
+    }
+  }
 
   function settleRedirect(): void {
     // A redirect that never got a target is treated as a write.
@@ -500,13 +526,12 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
     if (token.kind === 'subst') {
       substitution = true;
     } else if (token.kind === 'sep') {
-      settleRedirect();
-      if (current.words.length > 0 || current.writes || current.connects) result.push(current);
+      finishSegment();
       current = {
         words: [],
         writes: false,
         targets: [],
-        connects: false,
+        sources: [],
         consumer: token.pipe,
       };
     } else if (token.kind === 'redirect') {
@@ -520,14 +545,13 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
         current.writes = true;
         current.targets.push(target);
       }
-      if (pendingRedirect === '<' && opensConnection(token.word)) current.connects = true;
+      if (pendingRedirect === '<') current.sources.push(token.word);
       pendingRedirect = undefined;
     } else {
       current.words.push(token.word);
     }
   }
-  settleRedirect();
-  if (current.words.length > 0 || current.writes || current.connects) result.push(current);
+  finishSegment();
   return { segments: result, substitution };
 }
 
@@ -1571,7 +1595,8 @@ const HARMLESS_VARIABLES = new Set([
 // Arithmetic runs a `$(...)` it finds in a subscript or in a variable, even
 // one that was quoted, so an array element or an unusual value is not harmless.
 function assignmentIsHarmless(text: string): boolean {
-  const name = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\+?=[\w.:@/+,%*;-]*$/)?.[1];
+  // `x+=y` is left out: neither half shows what the two make together.
+  const name = text.match(/^([A-Za-z_][A-Za-z0-9_]*)=[\w.:@/+,%*;-]*$/)?.[1];
   return name !== undefined && HARMLESS_VARIABLES.has(name);
 }
 
@@ -1589,23 +1614,109 @@ function variableIsInert(name: string): boolean {
 // Text that a shell builtin doing arithmetic would run, though quotes kept
 // the shell from running it where it stands.
 function asPassed(word: Word): string {
-  return word.passed.replaceAll(EXPANSION_MARK, '$');
+  return word.passed.replace(/[\uE002\uE003]/g, '$');
 }
 
 function holdsSubstitution(text: string): boolean {
   return /\$\(|`/.test(text);
 }
 
-// The words of a `for` list and of `set --` reach later commands as `"$x"`,
-// where the text no longer shows an option, a URL or a network file.
-function valueIsInert(text: string): boolean {
+/** What a command puts in its own variables, whichever of them it is. */
+interface Values {
+  texts: string[];
+  /**
+   * One of them may be an option, a URL or a network file, or is not in the
+   * text at all. Later commands take it as `"$x"`, where none of that shows.
+   */
+  loaded: boolean;
+  /**
+   * All of them are words, numbers and paths, which mean nothing to arithmetic
+   * and cannot be put together to name a host.
+   */
+  plain: boolean;
+}
+
+const PLAIN_EXPANSION = /\uE002(?:\w+|\{\w+\}|[@*]|\{\w+\[[@*]\]\})/g;
+const ANY_EXPANSION = /\uE002(?:\{([^}]*)\}|\d|[A-Za-z_]\w*|[@*#?$!-])/g;
+
+// What a pattern match, `select` and the shell itself leave in a variable.
+const SHELL_VALUE =
+  /\$[^'"\n]*\b(?:REPLY|reply|BASH_\w+|ZSH_\w+|MATCH|MBEGIN|MEND|match|mbegin|mend)\b/;
+
+function usesExpansion({ passed, expands }: Word): boolean {
+  return passed.includes(EXPANSION_MARK) || (expands && passed.includes('$'));
+}
+
+// `passed` with the unquoted expansions marked as well.
+function markedExpansions({ passed, expands }: Word): string {
+  return expands ? passed.replaceAll('$', EXPANSION_MARK) : passed;
+}
+
+function valueIsLoaded(marked: string): boolean {
+  if (marked.includes(ANSI_MARK) || /^[-+]/.test(marked)) return true;
+  if (/:\/\/|\/(?:dev|inet[46]?)\/(?:tcp|udp|raw)/.test(marked)) return true;
+  // An expansion that comes first may be empty, and a brace list may start with
+  // an empty word, so an option can begin further on.
+  const leading = marked.match(LEADING_EXPANSIONS)?.[0];
+  if (leading) {
+    if (/\{\w+(?!\[[@*]\]\})[^\w}]/.test(leading)) return true;
+    return !/^(?:$|[\w/.,=@%*? ])/.test(marked.slice(leading.length));
+  }
+  // zsh's `{!..~}` runs through every character between the two.
+  return marked.startsWith('{') && /[-+\uE002]|\W\.\.|\.\.\W/.test(marked);
+}
+
+function valueIsPlain(marked: string): boolean {
+  if (/:\uE002/.test(marked)) return false;
+  const text = marked.replace(PLAIN_EXPANSION, 'x').replace(/\{\d+(?:\.\.\d+)+\}/g, '1');
   return (
-    !holdsSubstitution(text) &&
-    // Arithmetic on the variable would carry out the assignment.
-    !/^[A-Za-z_]\w*[^\w=]*=/.test(text) &&
-    !/^[-+]|[{,]-|:\/\/|\/(?:dev|inet[46]?)\/(?:tcp|udp|raw)|^\$\\|^\$\{\w+[^\w}[]/.test(text)
+    /^[\w.,:@%*?~^/ -]*$/.test(text) &&
+    !/--|:\/|:$|\/\/|\/(?:dev|inet[46]?|tcp|udp|raw)(?:\/|$)|^(?:tcp|udp|raw)\//.test(text)
   );
 }
+
+// Every value counts for every variable, so nothing depends on which name a
+// loop, a nested loop or `shift` moves it to.
+function commandValues(command: string, segments: Segment[]): Values {
+  const words = segments.flatMap(segment => segment.words);
+  const given = segments.flatMap(({ words: own }) => {
+    const find = (text: string) => own.findIndex(word => word.text === text);
+    const loop = find('for');
+    const listed = loop !== -1 && own[loop + 2]?.text === 'in' ? own.slice(loop + 3) : [];
+    const end = find('--');
+    const positionals = find('set') !== -1 && end !== -1 ? own.slice(end + 1) : [];
+    const assigned = own.flatMap(word => {
+      const name = word.text.match(/^(\w+)=/)?.[1];
+      if (!name || !HARMLESS_VARIABLES.has(name)) return [];
+      return [{ ...word, passed: word.passed.slice(name.length + 1) }];
+    });
+    return [...listed, ...positionals, ...assigned];
+  });
+  let texts = given.map(markedExpansions);
+  // Unquoted, `$x` is split into words, and each of them can be an option.
+  if (words.some(word => word.expands && word.passed.includes('$'))) {
+    texts = texts.flatMap(text => [text, ...text.split(/\s+/)]);
+  }
+  texts = [...new Set(texts)];
+  const loaded = texts.some(valueIsLoaded) || SHELL_VALUE.test(command);
+  return { texts, loaded, plain: !loaded && texts.every(valueIsPlain) };
+}
+
+// What the word is once its expansions hold `value`. An empty one leaves the
+// default that `${x:-default}` gives.
+function withValue(marked: string, value: string): string {
+  return marked.replace(ANY_EXPANSION, (_expansion, body: string | undefined) =>
+    value === '' ? (body?.match(/^\w+:?[-+](.*)$/s)?.[1] ?? '') : value,
+  );
+}
+
+// Judging every value in every command takes too long past this many words.
+const MAX_VALUE_READINGS = 50_000;
+
+// Subscripts and offsets are arithmetic wherever they stand, a heredoc
+// included: `${a[$i]}`, `${x:n}` and zsh's `$a[i]`.
+const ARITHMETIC_EXPANSION =
+  /\$\{#?\w+(?:\[(?!(?:\d+|[@*])\])|:(?![-+?=]| -)[^}]*[A-Za-z_$])|\$(?:#?\w+|[@*])\[[^\]]*[A-Za-z_$]/;
 
 // `for x in words` and `case word in pattern`, up to the first separator. A
 // loop over the positional parameters may put its body right after the name
@@ -1617,7 +1728,8 @@ function headerIsReadOnly([keyword, name, next, ...rest]: Word[]): boolean {
   return (
     name !== undefined &&
     variableIsInert(name.text) &&
-    (next === undefined || (next.text === 'in' && rest.every(word => valueIsInert(asPassed(word)))))
+    (next === undefined || next.text === 'in') &&
+    !rest.some(word => holdsSubstitution(asPassed(word)))
   );
 }
 
@@ -1631,7 +1743,7 @@ const SHELL_OPTION_NAMES = wordSet(`
 function setIsReadOnly(args: string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === '--') return args.slice(i + 1).every(valueIsInert);
+    if (arg === '--') return !args.slice(i + 1).some(holdsSubstitution);
     if (!/^[-+][CEefnuvx]*o?$/.test(arg)) return false;
     if (arg.endsWith('o') && i + 1 < args.length && !SHELL_OPTION_NAMES.has(args[++i]!)) {
       return false;
@@ -1641,10 +1753,15 @@ function setIsReadOnly(args: string[]): boolean {
 }
 
 function declarationIsReadOnly(verb: string, args: string[]): boolean {
-  const prints = args.some(arg => /^-[Ffp]+$/.test(arg));
-  // `local PATH` hides the real one, and an integer attribute rewrites it.
-  const namesAnything = prints || verb === 'export' || verb === 'readonly';
-  const flags = namesAnything ? /^-[AFafnp]+$/ : /^[-+][AFafgilnprtux]+$/;
+  const prints = args.some(arg => /^-[fp]+$/.test(arg));
+  const exports = verb === 'export' || verb === 'readonly';
+  // `local PATH` hides the real one, and `export -n PATH` keeps it from the
+  // programs that follow.
+  const namesAnything = prints || (exports && !args.some(arg => /^-\w*n/.test(arg)));
+  // Not listed: `-i`, `-n`, `-l` and `-u`, and zsh's `-F` with a name, which
+  // turn what is assigned later into a number, another name or other letters.
+  const flags = exports ? /^-[Aafnp]+$/ : /^[-+][Aafgprtx]+$/;
+  if (args.length === 1 && args[0] === '-F') return true;
   return args.every(arg => {
     if (flags.test(arg)) return true;
     if (ASSIGNMENT.test(arg)) return assignmentIsHarmless(arg);
@@ -1659,13 +1776,19 @@ function conditionIsReadOnly(verb: string, args: string[]): boolean {
   const end = CONDITION_END[verb];
   if (end && (args.at(-1) !== end || args.indexOf(end) !== args.length - 1)) return false;
   if (args.some(arg => holdsSubstitution(arg) || LAST_ARGUMENT.test(arg))) return false;
-  // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included, and a
-  // bare name stands for whatever that variable holds.
-  return !(
-    args.some(arg => /^-(?:eq|ne|lt|le|gt|ge)$/.test(arg)) &&
-    args.some(arg => /^[A-Za-z_]\w*(?:$|\S*=)|(?:BA|Z)SH_/.test(arg))
-  );
+  // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included, a bare
+  // name stands for whatever that variable holds, and `"$a$b"` can spell either.
+  return args.every((arg, index) => {
+    const [before = '', after = ''] = [args[index - 1], args[index + 1]];
+    if (/^[=!]?=$/.test(before)) return true;
+    if (arg === '-v') return /^\w+$/.test(after);
+    if (arg === '-t') return NUMBER_OPERAND.test(after);
+    return !NUMERIC_TEST.test(arg) || [before, after].every(side => NUMBER_OPERAND.test(side));
+  });
 }
+
+const NUMERIC_TEST = /^-(?:eq|ne|lt|le|gt|ge)$/;
+const NUMBER_OPERAND = /^(?:[-+]?\d+|\$(?:\w+|[#?]|\{#?\w+(?:\[(?:\d+|[@*])\])?(?::?-\d*)?\}))$/;
 
 const DATE_LONG_OPTIONS = wordSet(`
   --date --debug --file --help --iso-8601 --reference --resolution --rfc-2822 --rfc-3339
@@ -2266,9 +2389,77 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
   }
 }
 
-function profileSegment(segment: Segment, options: ShellProfileOptions): VerbProfile {
+// bash opens a connection for /dev/tcp/host/port.
+function sourceIsFile(source: Word, values: Values): boolean {
+  const { passed } = source;
+  if (passed.includes(ANSI_MARK) || /[{}]/.test(passed.replace(ANY_EXPANSION, ''))) return false;
+  const readings = [asPassed(source), ...values.texts.map(value => withValue(passed, value))];
+  if (readings.some(reading => /\/(?:tcp|udp)\//.test(reading))) return false;
+  if (/\uE002.*\uE002|^\/dev\/.*\uE002/s.test(passed)) return false;
+  if (!passed.includes(EXPANSION_MARK)) return true;
+  if (values.texts.length === 0) return !values.loaded;
+  // Of `${x#a}` and zsh's `$x:t` the check cannot tell what is left.
+  return values.plain && !/^\uE002\w+[:[]|\uE002\{\w+[^\w}]/.test(passed);
+}
+
+// Verbs that take a host, a package or a subcommand as an operand, or do
+// arithmetic on one. For them a value has to be plain.
+const PLAIN_VALUE_VERBS = new Set([
+  ...['npm', 'pnpm', 'yarn', 'gh', 'kubectl', 'docker', 'awk', 'gawk', 'mawk', 'nawk'],
+  ...['exit', 'return', 'break', 'continue', 'shift', 'wait'],
+]);
+
+function needsPlainValues(verb: string, args: string[]): boolean {
+  if (PLAIN_VALUE_VERBS.has(verb)) return true;
+  if (verb === 'printf') {
+    return (
+      args.some(arg => /%[-+ #$0-9.'hlLjzt]*[*diouxXeEfFgGaA]/.test(arg)) || !args[0]?.includes('%')
+    );
+  }
+  return CONDITIONS.has(verb) && args.some(arg => NUMERIC_TEST.test(arg) || /^-[tv]$/.test(arg));
+}
+
+const CONDITIONS = new Set(['test', '[', '[[']);
+
+// Whether the verb still only reads with what the command itself put in the
+// variables among its arguments.
+function valuesFit(verb: string, args: Word[], values: Values): boolean {
+  if (!args.some(usesExpansion)) return true;
+  const marked = args.map(markedExpansions);
+  // Whatever it is, echo prints it, and `[[ "$x" = y ]]` compares it. Unlike
+  // `[`, `[[` never takes a value for an operator.
+  if (verb === 'echo' || (verb === '[[' && !needsPlainValues(verb, marked))) return true;
+  if (values.loaded) return false;
+  if (values.texts.length > 0) {
+    if (needsPlainValues(verb, marked)) {
+      if (!values.plain) return false;
+      // Two values side by side, or one after a colon, can make up a URL.
+      const rooted = values.texts.some(value => value.startsWith('/'));
+      if (marked.some(arg => /\uE002(?:\w+|\{\w+\})\uE002/.test(arg))) return false;
+      if (rooted && marked.some(arg => /:.*\uE002/s.test(arg))) return false;
+    }
+    // zsh's `$x:t` and `$x[3,9]` keep only a part of x.
+    if (
+      marked.some(arg => /^(?:\uE002\w+)+[:[]/.test(arg)) &&
+      values.texts.some(value => /[-+]/.test(value))
+    ) {
+      return false;
+    }
+  }
+  return ['', ...values.texts].every(value => {
+    // A word that is nothing but an empty variable is no option and no host.
+    const read = marked.map(arg => (withValue(arg, value) || arg).replaceAll(EXPANSION_MARK, '$'));
+    return profileVerb(verb, read).readOnly;
+  });
+}
+
+function profileSegment(
+  segment: Segment,
+  values: Values,
+  options: ShellProfileOptions,
+): VerbProfile {
   const words = [...segment.words];
-  let readOnly = !segment.writes && !segment.connects;
+  let readOnly = !segment.writes && segment.sources.every(source => sourceIsFile(source, values));
   if (
     options.flattened &&
     words
@@ -2371,7 +2562,11 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
     .slice(1)
     .map(word => (PROGRAM_VERBS.has(verb) ? word.passed : asPassed(word)));
   return {
-    readOnly: readOnly && profile.readOnly && profileVerb(verb, passed).readOnly,
+    readOnly:
+      readOnly &&
+      profile.readOnly &&
+      profileVerb(verb, passed).readOnly &&
+      valuesFit(verb, words.slice(1), values),
     signature: profile.signature,
   };
 }
@@ -2497,10 +2692,21 @@ export function profileShellCommand(
 
 function profileJoinedCommand(command: string, options: ShellProfileOptions): ShellCommandProfile {
   const parsed = splitSegments(tokenize(command));
-  let readOnly = !parsed.substitution && parsed.segments.length > 0;
+  const values = commandValues(command, parsed.segments);
+  const readings =
+    values.texts.length *
+    parsed.segments
+      .filter(({ words }) => words.some(usesExpansion))
+      .reduce((total, { words }) => total + words.length, 0);
+  let readOnly =
+    !parsed.substitution &&
+    parsed.segments.some(({ words, writes }) => words.length > 0 || writes) &&
+    readings <= MAX_VALUE_READINGS &&
+    (values.plain || !ARITHMETIC_EXPANSION.test(command));
+  const judged = readOnly ? values : { texts: [], loaded: true, plain: false };
   const signatures = new Set<string>();
   for (const segment of parsed.segments) {
-    const profile = profileSegment(segment, options);
+    const profile = profileSegment(segment, judged, options);
     if (!profile.readOnly) readOnly = false;
     if (!profile.signature) continue;
     if (segment.consumer && OUTPUT_FILTERS.has(profile.signature)) continue;
@@ -2691,7 +2897,7 @@ const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
  */
 export function shellCommandSegments(command: string, depth = 0): ShellCommandSegment[] {
   if (command.length > MAX_COMMAND_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return [];
-  const source = joinContinuedLines(command).replace(/[\uE000-\uE002]/g, '');
+  const source = joinContinuedLines(command).replace(/[\uE000-\uE003]/g, '');
   const nested: ShellCommandSegment[][] = [];
   let outer = '';
   let copied = 0;
@@ -2704,7 +2910,9 @@ export function shellCommandSegments(command: string, depth = 0): ShellCommandSe
   });
   outer += source.slice(copied);
 
-  const segments = splitSegments(tokenize(outer)).segments.flatMap(({ words, targets }) => {
+  const parsed = splitSegments(tokenize(outer)).segments;
+  const segments = parsed.flatMap(({ words, writes, targets }) => {
+    if (words.length === 0 && !writes) return [];
     const used = [...words.map(word => word.text), ...targets].flatMap(text =>
       [...text.matchAll(SUBSTITUTION_MARK)].map(match => Number(match[1])),
     );
