@@ -329,6 +329,15 @@ const READ_ONLY_FAILURE = `(
        ELSE 0 END
 )`;
 
+// Either flag marks a command the shell classifier recognised as read-only:
+// Autopilot's own, or the one a receipt carries for an action checked directly.
+const LOOKS_ONLY = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN COALESCE(json_extract(metadata, '$.read_only'), 0) = 1
+            OR COALESCE(json_extract(metadata, '$.guard_looks_only'), 0) = 1
+       ELSE 0 END
+)`;
+
 export function exactActionHistory(
   db: Database,
   options: ExactActionHistoryOptions,
@@ -353,6 +362,115 @@ export function exactActionHistory(
       actorAgent,
       ...(options.since ? { since: options.since } : {}),
     }) as MemoryEvent[];
+}
+
+export interface ProjectChange {
+  id: string;
+  tool: string;
+}
+
+export interface ProjectChangeOptions {
+  /** The failed event of the action that is being proposed again. */
+  failure: MemoryEvent;
+  actionKey: string;
+  tool: string;
+  cwd?: string;
+}
+
+const EDIT_TOOLS = new Set(['edit', 'multiedit', 'write', 'notebookedit', 'apply_patch']);
+
+// Host tools that only look. The installed hooks never report them, but a
+// custom integration can.
+const LOOKING_TOOLS = new Set([
+  'read',
+  'notebookread',
+  'grep',
+  'glob',
+  'ls',
+  'webfetch',
+  'websearch',
+  'toolsearch',
+  'todowrite',
+]);
+
+const MCP_CHANGE_VERB =
+  /(?:^|[_-])(?:write|edit|create|update|delete|remove|move|rename|replace|insert|patch|apply|run|exec|execute)(?:[_-]|$)/;
+
+function mcpServer(tool: string): string | undefined {
+  return tool.startsWith('mcp__') ? tool.split('__')[1] : undefined;
+}
+
+/**
+ * Whether a recorded tool call could have changed what the failed action will
+ * do next time. The log says which tool ran and how it ended, not what it
+ * touched, so anything that cannot be ruled out counts: a block has to rest on
+ * nothing having changed. An edit or MCP call that failed did nothing. A shell
+ * command that failed may still have done its work, because its exit status is
+ * only the last command's. MCP servers are judged by the tool's name, except
+ * the failed action's own server, whose state any of its calls may have moved.
+ */
+function couldChangeResult(tool: string, failed: boolean, failedTool: string): boolean {
+  const server = mcpServer(tool);
+  if (server !== undefined) {
+    if (failed) return false;
+    return server === mcpServer(failedTool) || MCP_CHANGE_VERB.test(tool.split('__').at(-1) ?? '');
+  }
+  if (EDIT_TOOLS.has(tool)) return !failed;
+  return !LOOKING_TOOLS.has(tool);
+}
+
+/**
+ * The latest recorded change in the failed action's project since that action
+ * last started: a file edit or a command that is not known to be read-only.
+ * Counting from the start, not from the failure, keeps an edit made while a
+ * long command ran. One range scan over created_at, and only Guard's
+ * exact-repeat path calls it, so an ordinary action never pays for it.
+ */
+export function latestProjectChange(
+  db: Database,
+  options: ProjectChangeOptions,
+): ProjectChange | undefined {
+  const started = options.failure.receipt_id
+    ? (db
+        .prepare('SELECT id, created_at FROM memory_events WHERE id = ?')
+        .get(options.failure.receipt_id) as Pick<MemoryEvent, 'id' | 'created_at'> | undefined)
+    : undefined;
+  const since = started ?? options.failure;
+  const rows = db
+    .prepare(
+      `
+      SELECT tool_name AS tool, cwd, outcome = 'failed' AS failed, MAX(id) AS latest_change
+      FROM memory_events
+      WHERE created_at >= @since
+        AND (created_at > @since OR id > @sinceId)
+        AND event_type IN ('PostToolUse', 'PostToolUseFailure')
+        AND tool_name IS NOT NULL
+        AND COALESCE(outcome, 'unknown') NOT IN ('blocked', 'skipped')
+        AND (action_key IS NULL OR action_key <> @actionKey)
+        AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
+        AND NOT ${LOOKS_ONLY}
+      GROUP BY tool_name, cwd, outcome = 'failed'
+      ORDER BY latest_change DESC
+    `,
+    )
+    .all({
+      since: since.created_at,
+      sinceId: since.id,
+      actionKey: options.actionKey,
+    }) as Array<{
+    tool: string;
+    cwd: string | null;
+    failed: number | null;
+    latest_change: string;
+  }>;
+  const failedTool = options.tool.toLowerCase();
+  const candidates = rows.filter(row =>
+    couldChangeResult(row.tool.toLowerCase(), row.failed === 1, failedTool),
+  );
+  if (candidates.length === 0) return undefined;
+  const inProject = options.cwd ? namespaceMatcher(options.cwd) : undefined;
+  const change = candidates.find(row => !inProject || (row.cwd !== null && inProject(row.cwd)));
+  return change ? { id: change.latest_change, tool: change.tool } : undefined;
 }
 
 const MAX_RECORDED_COMMANDS = 1000;
