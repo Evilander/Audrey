@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { guardActionKey } from '../dist/src/action-key.js';
 import { redact, redactJson } from '../dist/src/redact.js';
 
 const LOWER = 'abcdefghijklmnopqrstuvwxyz';
@@ -64,10 +65,22 @@ const FORMATS = {
   'JWT in a header': () => [jwt(), k => `curl -H "Authorization: Bearer ${k}"`],
   'JWT in a cookie': () => [jwt(), k => `Cookie: auth=${k}`],
   'curl -u': () => [alnum(16), k => `curl -u admin:${k} https://api.example.com`],
+  'curl -u after other short options': () => [
+    alnum(16),
+    k => `curl -XPUT -sSLu admin:${k} https://api.example.com`,
+  ],
   'URL password': () => [alnum(16), k => `postgres://app:${k}@db.internal:5432/app`],
   'URL password holding an @': () => [
     `${alnum(8)}@${alnum(6)}`,
     k => `postgres://app:${k}@db.internal:5432/app`,
+  ],
+  'URL password holding a quote': () => [
+    `${alnum(8)}${pick(`'"\``, 1)}${alnum(8)}`,
+    k => `postgres://app:${k}@db.internal/app`,
+  ],
+  'URL password holding an escaped quote': () => [
+    String.raw`${alnum(8)}\"${alnum(8)}`,
+    k => `{"url": "postgres://app:${k}@db.internal/app"}`,
   ],
   'URL password without a user': () => [alnum(20), k => `redis://:${k}@cache:6379`],
   PGPASSWORD: () => [alnum(14), k => `PGPASSWORD=${k} psql -h db`],
@@ -82,6 +95,7 @@ const FORMATS = {
   TOKEN: () => [alnum(28), k => `TOKEN=${k} ./deploy.sh`],
   'hex API key in a header': () => [hex(32), k => `X-Api-Key: ${k}`],
   'hex API key, assigned': () => [hex(16), k => `DD_API_KEY=${k}`],
+  'hex token in an Authorization header': () => [hex(20), k => `Authorization: token ${k}`],
   'UUID token beside its name': () => [uuid(), k => `HEROKU_TOKEN ${k}`],
   'Telegram bot token': () => [
     `${pick('123456789', 9)}:AA${base64url(25).slice(0, 33)}`,
@@ -137,8 +151,45 @@ describe('secret formats', () => {
     ['redis-cli -a', 'redis-cli -h cache -a hunter2x ping', 'hunter2x'],
     ['docker login -p', 'docker login -u bob -p hunter2x ghcr.io', 'hunter2x'],
     ['a PIN in a sentence', 'the door PIN is 2096.', '2096'],
+    ['a JSON number', '{"password": 20961234, "id": 7}', '20961234'],
+    ['a changed password', 'password was changed to hunter2x', 'hunter2x'],
+    ['a password shaped like a path', 'password=/Kx9f2/Zz81q', 'Zz81q'],
+    ['a password shaped like a variable', 'password=$SECRET2024', 'SECRET2024'],
+    [
+      'a token that starts like a version',
+      '{"access_token":"1000.8cb99d80ac86a05f7dafe0d5.7f1c2d3e4a5b6c7d8e9f0a1b"}',
+      '8cb99d80ac86a05f7dafe0d5',
+    ],
+    ['a short token that starts like one', '{"token":"1.2.hunter2x-real"}', 'hunter2x'],
+    ['a passphrase that starts like one', '{"passphrase":"4.2.correct-horse"}', 'correct-horse'],
   ])('redacts %s', (_name, line, secret) => {
     expect(redact(line).text).not.toContain(secret);
+  });
+
+  it.each([
+    'mysql -uroot -phunter2x app',
+    'cd app && MYSQL_HOST=db mysql -uroot -phunter2x app',
+    'sudo -u postgres /usr/bin/mysqldump -uroot -phunter2x app',
+    'mysql -e "select 1; select 2" -phunter2x app',
+    'docker exec -it db mysql -uroot -phunter2x',
+    'docker exec -it mysql mysql -uroot -phunter2x',
+    'docker run --rm mysql:8 mysql -h db -phunter2x',
+    'kubectl exec -n prod db-0 -- mysql -phunter2x',
+    "ssh -p 2222 deploy@host 'mysql -uroot -phunter2x app'",
+    'ssh deploy@host mysql -uroot -phunter2x app',
+    'exec mysql.exe -uroot -phunter2x',
+    'connect with mysql -h db -uroot -phunter2x',
+    '1. mysql -h db -uroot -phunter2x',
+    'Tool failure: input_chars=9 command=mysql -uroot -phunter2x',
+    'mongosh "mongodb://db/app?a=1&b=2" -u root -p hunter2x',
+    'mongodump --host db -u root -p hunter2x',
+    'curl "https://x.example/a?b=1&c=2" -u bob:hunter2x',
+    "curl -H 'Accept: a; q=1 && b' -u bob:hunter2x https://x.example",
+    'docker run --rm curlimages/curl -u bob:hunter2x https://x.example',
+  ])('finds the password in %s', line => {
+    const { text } = redact(line);
+    expect(text).not.toContain('hunter2x');
+    expect(text).toContain('[REDACTED:command_credential]');
   });
 
   it('keeps what surrounds a redacted value readable', () => {
@@ -202,6 +253,24 @@ describe('text that is not secret', () => {
     // Where a secret would be, and is not.
     'curl -u "$USER:$TOKEN" https://api.example.com',
     'docker run -u 1000:1000 node:24',
+    'docker run -d --name mongo -p 27017:27017 mongo:7',
+    'docker run -d --name mongo -p 8081 mongo:7',
+    'docker run --name mysql -p3306:3306 mysql:8',
+    'docker run --network host mongo -p 27017:27017',
+    'docker run --name curl -u 1000:1000 node:24',
+    'to try it, run mongo -p 27017:27017',
+    'docker exec mongo mkdir -p data/db',
+    'docker exec -u root mongo mkdir -p data/db',
+    'brew services start mongodb-community && mkdir -p data/db',
+    'mongosh --eval "db.stats()" && mkdir -p build/out',
+    'mongod --fork & mkdir -p build/out',
+    'docker login ghcr.io && docker run -p 8080:80 nginx',
+    'systemctl restart mysql && ssh -p2222 deploy@host',
+    'mysql app < dump.sql; ssh -p2222 deploy@host',
+    'redis-cli flushall && git commit -a -m wip',
+    'redis-cli ping & git branch -a --list',
+    'curl -fsS http://localhost:3000 && docker run -u 1000:1000 node:24',
+    'curl --user-agent build:7 https://x.example',
     'mysql -u root -p app',
     'export PGPASSWORD=$DB_PASSWORD',
     'postgres://app:$DB_PASSWORD@db/app',
@@ -210,6 +279,14 @@ describe('text that is not secret', () => {
     'interface Login { password: string; token: string }',
     'body = {"email": email, "password": password}',
     '"jwt-decode": "^4.0.0"',
+    '"jwt-decode": "~5.0.0-beta.2"',
+    '{"nextPageToken":"abc"}',
+    '{"next_page_token":"abc","syncToken":"def"}',
+    '{"type":"Punctuator","token":"identifier"}',
+    '{"url":"http://localhost:8080","email":"bob@x.example"}',
+    String.raw`{\"url\":\"http://localhost:8080\",\"email\":\"bob@x.example\"}`,
+    'password=~/.config/app/password',
+    'password=/run/secrets/db_password',
     // Prose about secrets.
     'The password is required.',
     'the token is base64-encoded',
@@ -223,9 +300,25 @@ describe('text that is not secret', () => {
     expect(redact(line)).toEqual({ text: line, redactions: [], state: 'clean' });
   });
 
-  it('keeps count, type and mode fields of parsed JSON', () => {
-    const value = { tokenCount: '12', credentialMode: 'runtime-env', tokens: 'a b' };
+  it('keeps count, type, mode and cursor fields of parsed JSON', () => {
+    const value = {
+      tokenCount: '12',
+      credentialMode: 'runtime-env',
+      tokens: 'a b',
+      nextPageToken: 'abc',
+      password_length: 1200,
+    };
     expect(redactJson(value).value).toEqual(value);
+  });
+
+  // Callers without an action digest are identified by the redacted command.
+  it.each([
+    ['docker run --name mongo -p 27017:27017 mongo:7', '27017:27017', '27018:27017'],
+    ['docker login ghcr.io && docker run -p 8080:80 nginx', '8080:80', '9090:80'],
+    ['redis-cli ping && ls -a src', 'src', 'lib'],
+  ])('tells a corrected command from the one that failed: %s', (command, was, now) => {
+    const key = text => guardActionKey({ tool: 'Bash', command: text, action: text });
+    expect(key(command)).not.toBe(key(command.replace(was, now)));
   });
 });
 
@@ -238,6 +331,12 @@ describe('redactJson', () => {
     // A value that is one known credential keeps the more precise label.
     expect(redactJson({ secret: 'AKIA' + 'IOSFODNN7EXAMPLE' }).value).toEqual({
       secret: '[REDACTED:aws_access_key:MPLE]',
+    });
+  });
+
+  it('replaces a password that was parsed as a number', () => {
+    expect(redactJson({ db: { password: 20961234, port: 5432 } }).value).toEqual({
+      db: { password: '[REDACTED:password_assignment]', port: 5432 },
     });
   });
 
@@ -255,8 +354,13 @@ describe('hostile input', () => {
     ['trailing punctuation', ';'],
     ['repeated schemes', 'a://b:'],
     ['unclosed JSON', '"password":"'],
+    ['repeated container commands', 'exec x mysql '],
+    ['repeated quotes', `curl "' `],
+    ['repeated assignments', 'a=b mysql '],
+    ['repeated options', ' -u mysql '],
+    ['repeated redirections', 'a&>'],
   ])('is scanned in reasonable time: %s', (_name, unit) => {
-    const text = `password=${unit.repeat(Math.ceil(60_000 / unit.length))}x`;
+    const text = `password=x; curl ${unit.repeat(Math.ceil(60_000 / unit.length))}x`;
     const started = performance.now();
     redact(text);
     expect(performance.now() - started).toBeLessThan(2000);
