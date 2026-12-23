@@ -7,6 +7,8 @@ import type { PromotionTarget } from './promote.js';
 import type { PreflightOptions } from './preflight.js';
 import type { SuccessCheck } from './success-checks.js';
 import { stripReservedTrustKeys } from './trust.js';
+import { placeCallerMemory } from './project-memory.js';
+import { absoluteDirectory } from './project.js';
 import { redact } from './redact.js';
 import type {
   Affect,
@@ -124,6 +126,8 @@ export interface AppOptions {
   apiKey?: string;
   adminToolsEnabled?: boolean;
   sharedScopeEnabled?: boolean;
+  /** Project that owns memories whose request names no cwd. Defaults to the server cwd. */
+  projectDir?: string;
 }
 
 function adminToolsEnabled(options: AppOptions): boolean {
@@ -229,6 +233,14 @@ type DecayRequestBody = {
 };
 type GreetingRequestBody = { context?: string; agent?: string };
 
+function requestCwd(body: { cwd?: unknown }): string | undefined {
+  if (body.cwd === undefined) return undefined;
+  if (typeof body.cwd !== 'string' || !body.cwd.trim()) {
+    throw new Error('cwd must be a non-empty string');
+  }
+  return body.cwd;
+}
+
 function actionFromBody(body: RouteBody): unknown {
   return body.action ?? body.query;
 }
@@ -317,6 +329,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
   const app = new Hono();
   const allowAdminTools = adminToolsEnabled(options);
   const allowSharedScope = options.sharedScopeEnabled ?? allowAdminTools;
+  const projectDir = options.projectDir ?? process.cwd();
 
   // The sidecar is an API, not a cross-origin browser endpoint. Reject web
   // origins before routing, including simple text/plain requests to loopback.
@@ -426,16 +439,22 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
           403,
         );
       }
+      // Strip the trust marker so an HTTP caller cannot self-certify a memory
+      // as genuine user-stated direction — only Autopilot's real
+      // user-prompt capture may set it. Reaching every project is gated the
+      // same way supersedes is.
+      const cwd = requestCwd(body);
+      const { tags, context, reach, notice } = placeCallerMemory(
+        { tags: body.tags, context: { ...(cwd ? { cwd } : {}), ...sanitizeContext(body.context) } },
+        { projectDir, allowGlobal: allowAdminTools },
+      );
       const id = await audrey.encode({
         content: body.content as string,
         source: body.source as SourceType,
         agent: resolveActingAgent(c, body),
-        tags: body.tags,
+        tags,
         salience: body.salience,
-        // Strip the trust marker so an HTTP caller cannot self-certify a memory
-        // as genuine user-stated direction — only Autopilot's real
-        // user-prompt capture may set it.
-        context: sanitizeContext(body.context),
+        context,
         affect: body.affect,
         private: body.private,
         causal: body.causal,
@@ -449,6 +468,8 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
         content: redact(body.content as string).text,
         source: body.source,
         private: body.private ?? false,
+        reach,
+        notice,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -551,11 +572,8 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
       }
 
       const scope = authorizedRestScope(body.scope, allowSharedScope);
-      if (body.cwd !== undefined && (typeof body.cwd !== 'string' || !body.cwd.trim())) {
-        return c.json({ error: 'cwd must be a non-empty string' }, 400);
-      }
       const result = await audrey.capsule(body.query, {
-        cwd: body.cwd,
+        cwd: requestCwd(body),
         limit: body.limit,
         budgetChars: body.budget_chars ?? body.budgetChars,
         mode: body.mode,
@@ -879,6 +897,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
       const body = await c.req.json<RouteBody>();
       const result = await audrey.reflect(body.turns as { role: string; content: string }[], {
         agent: resolveActingAgent(c, body) ?? audrey.agent,
+        projectDir: absoluteDirectory(requestCwd(body) ?? projectDir, projectDir),
       });
       return c.json(result);
     } catch (err: unknown) {

@@ -35,6 +35,7 @@ import {
   MEMORY_TRUST_NOTICE,
 } from '../src/autopilot.js';
 import { stripReservedTrustKeys, TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from '../src/trust.js';
+import { placeCallerMemory, type CallerMemoryOptions } from '../src/project-memory.js';
 import { checkoutRoot } from '../src/project.js';
 import type {
   Affect,
@@ -60,6 +61,7 @@ import {
   resolveEmbeddingProvider,
   resolveLLMProvider,
   resolveConfiguredAgent,
+  resolveServerProjectDir,
 } from './config.js';
 import {
   applyHostHookConfig,
@@ -601,7 +603,10 @@ async function reflect(): Promise<void> {
 
     if (turns && Array.isArray(turns) && turns.length > 0) {
       console.log(`[audrey] Reflecting on ${turns.length} conversation turns...`);
-      const reflectResult = await audrey.reflect(turns as Array<{ role: string; content: string }>);
+      const reflectResult = await audrey.reflect(
+        turns as Array<{ role: string; content: string }>,
+        { projectDir: process.cwd() },
+      );
       if (reflectResult.skipped) {
         console.log(`[audrey] Reflect skipped: ${reflectResult.skipped}`);
       } else {
@@ -2915,7 +2920,11 @@ interface MemoryEncodeArgs {
   wait_for_consolidation?: boolean;
 }
 
-export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean) {
+export function buildMemoryEncodeHandler(
+  audrey: Audrey,
+  profileEnabled: boolean,
+  options: CallerMemoryOptions = {},
+) {
   return async ({
     content,
     source,
@@ -2928,17 +2937,24 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
   }: MemoryEncodeArgs) => {
     try {
       validateMemoryContent(content);
-      // memory_encode is an untrusted ingestion boundary: a caller-supplied context object
-      // must never be able to forge the Autopilot trust marker.
-      const safeContext = context ? stripReservedTrustKeys(context) : context;
+      // memory_encode is an untrusted ingestion boundary: a caller must never be able to
+      // forge the Autopilot trust marker, nor put a memory in every project's packet
+      // unless the operator has enabled admin tools.
+      const placed = placeCallerMemory(
+        { tags, context },
+        {
+          projectDir: options.projectDir ?? resolveServerProjectDir(),
+          allowGlobal: options.allowGlobal ?? isAdminToolsEnabled(),
+        },
+      );
       if (profileEnabled) {
         const { id, diagnostics, redaction } = await audrey.encodeWithDiagnostics({
           content,
           source,
-          tags,
+          tags: placed.tags,
           salience,
           private: isPrivate,
-          context: safeContext,
+          context: placed.context,
           affect,
           waitForConsolidation: wait_for_consolidation,
         });
@@ -2948,6 +2964,8 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
             content: storedEpisodeContent(audrey, id, content),
             source,
             private: isPrivate ?? false,
+            reach: placed.reach,
+            notice: placed.notice,
             redaction,
           },
           diagnostics,
@@ -2956,10 +2974,10 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
       const { id, redaction } = await audrey.encodeDetailed({
         content,
         source,
-        tags,
+        tags: placed.tags,
         salience,
         private: isPrivate,
-        context: safeContext,
+        context: placed.context,
         affect,
         waitForConsolidation: wait_for_consolidation,
       });
@@ -2968,6 +2986,8 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
         content: storedEpisodeContent(audrey, id, content),
         source,
         private: isPrivate ?? false,
+        reach: placed.reach,
+        notice: placed.notice,
         redaction,
       });
     } catch (err) {
@@ -3396,7 +3416,7 @@ async function main(): Promise<void> {
         // written — and reports the ones that stopped being true. Broken
         // memories are down-weighted and labelled on recall, never deleted.
         const report = audrey.ground({
-          projectRoot: checkoutRoot(cwd ?? process.cwd()),
+          projectRoot: checkoutRoot(cwd ?? resolveServerProjectDir()),
         });
         return toolResult(report, undefined, { escapeMarkup: true });
       } catch (err) {
@@ -3529,7 +3549,7 @@ async function main(): Promise<void> {
     },
     async ({ turns }) => {
       try {
-        return toolResult(await audrey.reflect(turns));
+        return toolResult(await audrey.reflect(turns, { projectDir: resolveServerProjectDir() }));
       } catch (err) {
         return toolError(err);
       }
@@ -4768,7 +4788,7 @@ Environment:
   AUDREY_CHATGPT_ACCOUNT        Saved ChatGPT registration ID (default: active account)
   AUDREY_AUTOPILOT_SCOPE        agent | shared (default: agent)
   AUDREY_HOOK_FAIL_CLOSED=1     Deny guarded actions when Audrey itself fails
-  AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes
+  AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes, and global memories
   AUDREY_ENABLE_SHARED_SCOPE=1  Allow explicit cross-agent REST recall
   AUDREY_PORT                   REST sidecar port (default: 7437)
   AUDREY_API_KEY                Bearer token required for non-loopback REST traffic

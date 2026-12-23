@@ -113,6 +113,7 @@ import {
   type VerifyAnchorsOptions,
 } from './grounding.js';
 import { absoluteDirectory, checkoutRoot } from './project.js';
+import { placeCallerMemory } from './project-memory.js';
 
 export type ValidateErrorCode =
   'PREFLIGHT_NOT_FOUND' | 'PREFLIGHT_WRONG_TYPE' | 'LINEAGE_REJECTED' | 'ACTION_KEY_MISMATCH';
@@ -748,7 +749,7 @@ export class Audrey extends EventEmitter {
 
   async reflect(
     turns: { role: string; content: string }[],
-    options: { agent?: string } = {},
+    options: { agent?: string; projectDir?: string } = {},
   ): Promise<ReflectResult> {
     const agent = requireAgent(options.agent, this.agent);
     if (!this.llmProvider) return { encoded: 0, memories: [], skipped: 'no llm provider' };
@@ -791,13 +792,16 @@ export class Audrey extends EventEmitter {
       : [];
     let encoded = 0;
     for (const mem of memories) {
+      const { tags, context } = placeCallerMemory(mem, { projectDir: options.projectDir });
+      mem.tags = tags;
       try {
         await this.encode({
           content: mem.content,
           agent,
           source: mem.source,
           salience: mem.salience,
-          tags: mem.tags,
+          tags,
+          context,
           private: mem.private ?? false,
           affect: mem.affect ?? undefined,
         });
