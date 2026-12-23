@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Audrey } from '../dist/src/index.js';
-import { fullMatchRank, keywordTerms, matchAnyTerm } from '../dist/src/fts.js';
+import {
+  keywordTerms,
+  matchAnyTerm,
+  planKeywordSearch,
+  searchFTSEpisodes,
+} from '../dist/src/fts.js';
 import { keywordHitsByType } from '../dist/src/hybrid-recall.js';
 import { confidentProcedure, wordPipeline } from './setup/word-embeddings.js';
 
@@ -111,12 +116,46 @@ describe('keyword search', () => {
       .prepare('INSERT INTO fts_episodes (id, content, tags) VALUES (?, ?, ?)')
       .run('only', 'Releases are cut from the main branch after the smoke test', '');
     const terms = keywordTerms('how do releases get cut from the main branch?');
-    const full = fullMatchRank(audrey.db, 'fts_episodes', terms);
+    const { match, fullRank } = planKeywordSearch(audrey.db, 'fts_episodes', terms);
     const { rank } = audrey.db
       .prepare('SELECT bm25(fts_episodes) AS rank FROM fts_episodes WHERE fts_episodes MATCH ?')
-      .get(matchAnyTerm(terms));
+      .get(match);
     // Four of the five words: releases, cut, main and branch, but not get.
-    expect(-rank / full).toBeCloseTo(0.8, 1);
+    expect(-rank / fullRank).toBeCloseTo(0.8, 1);
+  });
+
+  it('spends nothing on words that most of a large store shares', () => {
+    const { db } = audrey;
+    const insert = db.prepare('INSERT INTO fts_episodes (id, content, tags) VALUES (?, ?, ?)');
+    const row = db.prepare(
+      `INSERT INTO episodes (id, content, source, agent, source_reliability, created_at)
+       VALUES (?, ?, 'tool-result', 'ranking-test', 0.8, '2026-01-01T00:00:00.000Z')`,
+    );
+    db.transaction(() => {
+      for (let i = 0; i < 1200; i++) {
+        const content = `npm run deploy step ${i}${i % 100 === 0 ? ' canary' : ''}${i === 700 ? ' rollback' : ''}`;
+        row.run(`bulk-${i}`, content);
+        insert.run(`bulk-${i}`, content, '');
+      }
+    })();
+    const plan = words => planKeywordSearch(db, 'fts_episodes', words);
+
+    const words = ['npm', 'run', 'deploy', 'canary', 'rollback', 'orchid'];
+    expect(plan(words).match).toBe(matchAnyTerm(['canary', 'rollback']));
+    const top = searchFTSEpisodes(db, plan(words).match, 12);
+    expect(top.map(hit => hit.id)).toEqual(
+      searchFTSEpisodes(db, matchAnyTerm(words), 12).map(hit => hit.id),
+    );
+    expect(top[0].id).toBe('bulk-700');
+
+    // With no better word to go by, the common ones still find something.
+    expect(plan(['npm', 'deploy', 'orchid']).match).toBe(matchAnyTerm(['npm', 'deploy']));
+    expect(plan(['orchid', 'lantern'])).toBeUndefined();
+  });
+
+  it('keeps shared words in a small store, where they are still a lead', () => {
+    const plan = planKeywordSearch(audrey.db, 'fts_episodes', ['the', 'payout']);
+    expect(plan.match).toBe(matchAnyTerm(['the', 'payout']));
   });
 });
 

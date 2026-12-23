@@ -4,7 +4,7 @@
  *
  * Both signals are read on the same 0 to 1 scale. Vector search gives the
  * cosine similarity. Keyword search gives the share of the query's words a
- * memory holds, weighted by how rare each word is (see fullMatchRank in
+ * memory holds, weighted by how rare each word is (see planKeywordSearch in
  * fts.ts). They combine as
  *     relevance = similarity + share - similarity * share
  * so either signal can make a memory relevant, agreement counts for more than
@@ -24,9 +24,8 @@ import type {
   RetrievalMode,
 } from './types.js';
 import {
-  fullMatchRank,
   keywordTerms,
-  matchAnyTerm,
+  planKeywordSearch,
   searchFTSEpisodes,
   searchFTSSemantics,
   searchFTSProcedures,
@@ -59,26 +58,26 @@ export function keywordHitsByType(
   const terms = keywordTerms(query);
   const out = new Map<MemoryType, KeywordHit[]>();
   if (terms.length === 0) return out;
-  const match = matchAnyTerm(terms);
   const agent = agentFilter ?? null;
-  const add = (type: MemoryType, table: FTSTable, matches: FTSMatch[]): void => {
-    const full = matches.length > 0 ? fullMatchRank(db, table, terms) : 1;
+  const add = (type: MemoryType, table: FTSTable, search: (match: string) => FTSMatch[]): void => {
+    const plan = planKeywordSearch(db, table, terms);
+    if (!plan) return;
     // bm25() is negative, with the best match lowest.
     out.set(
       type,
-      matches.map(({ id, rank }) => ({ id, share: Math.min(1, -rank / full) })),
+      search(plan.match).map(({ id, rank }) => ({ id, share: Math.min(1, -rank / plan.fullRank) })),
     );
   };
   if (types.includes('episodic')) {
-    add('episodic', 'fts_episodes', searchFTSEpisodes(db, match, limit, agent));
+    add('episodic', 'fts_episodes', match => searchFTSEpisodes(db, match, limit, agent));
   }
   if (types.includes('semantic')) {
-    add('semantic', 'fts_semantics', searchFTSSemantics(db, match, limit, agent, includeDormant));
+    add('semantic', 'fts_semantics', match =>
+      searchFTSSemantics(db, match, limit, agent, includeDormant),
+    );
   }
   if (types.includes('procedural')) {
-    add(
-      'procedural',
-      'fts_procedures',
+    add('procedural', 'fts_procedures', match =>
       searchFTSProcedures(db, match, limit, agent, includeDormant),
     );
   }
