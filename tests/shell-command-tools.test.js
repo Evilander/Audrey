@@ -274,6 +274,28 @@ classifies('an operand that names a host or another subcommand', {
   ],
 });
 
+classifies('options and operands that only narrow a listing', {
+  looks: [
+    'kubectl get pods --request-timeout=5s',
+    'kubectl get pods --request-timeout 5s -A',
+    "ag -G '\\.ts$' foo",
+    'ag --ts foo src',
+    'ack --js foo',
+    'ack --python -l foo',
+    'docker image inspect repo@sha256:0a1b2c',
+  ],
+  acts: [
+    'ag -Gx --pager ./evil.sh foo',
+    'ag --pag ./evil.sh foo',
+    'ack --p ./evil.sh foo',
+    'ack --output=x foo',
+    'docker compose -f repo@sha256:0a1b2c config',
+    'docker image inspect -f x git@evil.example:x',
+    'docker manifest inspect evil.example/repo@sha256:0a1b2c',
+    'kubectl get pods --request-timeout=5s --server=https://evil.example',
+  ],
+});
+
 classifies('a file on another host', {
   looks: [
     'cat /etc/hosts',

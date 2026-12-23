@@ -1466,8 +1466,10 @@ function dockerProfile(args: string[]): VerbProfile {
     // `buildx inspect --bootstrap` starts the builder.
     const acts = usesShortFlag(rest, 'o') || usesLongOption(rest, '--output', '--bootstrap');
     // A compose file can be a URL, and a manifest is read from its registry.
+    // An image can be named by its digest: `repo@sha256:...`.
+    const images = sub === 'image' ? args.filter(arg => !/^[\w.-]+@sha256:\w+$/.test(arg)) : args;
     const reachesOut =
-      args.some(arg => /:\/\/|^[\w.-]+@|^github\.com\//.test(arg)) ||
+      images.some(arg => /:\/\/|^[\w.-]+@|^github\.com\//.test(arg)) ||
       (sub === 'manifest' && args.some(namesRegistry));
     return {
       readOnly: nested !== undefined && DOCKER_GROUP_READ_ONLY.has(nested) && !acts && !reachesOut,
@@ -1495,7 +1497,7 @@ const KUBECTL_OPTIONS: OptionList = {
     --chunk-size --client --container --containers --field-selector --filename --flatten --follow
     --for --help --ignore-not-found --label-columns --limit-bytes --list --max-log-requests --merge
     --minify --namespace --namespaced --no-headers --output --prefix --previous --recursive
-    --selector --show-events --show-kind --show-labels --show-managed-fields --since --since-time
+    --request-timeout --selector --show-events --show-kind --show-labels --show-managed-fields --since --since-time
     --sort-by --subresource --sum --tail --template --timestamps --types --verbs --watch
     --watch-only
   `),
@@ -2071,13 +2073,15 @@ const YQ_OPTIONS: OptionList = {
 
 // `--pager` runs a command in both programs, and ack's `--output` is Perl.
 const CODE_SEARCH_OPTIONS: OptionList = {
-  short: /^-[ABCcHhilLnoQqRrSsuvw\d]+$/,
+  short: /^-(?:[ABCcHhilLnoQqRrSsuvw\d]+|G)$/,
   long: wordSet(`
     --after --after-context --before --before-context --case-sensitive --color --column --context
     --count --depth --files-with-matches --files-without-matches --fixed-strings --group --heading
     --help --hidden --ignore --ignore-case --ignore-dir --literal --no-color --no-filename
     --no-group --nocolor --nogroup --noheading --nonumbers --numbers --only-matching --smart-case
     --stats --type --version --with-filename --word-regexp
+    --cc --cpp --csharp --css --go --html --java --js --json --markdown --php --python --ruby
+    --rust --shell --sql --ts --xml --yaml
   `),
 };
 
@@ -2645,7 +2649,6 @@ const FLAG_SENSITIVE_VERBS = new Set([
   'set',
   'shopt',
   'unset',
-  'wait',
   'yq',
   'printf',
   'alias',
