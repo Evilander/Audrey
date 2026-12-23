@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import Database from './sqlite.js';
 import type {
   EmbeddingProvider,
@@ -351,6 +352,9 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
   return { table, row, episodes, keptSources, similarSources, search };
 }
 
+const isStored = (db: Database, { table, row }: Removal): boolean =>
+  memoryRows(db, table, 'id = ?', row.id).length > 0;
+
 /** Whether a plan made before the writer lock was taken still describes the memory. */
 function stillStands(db: Database, { table, row }: Removal): boolean {
   const [now] = memoryRows(db, table, 'id = ?', row.id);
@@ -513,56 +517,73 @@ function removeMemory(
   db: Database,
   select: () => string | null,
   purge: boolean,
+  plan?: Removal,
 ): ForgetResult | null {
   const planned = select();
   if (planned === null) return null;
-  let removal = planRemoval(db, planned, purge);
+  let removal = plan?.row.id === planned ? plan : planRemoval(db, planned, purge);
   removal.search.find();
-  let texts = removal.episodes.map(episode => episode.text);
+  const texts = new Set<MemoryText>();
   const taken: Taken = { episodes: 0, semantics: 0, procedures: 0, derived: [] };
 
+  /** Under the lock: brings the plan up to date, or returns false if nothing is to go. */
+  const settle = (): boolean => {
+    const id = select();
+    if (id === null) return false;
+    if (id !== removal.row.id || !stillStands(db, removal)) removal = planRemoval(db, id, purge);
+    removal.search.find();
+    texts.add(new MemoryText(removal.row));
+    for (const { text } of removal.episodes) texts.add(text);
+    return true;
+  };
+
   // Most deletions are one short transaction. One that touches a great deal is
-  // not, but the named memory goes last, so it can be repeated if it stops.
-  const sources = removal.episodes.filter(({ id }) => id !== planned);
-  const large = sources.length > ROWS_PER_TURN;
-  if (large || removal.search.found.length > EVENTS_PER_TURN) {
+  // not. What was asked for is settled before any of it goes, and the named
+  // memory goes last, so that the deletion can be repeated if it stops.
+  const isNamed = ({ id }: Going): boolean => id === removal.row.id;
+  let started = false;
+  let wasGone = false;
+  if (removal.episodes.length > ROWS_PER_TURN || removal.search.found.length > EVENTS_PER_TURN) {
+    if (!db.transaction(settle).immediate()) return null;
+    started = true;
     clearInTurns(db, removal.search, purge);
-  }
-  if (purge && large) {
-    inTurns(db, () => {
-      requestLogTruncation(db);
-      purgeEpisodes(db, sources.splice(0, ROWS_PER_TURN), taken, removal.search, planned);
-      return sources.length > 0;
-    });
-    removal = { ...removal, episodes: removal.episodes.filter(({ id }) => id === planned) };
+    const others = removal.episodes.filter(episode => !isNamed(episode));
+    if (purge && others.length > ROWS_PER_TURN) {
+      inTurns(db, () => {
+        requestLogTruncation(db);
+        purgeEpisodes(db, others.splice(0, ROWS_PER_TURN), taken, removal.search, removal.row.id);
+        return others.length > 0;
+      });
+      removal = { ...removal, episodes: removal.episodes.filter(isNamed) };
+    }
+    const { id } = removal.row;
+    select = () => id;
   }
 
   const finish = db.transaction((): boolean => {
-    const id = select();
-    if (id === null) return false;
-    if (id !== planned || !stillStands(db, removal)) {
-      removal = planRemoval(db, id, purge);
-      texts = removal.episodes.map(episode => episode.text);
-    }
-    const { table, episodes, search } = removal;
-    search.find();
+    // Another process may have deleted the named memory since. Then it is gone,
+    // as asked, and the result says what else is.
+    wasGone = started && !isStored(db, removal);
+    if (wasGone) return true;
+    if (!settle()) return false;
+    const { table, row, episodes, search } = removal;
     search.clear();
     if (purge) {
       requestLogTruncation(db);
-      purgeEpisodes(db, episodes, taken, search, id);
-    } else hideEpisodes(db, episodes, taken, search, id);
+      purgeEpisodes(db, episodes, taken, search, row.id);
+    } else hideEpisodes(db, episodes, taken, search, row.id);
     if (table !== 'episodes') {
-      recordDeletion(db, table, id, purge ? 'purge' : 'forget', {
-        eventsCleared: search.cleared.get(id),
+      recordDeletion(db, table, row.id, purge ? 'purge' : 'forget', {
+        eventsCleared: search.cleared.get(row.id),
       });
-      (purge ? purgeRows : hideRows)(db, table, [id]);
+      (purge ? purgeRows : hideRows)(db, table, [row.id]);
     }
     return true;
   });
   if (!finish.immediate()) return null;
 
   const { table, row, keptSources } = removal;
-  const episodesToo = taken.episodes - (table === 'episodes' ? 1 : 0);
+  const episodesToo = taken.episodes - (table === 'episodes' && !wasGone ? 1 : 0);
   const files = promotedFiles(db, [row.id, ...taken.derived]);
   return {
     id: row.id,
@@ -574,7 +595,7 @@ function removeMemory(
     ...(!purge && taken.derived.length > 0 ? { retired: taken.derived.slice(0, MAX_NAMED) } : {}),
     ...(episodesToo > 0 ? { cascadedEpisodes: episodesToo } : {}),
     ...(keptSources.length > 0 ? { keptSources: keptSources.slice(0, MAX_NAMED) } : {}),
-    ...otherHolders(db, removal, [new MemoryText(row), ...texts], purge),
+    ...otherHolders(db, removal, [...texts], purge),
     ...(files.length > 0 ? { promotedFiles: files } : {}),
   };
 }
@@ -827,6 +848,12 @@ export async function forgetByQuery(
     buffer
       ? nearestMatch(db, buffer, minSimilarity, owner)
       : literalMatch(db, query, minSimilarity, owner);
-  const run = () => removeMemory(db, select, purge);
+  const id = select();
+  if (id === null) return null;
+  // Reading a large event log takes a while. A server answers others meanwhile.
+  const plan = planRemoval(db, id, purge);
+  const pages = plan.search.pages();
+  while (!pages.next().done) await nextTurn();
+  const run = () => removeMemory(db, select, purge, plan);
   return purge ? overwritingDeleted(db, run) : run();
 }

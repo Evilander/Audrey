@@ -825,6 +825,84 @@ describe('text of a deleted memory', () => {
       expect(audrey.deletionLog()).toEqual([]);
     });
 
+    it('a large purge by query settles what goes before anything does', async () => {
+      const contents = Array.from({ length: 120 }, (_, i) => `ledger row ${i} MARIGOLD-${i}`);
+      const { derived } = await consolidate(contents, `Ledger: ${contents.join('; ')}`);
+      const twin = `INSERT INTO semantics (id, content, agent, state, evidence_episode_ids, created_at)
+        SELECT 'twin', content, agent, 'active', '[]', created_at FROM semantics`;
+      const episodes = () => audrey.db.prepare('SELECT COUNT(*) AS n FROM episodes').get().n;
+
+      beforeNextWrite(other => other.exec(twin));
+      await expect(audrey.forgetByQuery(derived.content, { purge: true })).resolves.toBeNull();
+      expect(episodes()).toBe(120);
+      expect(audrey.deletionLog()).toEqual([]);
+
+      audrey.db.exec("DELETE FROM semantics WHERE id = 'twin'");
+      const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+        const other = new DatabaseSync(join(TEST_DIR, 'audrey.db'));
+        other.exec(twin);
+        other.close();
+        return 'timed-out';
+      });
+      const result = await audrey.forgetByQuery(derived.content, { purge: true });
+
+      expect(wait).toHaveBeenCalled();
+      expect(result).toMatchObject({ id: derived.id, cascadedEpisodes: 120, alsoHeldBy: ['twin'] });
+      expect(episodes()).toBe(0);
+    });
+
+    it.each([
+      [
+        'a consolidated memory',
+        async () => {
+          const contents = Array.from({ length: 60 }, (_, i) => `ledger row ${i} MARIGOLD-${i}`);
+          return (await consolidate(contents, `Ledger: ${contents.join('; ')}`)).derived.id;
+        },
+      ],
+      [
+        'a note with many copies',
+        async () => {
+          for (let i = 0; i < 60; i++) audrey.forget(await note(VAULT));
+          return note(VAULT);
+        },
+      ],
+    ])('a large purge reports what went when another process takes %s', async (_name, save) => {
+      const id = await save();
+      vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+        const other = new DatabaseSync(join(TEST_DIR, 'audrey.db'));
+        for (const table of ['semantics', 'episodes']) {
+          other.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+        }
+        other.close();
+        return 'timed-out';
+      });
+
+      const result = audrey.forget(id, { purge: true });
+
+      expect(result).toMatchObject({ id, purged: true, cascadedEpisodes: 60 });
+    });
+
+    it('a purge by query lets other work run while it reads the event log', async () => {
+      await note(VAULT);
+      audrey.db.exec(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+         INSERT INTO memory_events (id, event_type, source, created_at)
+         SELECT 'event-' || i, 'PostToolUse', 'tool-trace', '2026-01-01' FROM n`,
+      );
+      let turns = 0;
+      const count = () => {
+        turns++;
+        next = setImmediate(count);
+      };
+      let next = setImmediate(count);
+
+      const result = await audrey.forgetByQuery(VAULT, { purge: true });
+      clearImmediate(next);
+
+      expect(result.purged).toBe(true);
+      expect(turns).toBeGreaterThanOrEqual(2);
+    });
+
     it('another process gets it between the turns of a large purge', async () => {
       const id = await note('npm');
       for (let i = 0; i < 1100; i++) recordEvent(`npm step ${i} failed`);
