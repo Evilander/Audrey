@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { z } from 'zod';
 import { homedir, platform, tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import {
   appendFileSync,
   existsSync,
@@ -752,19 +752,69 @@ export function formatInstallGuide(
   return lines.join('\n');
 }
 
-interface CliInvocation {
+export interface CliInvocation {
   command: string;
   argsPrefix: string[];
 }
 
-function resolveCliInvocation(command: 'claude' | 'codex'): CliInvocation | null {
-  if (platform() !== 'win32') return { command, argsPrefix: [] };
-  let candidates: string[];
-  try {
-    candidates = execFileSync('where.exe', [command], {
+/** What host CLI detection needs from the machine, so it can be tested off Windows. */
+export interface CliProbe {
+  platform: NodeJS.Platform;
+  nodePath: string;
+  /** Paths `where.exe` prints for a command. Throws when there are none. */
+  where: (command: string) => string;
+  exists: (path: string) => boolean;
+  readText: (path: string) => string;
+}
+
+const CLI_PROBE: CliProbe = {
+  platform: platform(),
+  nodePath: process.execPath,
+  where: command =>
+    execFileSync('where.exe', [command], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    }),
+  exists: existsSync,
+  readText: path => readFileSync(path, 'utf8'),
+};
+
+/** The npm package behind each host CLI, and script names it has shipped without a usable bin. */
+const CLI_PACKAGES: Record<'claude' | 'codex', { path: string[]; scripts: string[] }> = {
+  claude: { path: ['@anthropic-ai', 'claude-code'], scripts: ['cli.js', 'index.js'] },
+  codex: { path: ['@openai', 'codex'], scripts: ['bin/codex.js'] },
+};
+
+function isNativeExecutable(path: string): boolean {
+  return ['.exe', '.com'].includes(win32.extname(path).toLowerCase());
+}
+
+function declaredBin(manifestPath: string, command: string, probe: CliProbe): string | undefined {
+  try {
+    const { bin } = JSON.parse(probe.readText(manifestPath)) as { bin?: unknown };
+    const entry = bin && typeof bin === 'object' ? (bin as Record<string, unknown>)[command] : bin;
+    return typeof entry === 'string' && entry ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How to start a host CLI. Windows cannot execute the shims npm puts on PATH
+ * without a shell, so an npm install is started from the entrypoint its
+ * package declares. npm builds the shims from that same bin field, which keeps
+ * this correct when a package moves its entrypoint: Claude Code went from a
+ * cli.js script to a native bin/claude.exe.
+ */
+export function resolveCliInvocation(
+  command: 'claude' | 'codex',
+  probe: CliProbe = CLI_PROBE,
+): CliInvocation | null {
+  if (probe.platform !== 'win32') return { command, argsPrefix: [] };
+  let candidates: string[];
+  try {
+    candidates = probe
+      .where(command)
       .split(/\r?\n/)
       .map(value => value.trim())
       .filter(Boolean);
@@ -772,22 +822,19 @@ function resolveCliInvocation(command: 'claude' | 'codex'): CliInvocation | null
     return null;
   }
 
-  const native = candidates.find(candidate =>
-    ['.exe', '.com'].includes(extname(candidate).toLowerCase()),
-  );
+  const native = candidates.find(isNativeExecutable);
   if (native) return { command: native, argsPrefix: [] };
 
-  const packageEntrypoints =
-    command === 'codex'
-      ? [['@openai', 'codex', 'bin', 'codex.js']]
-      : [
-          ['@anthropic-ai', 'claude-code', 'cli.js'],
-          ['@anthropic-ai', 'claude-code', 'index.js'],
-        ];
+  const { path, scripts } = CLI_PACKAGES[command];
   for (const candidate of candidates) {
-    for (const parts of packageEntrypoints) {
-      const entrypoint = join(dirname(candidate), 'node_modules', ...parts);
-      if (existsSync(entrypoint)) return { command: process.execPath, argsPrefix: [entrypoint] };
+    const packageDir = win32.join(win32.dirname(candidate), 'node_modules', ...path);
+    const bin = declaredBin(win32.join(packageDir, 'package.json'), command, probe);
+    for (const relative of [...(bin ? [bin] : []), ...scripts]) {
+      const entrypoint = win32.join(packageDir, relative);
+      if (!probe.exists(entrypoint)) continue;
+      return isNativeExecutable(entrypoint)
+        ? { command: entrypoint, argsPrefix: [] }
+        : { command: probe.nodePath, argsPrefix: [entrypoint] };
     }
   }
   return null;
