@@ -1122,7 +1122,7 @@ describe('MCP CLI: install guidance', () => {
     expect(parsed.hooks.SessionStart).toBeDefined();
     expect(parsed.hooks.UserPromptSubmit).toBeDefined();
     expect(parsed.hooks.PreToolUse[0].matcher).toBe(
-      '^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
+      '^(Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
     );
     expect(parsed.hooks.PreToolUse[0].hooks[0].args).toContain('PreToolUse');
     expect(parsed.hooks.PostToolUse[0].hooks[0].args).toContain('PostToolUse');
@@ -1152,7 +1152,7 @@ describe('MCP CLI: install guidance', () => {
       merged.hooks.PreToolUse.some(
         group =>
           group.matcher ===
-          '^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
+          '^(Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
       ),
     ).toBe(true);
     expect(merged.hooks.PostToolUse[0].hooks[0].args).toContain('PostToolUse');
@@ -1194,7 +1194,7 @@ describe('MCP CLI: install guidance', () => {
       parsed.hooks.PreToolUse.some(
         group =>
           group.matcher ===
-          '^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
+          '^(Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!audrey-memory__).*)$',
       ),
     ).toBe(true);
 

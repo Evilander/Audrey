@@ -82,7 +82,8 @@ export interface AutopilotHookResult {
 
 type JsonRecord = Record<string, unknown>;
 
-const SIDE_EFFECT_TOOLS = new Set([
+/** The host tools that change something, which the installed hooks have to report. */
+export const SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   'bash',
   'monitor',
   'powershell',

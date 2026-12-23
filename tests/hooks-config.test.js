@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { SIDE_EFFECT_TOOLS } from '../dist/src/autopilot.js';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,9 +18,9 @@ import { SERVER_NAME } from '../dist/mcp-server/config.js';
 const TEST_DIR = resolve('.tmp-vitest', 'hooks-config');
 const NODE_PATH = 'C:\\Program Files\\nodejs\\node.exe';
 const ENTRYPOINT = 'C:\\Program Files\\Audrey Memory\\dist\\mcp-server\\index.js';
-const SIDE_EFFECTFUL_MATCHER = `^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!${SERVER_NAME}__).*)$`;
+const SIDE_EFFECTFUL_MATCHER = `^(Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!${SERVER_NAME}__).*)$`;
 const CODEX_SIDE_EFFECTFUL_MATCHER =
-  '^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__.*)$';
+  '^(Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__.*)$';
 
 function parseConfig(host) {
   return JSON.parse(
@@ -114,6 +115,16 @@ describe('formatHostHookConfig', () => {
     expect(config.hooks.PostCompact[0].matcher).toBe('manual|auto');
     expect(config.hooks.Stop[0].matcher).toBeUndefined();
     expect(JSON.stringify(config)).not.toContain('"matcher":".*"');
+  });
+
+  it.each(['claude-code', 'codex'])('has %s report every tool that Guard checks', host => {
+    const [{ matcher }] = parseConfig(host).hooks.PreToolUse;
+    expect(SIDE_EFFECT_TOOLS.size).toBeGreaterThan(0);
+    for (const tool of SIDE_EFFECT_TOOLS) {
+      expect([tool, new RegExp(matcher, 'i').test(tool)]).toEqual([tool, true]);
+    }
+    for (const tool of ['Bash', 'Monitor', 'PowerShell']) expect(tool).toMatch(new RegExp(matcher));
+    expect('Read').not.toMatch(new RegExp(matcher));
   });
 
   it('uses Codex command and commandWindows strings with safe path quoting', () => {

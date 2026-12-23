@@ -95,9 +95,11 @@ function escapeRegExp(value: string): string {
  */
 export const AUDREY_MCP_TOOL_PREFIX = `mcp__${SERVER_NAME}__`;
 
-const SIDE_EFFECTFUL_TOOL_MATCHER = `^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__(?!${escapeRegExp(SERVER_NAME)}__).*)$`;
-const CODEX_SIDE_EFFECTFUL_TOOL_MATCHER =
-  '^(Bash|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__.*)$';
+// Monitor and PowerShell run commands just as Bash does.
+const SIDE_EFFECTFUL_TOOLS =
+  'Bash|Monitor|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch';
+const SIDE_EFFECTFUL_TOOL_MATCHER = `^(${SIDE_EFFECTFUL_TOOLS}|mcp__(?!${escapeRegExp(SERVER_NAME)}__).*)$`;
+const CODEX_SIDE_EFFECTFUL_TOOL_MATCHER = `^(${SIDE_EFFECTFUL_TOOLS}|mcp__.*)$`;
 
 const EVENT_DEFINITIONS: readonly EventDefinition[] = [
   {
