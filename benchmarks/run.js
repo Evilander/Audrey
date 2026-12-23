@@ -7,6 +7,10 @@ import { runBaselineScenario } from './baselines.js';
 import { MEMORY_TRENDS, PUBLISHED_LEADERBOARD } from './reference-results.js';
 import { writeBenchmarkArtifacts } from './report.js';
 
+// The guard suite has a case where a must-follow rule denies an action. Rules
+// deny only when this setting is on, so the benchmark measures Guard with it on.
+process.env.AUDREY_RULE_ENFORCEMENT ??= 'on';
+
 const SUITE_LABELS = new Map(LOCAL_BENCHMARK_SUITES.map(suite => [suite.id, suite.title]));
 const ALL_SUITE_IDS = LOCAL_BENCHMARK_SUITES.map(suite => suite.id);
 

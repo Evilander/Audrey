@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
+import { rulesCommand } from '../dist/mcp-server/rules-cli.js';
 import { ruleEnforcementEnabled } from '../dist/src/preflight.js';
 import { TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from '../dist/src/trust.js';
 
@@ -76,6 +77,14 @@ describe('must-follow rules without AUDREY_RULE_ENFORCEMENT', () => {
     expect(answer.permissionDecision).toBeUndefined();
     expect(answer.additionalContext).toContain('must_follow (medium)');
     expect(answer.additionalContext).toContain(JSON.stringify(RULE));
+  });
+
+  it('lists the rule as advice until the setting is on', () => {
+    const list = () => rulesCommand(audrey, [], { cwd: PROJECT, canRemove: false });
+    vi.stubEnv('AUDREY_RULE_ENFORCEMENT', '');
+    expect(list()).toContain('advice only until AUDREY_RULE_ENFORCEMENT=on');
+    vi.stubEnv('AUDREY_RULE_ENFORCEMENT', 'on');
+    expect(list()).toContain('held against actions it names');
   });
 
   it('denies the same action once the setting is on', async () => {

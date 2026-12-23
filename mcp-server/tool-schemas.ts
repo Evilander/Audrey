@@ -33,7 +33,7 @@ export const TOOL_DESCRIPTIONS = {
   memory_import:
     'Load a memory_export snapshot into an empty store and embed it again. A store holding any memory or logged tool event is refused. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.',
   memory_forget:
-    "Remove one memory by id or query (give exactly one). It is hidden but kept, as is anything consolidated from it, unless purge=true, which hard-deletes it and, for an episode, what was built from it. A query removes only the closest match above min_similarity, among this agent's memories unless all_agents is true. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
+    "Remove one memory by id or query (give exactly one). It is hidden but kept, and memories built only from it are retired, unless purge=true, which hard-deletes it, what was built only from it, and its text where the event log quotes it exactly. A query removes only the closest match above min_similarity, among this agent's memories unless all_agents is true. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
   memory_validate:
     "After acting on a recalled memory, report it used, helpful or wrong. Adjusts its salience and counters, which affects ranking; deletes nothing. Only this agent's memories can be rated.",
   memory_decay:

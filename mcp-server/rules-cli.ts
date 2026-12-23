@@ -8,7 +8,7 @@
  * for a process it starts.
  */
 import type { Audrey } from '../src/audrey.js';
-import { rulesInForce, type RuleInForce } from '../src/preflight.js';
+import { ruleEnforcementEnabled, rulesInForce, type RuleInForce } from '../src/preflight.js';
 
 const USAGE = 'Use audrey rules [--json] or audrey rules remove <id>';
 
@@ -19,9 +19,11 @@ export interface RulesCommandOptions {
 }
 
 function describe(rule: RuleInForce): string {
-  const effect = rule.enforced
-    ? 'held against actions it names'
-    : 'shown to the agent only: it names no command, file or operation';
+  const effect = !rule.enforced
+    ? 'shown to the agent only: it names no command, file or operation'
+    : ruleEnforcementEnabled()
+      ? 'held against actions it names'
+      : 'advice only until AUDREY_RULE_ENFORCEMENT=on';
   return `  ${rule.memory_id}  ${rule.content}\n      agent ${rule.agent}; ${effect}`;
 }
 
