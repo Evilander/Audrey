@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -514,6 +514,7 @@ describe('must-follow rules at the PreToolUse hook', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await audrey.closeAsync();
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true });
   });
@@ -794,6 +795,7 @@ describe('must-follow rules at the PreToolUse hook', () => {
   });
 
   it('warns about a verified risk and leaves blocking to rules', async () => {
+    vi.stubEnv('AUDREY_GUARD_CAUTIONS', 'on');
     const risks = {
       'The build takes ten minutes on this host; start it in the background.': 'npm run build',
       'Running npm install corrupts node_modules on this host.': 'npm install left-pad',

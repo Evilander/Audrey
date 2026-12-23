@@ -224,6 +224,44 @@ type FeatureExtractionPipeline = (
   options: { pooling: 'mean'; normalize: boolean },
 ) => Promise<{ data: Float32Array; tolist(): number[][] }>;
 
+type PipelineFactory = (
+  task: string,
+  model: string,
+  options?: Record<string, unknown>,
+) => Promise<unknown>;
+
+let modelLoads: Promise<unknown> = Promise.resolve();
+
+/**
+ * Loads a model with the library's own cache directory pointed at cacheDir.
+ *
+ * transformers.js drops the cache_dir option while it works out which files a
+ * model needs. It then misses the cache and asks huggingface.co, so a fully
+ * cached model still failed to load offline. env.cacheDir is the only setting
+ * those lookups read.
+ *
+ * env is shared with everything else in the process that uses the library, so
+ * the change lasts only for the load. Loads take turns: two at once could
+ * otherwise put back each other's directory instead of the original.
+ */
+function withModelCache<T>(
+  env: { cacheDir: string | null },
+  cacheDir: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  const turn = modelLoads.then(async () => {
+    const original = env.cacheDir;
+    env.cacheDir = cacheDir;
+    try {
+      return await load();
+    } finally {
+      env.cacheDir = original;
+    }
+  });
+  modelLoads = turn.catch(() => undefined);
+  return turn;
+}
+
 export class LocalEmbeddingProvider implements EmbeddingProvider {
   model: string;
   dimensions: number;
@@ -231,8 +269,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
   modelVersion: string;
   device: string;
   batchSize: number;
-  pipelineFactory:
-    ((task: string, model: string, options?: Record<string, unknown>) => Promise<unknown>) | null;
+  pipelineFactory: PipelineFactory | null;
   _pipeline: FeatureExtractionPipeline | null;
   _readyPromise: Promise<void> | null;
   _actualDevice: string | null;
@@ -260,21 +297,22 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
   ready(): Promise<void> {
     if (!this._readyPromise) {
       this._readyPromise = (async () => {
-        let pipeline: NonNullable<typeof this.pipelineFactory>;
-        if (this.pipelineFactory) {
-          pipeline = this.pipelineFactory;
-        } else {
-          const tx = await import('@huggingface/transformers');
-          pipeline = tx.pipeline as unknown as NonNullable<typeof this.pipelineFactory>;
-        }
         // Suppress per-session ONNX EP-assignment warnings. Per-session is the
-        // safe scope: it doesn't mutate the transformers global env (which would
-        // affect other consumers in the same process). AUDREY_ONNX_VERBOSE=1 opts out.
+        // safe scope: the log level in the transformers global env would also
+        // apply to other consumers in the same process. AUDREY_ONNX_VERBOSE=1 opts out.
         const verbose = process.env.AUDREY_ONNX_VERBOSE === '1';
         const sessionOptions = verbose ? undefined : { logSeverityLevel: 3 };
         const cacheDir =
           process.env.AUDREY_MODEL_CACHE_DIR ||
           join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'audrey', 'models');
+        let pipeline: PipelineFactory;
+        if (this.pipelineFactory) {
+          pipeline = this.pipelineFactory;
+        } else {
+          const tx = await import('@huggingface/transformers');
+          const load = tx.pipeline as unknown as PipelineFactory;
+          pipeline = (...args) => withModelCache(tx.env, cacheDir, () => load(...args));
+        }
         // Transformers 4 expands "gpu" to both DirectML and WebGPU on Windows,
         // but ONNX Runtime cannot combine DirectML with another GPU provider.
         const device = this.device === 'gpu' && process.platform === 'win32' ? 'dml' : this.device;

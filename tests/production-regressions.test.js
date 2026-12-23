@@ -694,6 +694,7 @@ describe('grounding and session changes', () => {
   }
 
   it('reinjects changed standing and then suppresses the unchanged version', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     const a = store(),
       cwd = project('delta'),
       content = 'Release checks require a successful build.';

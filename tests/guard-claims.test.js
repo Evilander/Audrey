@@ -1,6 +1,6 @@
 // What README.md tells a user Guard will and will not stop, checked through the
 // PreToolUse hook that an installed host runs.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
@@ -31,6 +31,7 @@ describe('what the README says Guard blocks', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await audrey.closeAsync();
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true });
   });
@@ -119,6 +120,7 @@ describe('what the README says Guard blocks', () => {
   });
 
   it('matches a remembered failure by what the command runs', async () => {
+    vi.stubEnv('AUDREY_GUARD_CAUTIONS', 'on');
     await fail(DEPLOY, 'deployment target is missing');
     const cites = async command => (await propose(command)).text.includes('command=npm run deploy');
     expect(await cites('cd packages/app && npm run deploy -- --verbose')).toBe(true);
@@ -146,9 +148,9 @@ describe('what the README says Guard blocks', () => {
     const deploy = await propose(DEPLOY);
     expect(deploy.denied).toBe(true);
     expect(deploy.text).toContain(
-      'recent_failure (high): This exact Bash action failed before: Prisma client was not generated.',
+      'recent_failure (high): "This exact Bash action failed before: Prisma client was not generated.',
     );
-    expect(deploy.text).toContain(`must_follow (high): ${lesson}`);
+    expect(deploy.text).toContain(`must_follow (high): ${JSON.stringify(lesson)}`);
 
     // The way out that the rule describes also ends the repeat.
     await propose('npm run db:generate');

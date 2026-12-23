@@ -550,7 +550,11 @@ describe('recall', () => {
   });
 
   it('recall and recallStream return same results (behavioral parity)', async () => {
+    // Recall reinforces what it returns, which can reorder results that tie on
+    // relevance, so both calls have to see the same state.
+    db.exec('SAVEPOINT before_recall');
     const arrayResults = await recall(db, embedding, 'Stripe rate limit', { limit: 5 });
+    db.exec('ROLLBACK TO before_recall; RELEASE before_recall');
     const streamResults = [];
     for await (const entry of recallStream(db, embedding, 'Stripe rate limit', { limit: 5 })) {
       streamResults.push(entry);
