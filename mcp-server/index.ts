@@ -4218,7 +4218,7 @@ function failClosedHookOutput(event: string | undefined, reason: string): Record
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
-      permissionDecisionReason: `Audrey Guard could not complete its safety check: ${reason}`,
+      permissionDecisionReason: `Audrey Guard could not complete its safety check: ${escapeMemoryMarkup(reason)}`,
     },
   };
 }
@@ -4312,6 +4312,7 @@ function formatHookReason(result: GuardCliResult): string {
     result.evidence_ids.length > 0 ? `Evidence: ${result.evidence_ids.slice(0, 5).join(', ')}` : '',
   ]
     .filter(Boolean)
+    .map(line => escapeMemoryMarkup(line.replace(/\s+/g, ' ')))
     .join('\n');
 }
 
