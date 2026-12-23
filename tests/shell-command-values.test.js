@@ -195,6 +195,26 @@ classifies('arithmetic on what the command puts together', {
   ],
 });
 
+describe('a very long command', () => {
+  const fill = (unit, head, tail) => head + unit.repeat(19_000 / unit.length) + tail;
+
+  it.each([
+    ['one expansion after another', fill('$x', 'echo "', '"')],
+    ['a loop over every word', fill('a ', 'for x in ', '; do cat "$x"; done')],
+  ])('is judged quickly: %s', (_name, command) => {
+    const start = performance.now();
+    profileShellCommand(command);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it('is not judged value by value past the limit', () => {
+    const list = Array.from({ length: 400 }, (_, i) => `f${i}`).join(' ');
+    const uses = '"$x" '.repeat(200);
+    expect(isReadOnly(`for x in ${list}; do cat "$x"; done`)).toBe(true);
+    expect(isReadOnly(`for x in ${list}; do cat ${uses}; done`)).toBe(false);
+  });
+});
+
 classifies('a network file as input', {
   looks: [
     'wc -l < "$f"',

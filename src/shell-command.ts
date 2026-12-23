@@ -1660,7 +1660,7 @@ const ANY_EXPANSION = /\uE002(?:\{([^}]*)\}|\d|[A-Za-z_]\w*|[@*#?$!-])/g;
 
 // What a pattern match, `select` and the shell itself leave in a variable.
 const SHELL_NAMES = String.raw`REPLY|reply|BASH_\w+|ZSH_\w+|MATCH|MBEGIN|MEND|match|mbegin|mend`;
-const SHELL_VALUE = new RegExp(String.raw`\$[^'"\n]*\b(?:${SHELL_NAMES})\b`);
+const SHELL_VALUE = new RegExp(String.raw`\b(?:${SHELL_NAMES})\b(?<=\$[^'"\n]*)`);
 const SHELL_VARIABLE = new RegExp(`^(?:_|${SHELL_NAMES})$`);
 
 function usesExpansion({ passed, expands }: Word): boolean {
@@ -2416,7 +2416,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
 
 // On Windows //host/share, with either slash, is a folder on that host.
 function namesNetworkShare(text: string): boolean {
-  return /^(?:\/\/|\\\\)[^\s\\/]+[\\/][^\s\\/]/.test(text);
+  return /^(?:\/\/|\\\\)[^\s\\/]+[\\/]+[^\s\\/]/.test(text);
 }
 
 // bash opens a connection for /dev/tcp/host/port.
