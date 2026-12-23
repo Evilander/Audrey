@@ -99,6 +99,7 @@ import {
   memoryRecallToolSchema,
   memoryReflexesToolSchema,
   memoryValidateToolSchema,
+  TOOL_DESCRIPTIONS,
 } from './tool-schemas.js';
 
 // Re-export the tool-validation and tool-schema public surface so existing
@@ -2815,6 +2816,7 @@ export function registerShutdownHandlers(
 export function registerDreamTool(server: McpServer, audrey: Audrey): void {
   server.tool(
     'memory_dream',
+    TOOL_DESCRIPTIONS.memory_dream,
     {
       min_cluster_size: z.number().optional().describe('Minimum episodes per cluster (default 3)'),
       similarity_threshold: z
@@ -3455,18 +3457,21 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_encode',
+    TOOL_DESCRIPTIONS.memory_encode,
     memoryEncodeToolSchema,
     buildMemoryEncodeHandler(audrey, profileEnabled),
   );
 
   server.tool(
     'memory_recall',
+    TOOL_DESCRIPTIONS.memory_recall,
     memoryRecallToolSchema,
     buildMemoryRecallHandler(audrey, profileEnabled),
   );
 
   server.tool(
     'memory_consolidate',
+    TOOL_DESCRIPTIONS.memory_consolidate,
     {
       min_cluster_size: z.number().optional().describe('Minimum episodes per cluster'),
       similarity_threshold: z.number().optional().describe('Similarity threshold for clustering'),
@@ -3484,7 +3489,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_introspect', {}, async () => {
+  server.tool('memory_introspect', TOOL_DESCRIPTIONS.memory_introspect, {}, async () => {
     try {
       return toolResult(audrey.introspect());
     } catch (err) {
@@ -3494,12 +3499,13 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_ground',
+    TOOL_DESCRIPTIONS.memory_ground,
     {
       cwd: z
         .string()
         .optional()
         .describe(
-          'Directory identifying the project to check against. Defaults to the server cwd.',
+          'Directory identifying the project to check against. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
         ),
     },
     async ({ cwd }) => {
@@ -3520,6 +3526,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_resolve_truth',
+    TOOL_DESCRIPTIONS.memory_resolve_truth,
     {
       contradiction_id: z.string().describe('ID of the contradiction to resolve'),
     },
@@ -3532,7 +3539,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_export', {}, async () => {
+  server.tool('memory_export', TOOL_DESCRIPTIONS.memory_export, {}, async () => {
     try {
       requireAdminTools();
       // Escaping only, no trust-framing wrapper: this payload is consumed by
@@ -3547,18 +3554,24 @@ async function main(): Promise<void> {
     }
   });
 
-  server.tool('memory_import', memoryImportToolSchema, async ({ snapshot }) => {
-    try {
-      requireAdminTools();
-      await audrey.import(snapshot);
-      return toolResult({ imported: true, stats: audrey.introspect() });
-    } catch (err) {
-      return toolError(err);
-    }
-  });
+  server.tool(
+    'memory_import',
+    TOOL_DESCRIPTIONS.memory_import,
+    memoryImportToolSchema,
+    async ({ snapshot }) => {
+      try {
+        requireAdminTools();
+        await audrey.import(snapshot);
+        return toolResult({ imported: true, stats: audrey.introspect() });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.tool(
     'memory_forget',
+    TOOL_DESCRIPTIONS.memory_forget,
     memoryForgetToolSchema,
     async ({ id, query, min_similarity, purge, all_agents }) => {
       try {
@@ -3589,18 +3602,25 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_validate', memoryValidateToolSchema, async ({ id, outcome }) => {
-    try {
-      const result = audrey.validate({ id, outcome });
-      if (!result) return toolResult({ validated: false, reason: `No memory found with id ${id}` });
-      return toolResult({ validated: true, ...result });
-    } catch (err) {
-      return toolError(err);
-    }
-  });
+  server.tool(
+    'memory_validate',
+    TOOL_DESCRIPTIONS.memory_validate,
+    memoryValidateToolSchema,
+    async ({ id, outcome }) => {
+      try {
+        const result = audrey.validate({ id, outcome });
+        if (!result)
+          return toolResult({ validated: false, reason: `No memory found with id ${id}` });
+        return toolResult({ validated: true, ...result });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.tool(
     'memory_decay',
+    TOOL_DESCRIPTIONS.memory_decay,
     {
       dormant_threshold: z
         .number()
@@ -3618,7 +3638,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_status', {}, async () => {
+  server.tool('memory_status', TOOL_DESCRIPTIONS.memory_status, {}, async () => {
     try {
       return toolResult(audrey.memoryStatus());
     } catch (err) {
@@ -3628,6 +3648,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_reflect',
+    TOOL_DESCRIPTIONS.memory_reflect,
     {
       turns: z
         .array(
@@ -3653,6 +3674,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_greeting',
+    TOOL_DESCRIPTIONS.memory_greeting,
     {
       context: z
         .string()
@@ -3672,6 +3694,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_observe_tool',
+    TOOL_DESCRIPTIONS.memory_observe_tool,
     {
       event: z
         .string()
@@ -3689,7 +3712,9 @@ async function main(): Promise<void> {
       output: z
         .unknown()
         .optional()
-        .describe('Tool output. Same redaction and storage policy as input.'),
+        .describe(
+          'Tool output. Hashed; unless retain_details is true only its first line is kept, redacted and truncated.',
+        ),
       outcome: z
         .enum(['succeeded', 'failed', 'blocked', 'skipped', 'unknown'])
         .optional()
@@ -3702,7 +3727,7 @@ async function main(): Promise<void> {
       files: z
         .array(z.string())
         .optional()
-        .describe('File paths to fingerprint (size + mtime + content hash)'),
+        .describe('File paths under cwd to fingerprint (size + mtime)'),
       metadata: z
         .record(z.string(), z.unknown())
         .optional()
@@ -3758,6 +3783,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_recent_failures',
+    TOOL_DESCRIPTIONS.memory_recent_failures,
     {
       since: z.string().optional().describe('ISO timestamp lower bound (defaults to 7 days ago)'),
       limit: z
@@ -3787,31 +3813,49 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_capsule', memoryCapsuleToolSchema, buildMemoryCapsuleHandler(audrey));
+  server.tool(
+    'memory_capsule',
+    TOOL_DESCRIPTIONS.memory_capsule,
+    memoryCapsuleToolSchema,
+    buildMemoryCapsuleHandler(audrey),
+  );
 
-  server.tool('memory_preflight', memoryPreflightToolSchema, buildMemoryPreflightHandler(audrey));
+  server.tool(
+    'memory_preflight',
+    TOOL_DESCRIPTIONS.memory_preflight,
+    memoryPreflightToolSchema,
+    buildMemoryPreflightHandler(audrey),
+  );
 
   server.tool(
     'memory_guard_before',
+    TOOL_DESCRIPTIONS.memory_guard_before,
     memoryGuardBeforeToolSchema,
     buildMemoryGuardBeforeHandler(audrey),
   );
 
   server.tool(
     'memory_guard_after',
+    TOOL_DESCRIPTIONS.memory_guard_after,
     memoryGuardAfterToolSchema,
     buildMemoryGuardAfterHandler(audrey),
   );
 
-  server.tool('memory_reflexes', memoryReflexesToolSchema, buildMemoryReflexesHandler(audrey));
+  server.tool(
+    'memory_reflexes',
+    TOOL_DESCRIPTIONS.memory_reflexes,
+    memoryReflexesToolSchema,
+    buildMemoryReflexesHandler(audrey),
+  );
 
   server.tool(
     'memory_promote',
+    TOOL_DESCRIPTIONS.memory_promote,
     {
       target: z
         .enum(['claude-rules'])
         .optional()
-        .describe('Promotion target. Only claude-rules is implemented in PR 4 v1.'),
+        .describe('Promotion target. Only claude-rules is implemented.'),
       min_confidence: z
         .number()
         .min(0)
@@ -3837,7 +3881,7 @@ async function main(): Promise<void> {
         .boolean()
         .optional()
         .describe(
-          'If true (default), return candidates without writing. Pair with yes=true to actually write.',
+          'Return candidates without writing. Defaults to true unless yes is true; false writes.',
         ),
       yes: z
         .boolean()

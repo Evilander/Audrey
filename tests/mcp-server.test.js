@@ -2251,7 +2251,7 @@ describe('MCP tool: memory_dream', () => {
   it('exists and calls audrey.dream with translated options', async () => {
     const registeredTools = new Map();
     const server = {
-      tool(name, schema, handler) {
+      tool(name, _description, schema, handler) {
         registeredTools.set(name, { schema, handler });
       },
     };
