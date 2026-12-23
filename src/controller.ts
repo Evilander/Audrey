@@ -11,7 +11,12 @@ import type { MemoryValidateOutcome, MemoryValidateResult } from './feedback.js'
 import { buildPreflight, type MemoryPreflight, type PreflightOptions } from './preflight.js';
 import { buildReflexReportFromPreflight, type MemoryReflex } from './reflexes.js';
 import { redact, truncateRedactedText, type RedactionHit } from './redact.js';
-import { commandOperations, isReadOnlyShellAction } from './rule-match.js';
+import {
+  commandOperations,
+  editedProjects,
+  isReadOnlyShellAction,
+  type RuleAction,
+} from './rule-match.js';
 import { requireAgent } from './utils.js';
 import {
   compileSuccessChecks,
@@ -102,6 +107,11 @@ export interface GuardOutcome {
 export interface AgentAction {
   tool?: string;
   command?: string;
+  /**
+   * The shell command in full, for a caller whose `command` is a shortened or
+   * redacted form of it. Rules are matched against it; it is not stored.
+   */
+  shellCommand?: string;
   action: string;
   actionDigest?: string;
   cwd?: string;
@@ -137,6 +147,8 @@ export type ControllerGuardDecision = 'allow' | 'warn' | 'block';
 
 export interface ControllerGuardResult {
   decision: ControllerGuardDecision;
+  /** Set on a block that rests only on rules the user can lift by agreeing. */
+  needsApproval?: boolean;
   riskScore: number;
   summary: string;
   warnings: MemoryPreflight['warnings'];
@@ -389,13 +401,23 @@ function exactActionState(
   };
 }
 
-// What later checks need to know about a command once only its hash is left:
-// which operations it ran, and whether it could have changed anything.
-function commandFacts(action: AgentAction): Record<string, unknown> {
-  const operations = commandOperations(action);
+// What later checks need to know about an action once only its hash is left:
+// which operations it ran, whether it could have changed anything, and whose
+// files it edited.
+function actionFacts(action: AgentAction): Record<string, unknown> {
+  const ruleAction: RuleAction = {
+    tool: action.tool,
+    action: action.action,
+    command: action.shellCommand ?? action.command,
+    files: action.files,
+    cwd: action.cwd,
+  };
+  const operations = commandOperations(ruleAction);
+  const projects = editedProjects(ruleAction);
   return {
     ...(operations.length > 0 ? { command_operations: operations } : {}),
-    ...(isReadOnlyShellAction(action) ? { guard_looks_only: true } : {}),
+    ...(projects.length > 0 ? { edited_projects: projects } : {}),
+    ...(isReadOnlyShellAction(ruleAction) ? { guard_looks_only: true } : {}),
   };
 }
 
@@ -430,7 +452,7 @@ export class MemoryController {
       files: action.files,
       sessionId: action.sessionId,
       actionSignatures: action.signatures,
-      command: action.command,
+      command: action.shellCommand ?? action.command,
       strict: true,
       includeCapsule: true,
       includeStatus: true,
@@ -496,6 +518,7 @@ export class MemoryController {
       cwd: options.cwd ?? action.cwd,
       files: options.files ?? action.files,
       sessionId: options.sessionId ?? action.sessionId,
+      shellCommand: action.shellCommand ?? options.command,
     };
     const {
       failures: exactFailures,
@@ -648,7 +671,7 @@ export class MemoryController {
           prior_failure_acknowledged: acknowledgedPriorFailure,
           exact_repeat_failure_block: exactRepeatedFailure,
           ...(releasedBy ? { exact_failure_released_by: releasedBy.id } : {}),
-          ...commandFacts(exactAction),
+          ...actionFacts(exactAction),
           ...(successChecks ? { guard_success_checks: successChecks } : {}),
         }),
         receiptId,
@@ -681,10 +704,15 @@ export class MemoryController {
       ...(preflight.capsule ? { capsule: preflight.capsule } : {}),
     };
 
+    const blocking = warnings.filter(warning => warning.severity === 'high');
+    const needsApproval =
+      decision === 'block' && blocking.every(warning => warning.needs_approval === true);
+
     return {
       decision: guardDecision,
       controller: {
         decision: displayDecision(guardDecision.decision),
+        ...(needsApproval ? { needsApproval } : {}),
         riskScore: guardDecision.risk_score,
         summary: guardDecision.summary,
         warnings: guardDecision.warnings,
@@ -717,7 +745,7 @@ export class MemoryController {
       retainDetails: outcome.retainDetails,
       metadata: {
         ...(outcome.metadata ?? {}),
-        ...commandFacts(outcome.action),
+        ...actionFacts(outcome.action),
         audrey_guard_action_key: guardActionKey(outcome.action),
         // This legacy path has no receipt and cannot verify a declared goal.
         guard_contract_digest: null,
@@ -858,6 +886,7 @@ function recordActionOutcome(
         read_only: receiptMetadata.read_only === true,
         guard_looks_only: receiptMetadata.guard_looks_only,
         command_operations: receiptMetadata.command_operations,
+        edited_projects: receiptMetadata.edited_projects,
       },
       retainDetails: input.retainDetails,
     },

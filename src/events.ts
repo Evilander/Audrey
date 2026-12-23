@@ -4,7 +4,8 @@
  */
 
 import Database from './sqlite.js';
-import { namespaceMatcher } from './project.js';
+import { namespaceMatcher, projectNamespace } from './project.js';
+import { EDIT_TOOLS } from './tool-names.js';
 import { generateId } from './ulid.js';
 import { requireAgent } from './utils.js';
 import { createHash } from 'node:crypto';
@@ -377,8 +378,6 @@ export interface ProjectChangeOptions {
   cwd?: string;
 }
 
-const EDIT_TOOLS = new Set(['edit', 'multiedit', 'write', 'notebookedit', 'apply_patch']);
-
 // Host tools that only look. The installed hooks never report them, but a
 // custom integration can.
 const LOOKING_TOOLS = new Set([
@@ -417,6 +416,27 @@ function couldChangeResult(tool: string, failed: boolean, failedTool: string): b
   }
   if (EDIT_TOOLS.has(tool)) return !failed;
   return !LOOKING_TOOLS.has(tool);
+}
+
+const EDITED_PROJECTS = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN json_extract(metadata, '$.edited_projects') END
+)`;
+
+/**
+ * Whether recorded work belongs to the project at `cwd`: by the files it
+ * edited where they were noted, and by where the agent stood otherwise.
+ */
+function projectFilter(
+  cwd: string | undefined,
+): (row: { cwd: string | null; edited: string | null }) => boolean {
+  if (!cwd) return () => true;
+  const namespace = projectNamespace(cwd);
+  const inProject = namespaceMatcher(cwd);
+  return ({ cwd: stood, edited }) =>
+    edited === null
+      ? stood !== null && inProject(stood)
+      : (JSON.parse(edited) as unknown[]).includes(namespace);
 }
 
 /**
@@ -479,34 +499,75 @@ const COMMAND_OPERATIONS = `(
        THEN json_extract(metadata, '$.command_operations') END
 )`;
 
-/**
- * The commands each shell action in this project ran, newest first. Guard
- * notes them on the outcome; one that failed did not do what a rule asks for.
- * COALESCE keeps the planner off the outcome index, which matches most of the
- * table, and on the created_at range.
- */
-export function recordedCommands(
-  db: Database,
-  options: { since: string; cwd?: string },
-): string[][] {
+/** When a file of this project was last edited, as the id of the event. */
+function latestEdit(db: Database, options: { since: string; cwd?: string }): string | undefined {
   const rows = db
     .prepare(
       `
-      SELECT cwd, ${COMMAND_OPERATIONS} AS commands
+      SELECT cwd, ${EDITED_PROJECTS} AS edited, MAX(id) AS latest
       FROM memory_events
       WHERE created_at >= @since
         AND event_type = 'PostToolUse'
         AND COALESCE(outcome, 'unknown') IN ('succeeded', 'unknown')
+        AND LOWER(tool_name) IN (SELECT value FROM json_each(@editTools))
         AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
+      GROUP BY cwd, edited
+      ORDER BY latest DESC
+    `,
+    )
+    .all({ since: options.since, editTools: JSON.stringify([...EDIT_TOOLS]) }) as Array<{
+    cwd: string | null;
+    edited: string | null;
+    latest: string;
+  }>;
+  return rows.find(projectFilter(options.cwd))?.latest;
+}
+
+/**
+ * The commands each shell action in this project ran, newest first. Guard
+ * notes them on the outcome; one that failed did not do what a rule asks for.
+ * COALESCE keeps the planner off the outcome index, which matches most of the
+ * table, and on the created_at range. The project's directories are found
+ * first so that work elsewhere cannot use up the limit.
+ */
+export function recordedCommands(
+  db: Database,
+  options: { since: string; cwd?: string; sinceLastEdit?: boolean },
+): string[][] {
+  const edit = options.sinceLastEdit ? latestEdit(db, options) : undefined;
+  const directories = options.cwd
+    ? (
+        db
+          .prepare(
+            `SELECT DISTINCT cwd FROM memory_events
+             WHERE created_at >= ? AND event_type = 'PostToolUse' AND cwd IS NOT NULL`,
+          )
+          .all(options.since) as Array<{ cwd: string }>
+      )
+        .map(row => row.cwd)
+        .filter(namespaceMatcher(options.cwd))
+    : [];
+  const rows = db
+    .prepare(
+      `
+      SELECT ${COMMAND_OPERATIONS} AS commands
+      FROM memory_events
+      WHERE created_at >= @since
+        AND id > @edit
+        AND event_type = 'PostToolUse'
+        AND COALESCE(outcome, 'unknown') IN ('succeeded', 'unknown')
+        AND ${options.cwd ? 'cwd IN (SELECT value FROM json_each(@directories))' : 'cwd IS NULL'}
         AND ${COMMAND_OPERATIONS} IS NOT NULL
       ORDER BY created_at DESC, id DESC
       LIMIT ${MAX_RECORDED_COMMANDS}
     `,
     )
-    .all({ since: options.since }) as Array<{ cwd: string | null; commands: string }>;
-  const inProject = options.cwd ? namespaceMatcher(options.cwd) : undefined;
+    .all({
+      since: options.since,
+      edit: edit ?? '',
+      directories: JSON.stringify(directories),
+    }) as Array<{ commands: string }>;
   return rows
-    .filter(row => !inProject || (row.cwd !== null && inProject(row.cwd)))
     .map(row => JSON.parse(row.commands) as unknown)
     .filter((commands): commands is string[] => Array.isArray(commands))
     .map(commands => commands.filter(command => typeof command === 'string'));

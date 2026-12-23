@@ -303,13 +303,15 @@ interface Segment {
   words: Word[];
   /** A redirect sends output somewhere other than a discard device. */
   writes: boolean;
+  /** The files those redirects name. */
+  targets: string[];
   /** The segment reads another segment's output through a pipe. */
   consumer: boolean;
 }
 
 function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: boolean } {
   const result: Segment[] = [];
-  let current: Segment = { words: [], writes: false, consumer: false };
+  let current: Segment = { words: [], writes: false, targets: [], consumer: false };
   let substitution = false;
   let pendingRedirect: string | undefined;
 
@@ -325,7 +327,7 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
     } else if (token.kind === 'sep') {
       settleRedirect();
       if (current.words.length > 0 || current.writes) result.push(current);
-      current = { words: [], writes: false, consumer: token.pipe };
+      current = { words: [], writes: false, targets: [], consumer: token.pipe };
     } else if (token.kind === 'redirect') {
       settleRedirect();
       pendingRedirect = token.op;
@@ -334,6 +336,7 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
       // device names and differently cased paths can be ordinary output files.
       if (pendingRedirect.includes('>') && token.word.text !== '/dev/null') {
         current.writes = true;
+        current.targets.push(token.word.text);
       }
       pendingRedirect = undefined;
     } else {
@@ -1688,21 +1691,144 @@ export interface ShellWord {
 }
 
 export interface ShellCommandSegment {
-  /** The signature profileShellCommand reports for this part. */
-  signature?: string;
   words: ShellWord[];
+  /** Files its redirects write to, /dev/null aside. */
+  targets: string[];
+}
+
+interface Substitution {
+  start: number;
+  bodyStart: number;
+  bodyEnd: number;
+}
+
+interface Heredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  expands: boolean;
+}
+
+const MAX_SUBSTITUTION_DEPTH = 8;
+const HEREDOC_OPERATOR = /<<(-?)[ \t]*(?:(['"])(.*?)\2|(\\?)([^\s;&|<>()'"]+))/y;
+
+function indexOrEnd(text: string, needle: string, from: number): number {
+  const index = text.indexOf(needle, from);
+  return index === -1 ? text.length : index;
 }
 
 /**
- * The simple commands of a compound one, in the order written. Redirect
- * targets, heredoc bodies and command substitutions are left out.
+ * Walks shell text from `at` to the unquoted `close`, or to the end, and
+ * returns the index it stopped at. Reports the outermost substitutions it
+ * passes. Unlike the classifier above, which only has to notice that there is
+ * one, this has to find where each ends, whatever quotes it holds.
  */
-export function shellCommandSegments(command: string): ShellCommandSegment[] {
-  if (command.length > MAX_COMMAND_CHARS) return [];
-  return splitSegments(tokenize(command.replace(/\\\r?\n/g, ''))).segments.map(segment => ({
-    signature: profileSegment(segment, {}).signature,
-    words: segment.words.map(({ text, quoted }) => ({ text, quoted })),
-  }));
+function scanShell(
+  text: string,
+  at: number,
+  close: '' | ')' | '"' | '`',
+  found?: (substitution: Substitution) => void,
+  depth = 0,
+): number {
+  if (depth > MAX_SUBSTITUTION_DEPTH) return text.length;
+  const heredocs: Heredoc[] = [];
+  let i = at;
+
+  function pastSubstitution(bodyStart: number, end: ')' | '`'): number {
+    const bodyEnd = scanShell(text, bodyStart, end, undefined, depth + 1);
+    found?.({ start: i, bodyStart, bodyEnd });
+    return bodyEnd + 1;
+  }
+
+  function skipHeredocs(): void {
+    for (const { delimiter, stripTabs, expands } of heredocs) {
+      while (i < text.length) {
+        const lineEnd = indexOrEnd(text, '\n', i);
+        const line = text.slice(i, lineEnd).replace(/\r$/, '');
+        const ends = (stripTabs ? line.replace(/^\t+/, '') : line) === delimiter;
+        while (expands && !ends && i < lineEnd) {
+          if (text[i] === '`') i = pastSubstitution(i + 1, '`');
+          else if (text.startsWith('$(', i)) i = pastSubstitution(i + 2, ')');
+          else i += text[i] === '\\' ? 2 : 1;
+        }
+        i = Math.max(i, lineEnd + 1);
+        if (ends) break;
+      }
+    }
+    heredocs.length = 0;
+  }
+
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === close) return i;
+    if (ch === '\\') i += 2;
+    else if (close === '`') i++;
+    else if (ch === '`') i = pastSubstitution(i + 1, '`');
+    else if (text.startsWith('$(', i)) i = pastSubstitution(i + 2, ')');
+    else if (close === '"') i++;
+    else if (text.startsWith('<(', i) || text.startsWith('>(', i)) i = pastSubstitution(i + 2, ')');
+    else if (ch === "'") i = indexOrEnd(text, "'", i + 1) + 1;
+    else if (ch === '"') i = scanShell(text, i + 1, '"', found, depth + 1) + 1;
+    else if (ch === '(') i = scanShell(text, i + 1, ')', found, depth + 1) + 1;
+    else if (ch === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) i = indexOrEnd(text, '\n', i);
+    else if (text.startsWith('<<<', i)) i += 3;
+    else if (text.startsWith('<<', i)) {
+      HEREDOC_OPERATOR.lastIndex = i;
+      const operator = HEREDOC_OPERATOR.exec(text);
+      if (operator) {
+        heredocs.push({
+          delimiter: operator[3] ?? operator[5] ?? '',
+          stripTabs: operator[1] === '-',
+          expands: operator[4] === '',
+        });
+      }
+      i += operator?.[0].length ?? 2;
+    } else {
+      i++;
+      if (ch === '\n') skipHeredocs();
+    }
+  }
+  return text.length;
+}
+
+// Private-use characters mark where a substitution stood while the command
+// around it is parsed.
+const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
+
+/**
+ * The simple commands of a compound one, in the order they run. A command
+ * substitution is a command too, and comes before the one that uses its
+ * output. Heredoc bodies and comments are left out.
+ */
+export function shellCommandSegments(command: string, depth = 0): ShellCommandSegment[] {
+  if (command.length > MAX_COMMAND_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return [];
+  const source = command.replace(/\\\r?\n/g, '').replace(/[\uE000\uE001]/g, '');
+  const nested: ShellCommandSegment[][] = [];
+  let outer = '';
+  let copied = 0;
+  scanShell(source, 0, '', ({ start, bodyStart, bodyEnd }) => {
+    const body = source.slice(bodyStart, bodyEnd);
+    outer += `${source.slice(copied, start)}\uE000${nested.length}\uE001`;
+    copied = bodyEnd + 1;
+    // `$((1 + 2))` is arithmetic.
+    nested.push(body.startsWith('(') ? [] : shellCommandSegments(body, depth + 1));
+  });
+  outer += source.slice(copied);
+
+  const segments = splitSegments(tokenize(outer)).segments.flatMap(({ words, targets }) => {
+    const used = [...words.map(word => word.text), ...targets].flatMap(text =>
+      [...text.matchAll(SUBSTITUTION_MARK)].map(match => Number(match[1])),
+    );
+    const plain = (text: string) => text.replace(SUBSTITUTION_MARK, '$()');
+    return [
+      ...used.flatMap(index => nested.splice(index, 1, [])[0]!),
+      {
+        words: words.map(({ text, quoted }) => ({ text: plain(text), quoted })),
+        targets: targets.map(plain),
+      },
+    ];
+  });
+  // What is left was substituted into a heredoc.
+  return [...nested.flat(), ...segments];
 }
 
 /**

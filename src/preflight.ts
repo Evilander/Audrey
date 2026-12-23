@@ -11,13 +11,7 @@ import { recordedCommands, type FailurePattern } from './events.js';
 import { groundingForMemories } from './grounding.js';
 import { projectNamespace } from './project.js';
 import { redact } from './redact.js';
-import {
-  applyRule,
-  compileRule,
-  namesAction,
-  type CommandHistory,
-  type RuleAction,
-} from './rule-match.js';
+import { applyRule, compileRule, type CommandHistory, type RuleAction } from './rule-match.js';
 import { controlTrustFor, type ControlTrust } from './trust.js';
 import type { MemoryStatusResult, RecallOptions } from './types.js';
 import { requireAgent, resolveMemoryScope } from './utils.js';
@@ -54,7 +48,10 @@ export interface PreflightOptions {
   agent?: string;
   /** Verb signatures of the proposed shell command; see AgentAction.signatures. */
   actionSignatures?: string[];
-  /** The shell command, when `action` is a description of it. */
+  /**
+   * The shell command in full, when `action` only describes it. Rules are
+   * matched against it; it is not stored.
+   */
   command?: string;
 }
 
@@ -65,6 +62,8 @@ export interface PreflightWarning {
   reason: string;
   evidence_id?: string;
   recommended_action?: string;
+  /** The rule holds only until the user agrees to the action. */
+  needs_approval?: boolean;
 }
 
 /** A must-follow rule Guard cannot tie to any action, so it is never enforced. */
@@ -166,9 +165,9 @@ function toolFromFailureEntry(entry: CapsuleEntry): string | undefined {
 
 function isToolFailureEntry(entry: CapsuleEntry): boolean {
   if (entry.memory_type === 'tool_failure') return true;
-  // Only Autopilot-learned failure episodes (tool-result source) get the
-  // tool-matched medium-severity treatment. A user-authored memory that
-  // happens to carry the tag stays a full high-severity risk.
+  // Only Autopilot-learned failure episodes (tool-result source) are matched
+  // by tool. A user-authored memory that happens to carry the tag is a risk
+  // like any other.
   return isAutopilotFailureEpisode(entry.source, entry.tags ?? []);
 }
 
@@ -211,14 +210,15 @@ function applyControlRules(
       continue;
     }
     const verdict = applyRule(compiled, action, history);
-    if (verdict.outcome !== 'blocks' && verdict.outcome !== 'reminds') continue;
+    if (verdict.outcome === 'unrelated' || verdict.outcome === 'met') continue;
     warnings.push({
       type: 'must_follow',
-      severity: verdict.outcome === 'blocks' && rule.trust === 'verified' ? 'high' : 'medium',
+      severity: verdict.outcome !== 'reminds' && rule.trust === 'verified' ? 'high' : 'medium',
       message: shorten(rule.content),
       reason: `This must-follow rule applies to the action. ${trustNote(rule.trust)}`,
       evidence_id: rule.id,
       recommended_action: verdict.advice ?? 'Apply this must-follow rule before acting.',
+      ...(verdict.outcome === 'asks' ? { needs_approval: true } : {}),
     });
   }
   return { warnings, unenforceable };
@@ -251,8 +251,9 @@ function belongsToOtherProject(rawContext: string | null, cwd: string | undefine
  * Every trusted must-follow rule in force here. They are read by tag rather
  * than recalled: recall ranks by similarity and then cuts off, so a rule about
  * this very action can sit below the cutoff, and each routine action would pay
- * for a second embedding and search. `capsuleIds` adds the rules the capsule
- * accepted under one of its other control tags.
+ * for a second embedding and search. Only `must-follow` has that guarantee and
+ * the partial index that makes it cheap. `capsuleIds` adds the rules under the
+ * capsule's other control tags (`never`, `policy`, …) that recall returned.
  */
 function loadControlRules(
   audrey: Audrey,
@@ -261,10 +262,15 @@ function loadControlRules(
 ): ControlRule[] {
   const rows = audrey.db
     .prepare(
+      // The unary plus keeps the planner off the agent index, which would walk
+      // every memory the agent has.
       `SELECT id, content, source, context, created_at FROM episodes
-       WHERE (tags LIKE '%"must-follow"%' OR id IN (SELECT value FROM json_each(@capsuleIds)))
+       WHERE id IN (
+           SELECT id FROM episodes WHERE tags LIKE '%"must-follow"%'
+           UNION SELECT value FROM json_each(@capsuleIds)
+         )
          AND superseded_by IS NULL AND "private" = 0
-         ${options.shared ? '' : 'AND agent = @agent'}
+         ${options.shared ? '' : 'AND +agent = @agent'}
        ORDER BY created_at DESC, id DESC`,
     )
     .all({
@@ -434,7 +440,6 @@ export async function buildPreflight(
     tool: options.tool,
     action: trimmedAction,
     command: options.command,
-    signatures: options.actionSignatures,
     files: options.files,
     cwd: options.cwd,
   };
@@ -451,13 +456,17 @@ export async function buildPreflight(
         shared: scope === 'shared',
       },
     );
-    let recorded: string[][] | undefined;
-    const applied = applyControlRules(rules, ruleAction, () => {
-      recorded ??= recordedCommands(audrey.db, {
-        since: new Date(Date.now() - PREREQUISITE_WINDOW_MS).toISOString(),
-        cwd: options.cwd,
-      });
-      return recorded;
+    const recorded = new Map<boolean, string[][]>();
+    const applied = applyControlRules(rules, ruleAction, sinceLastEdit => {
+      const commands =
+        recorded.get(sinceLastEdit) ??
+        recordedCommands(audrey.db, {
+          since: new Date(Date.now() - PREREQUISITE_WINDOW_MS).toISOString(),
+          cwd: options.cwd,
+          sinceLastEdit,
+        });
+      recorded.set(sinceLastEdit, commands);
+      return commands;
     });
     for (const warning of applied.warnings) addWarning(warnings, seen, warning);
     unenforceable = applied.unenforceable;
@@ -494,16 +503,14 @@ export async function buildPreflight(
       if (!matchesToolOrAction(action, options.tool, failedTool)) continue;
       if (entry.failure_pattern) matchingFailures.push(entry.failure_pattern);
     }
-    // Recall always returns something, so being recalled does not make a risk
-    // relevant. It can stop an action only when it names what the action does.
-    const canBlock =
-      !toolFailure && entry.trust === 'verified' && namesAction(entry.content, ruleAction);
+    // Medium, however trusted: a risk says what can go wrong and names nothing
+    // that would clear it. What must not happen is written as a rule.
     addWarning(
       warnings,
       seen,
       warningFromEntry(
         toolFailure ? 'recent_failure' : 'risk',
-        canBlock ? 'high' : 'medium',
+        'medium',
         entry,
         'Mitigate this remembered risk before proceeding.',
       ),

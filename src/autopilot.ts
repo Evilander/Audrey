@@ -199,6 +199,8 @@ function filesFromInput(input: JsonRecord): string[] {
 interface ActionSummary {
   action: string;
   command?: string;
+  /** The command as given: not shortened, not redacted, and never stored. */
+  shellCommand?: string;
   files: string[];
   rawActionHash: string;
   /**
@@ -244,6 +246,7 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
     return {
       action: commandSummary,
       command: commandSummary,
+      shellCommand: command,
       files,
       rawActionHash,
       readOnly: profile.readOnly,
@@ -840,6 +843,23 @@ function guardExplanation(result: ControllerGuardResult): string {
   return lines.join('\n');
 }
 
+// Claude Code shows its reason to the user in a permission prompt. Codex cannot
+// ask, and lets the call through if a hook tries, so there the agent is told.
+const APPROVAL_REQUEST: Record<AutopilotHost, string> = {
+  'claude-code': 'Audrey: this action needs your approval under a rule you set.',
+  codex:
+    'Audrey: a rule the user set needs their approval for this action. Unless they have already agreed to it, stop and ask them first.',
+};
+
+function approvalRequest(result: ControllerGuardResult, host: AutopilotHost): string {
+  const rules = result.warnings.filter(warning => warning.needs_approval);
+  return [
+    APPROVAL_REQUEST[host],
+    ...rules.slice(0, 3).map(rule => `- ${compact(rule.message, 220)}`),
+    `Evidence: ${rules.map(rule => rule.evidence_id).join(', ')} (\`audrey rules\` lists and removes rules)`,
+  ].join('\n');
+}
+
 function updateReceiptCorrelation(
   audrey: Audrey,
   receiptId: string,
@@ -901,10 +921,11 @@ async function guardBeforeHook(
   if (action.readOnly) return { event: 'PreToolUse', output: {} };
   const controller = new MemoryController(audrey);
   const retryAcknowledged = hasRetryIntent(audrey, payload, options);
-  const result = await controller.beforeAction(
+  const checked = await controller.beforeAction(
     {
       action: action.action,
       command: action.command,
+      shellCommand: action.shellCommand,
       actionDigest: action.rawActionHash,
       tool,
       cwd: text(payload.cwd) ?? process.cwd(),
@@ -918,6 +939,10 @@ async function guardBeforeHook(
       projectNamespace: options.scope === 'shared' ? undefined : payloadProjectNamespace(payload),
     },
   );
+  // The user can agree to this one, and then the outcome has to be recordable:
+  // a receipt that says "block" accepts no success.
+  const needsApproval = checked.needsApproval === true;
+  const result: ControllerGuardResult = needsApproval ? { ...checked, decision: 'warn' } : checked;
   if (retryAcknowledged && /prior failure acknowledged/i.test(result.summary)) {
     consumeRetryIntent(audrey, payload, options.host);
   }
@@ -931,7 +956,22 @@ async function guardBeforeHook(
       action.rawActionHash,
       result,
     );
-  const explanation = guardExplanation(result);
+  if (needsApproval && options.host === 'claude-code') {
+    return {
+      event: 'PreToolUse',
+      output: {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: approvalRequest(result, options.host),
+        },
+      },
+      ...(receiptId ? { receiptId } : {}),
+    };
+  }
+  const explanation = needsApproval
+    ? approvalRequest(result, options.host)
+    : guardExplanation(result);
   if (result.decision === 'block') {
     if (receiptId)
       audrey.db.prepare("UPDATE memory_events SET outcome = 'blocked' WHERE id = ?").run(receiptId);
@@ -1196,6 +1236,7 @@ async function guardAfterHook(
         action: {
           action: action.action,
           command: action.command,
+          shellCommand: action.shellCommand,
           actionDigest: action.rawActionHash,
           tool: toolName(payload),
           cwd: text(payload.cwd),

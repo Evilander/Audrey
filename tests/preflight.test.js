@@ -63,7 +63,7 @@ describe('Memory Preflight', () => {
     expect(result.recommended_actions.length).toBeGreaterThan(0);
   });
 
-  it('keeps user-verified risks at high severity even when tagged tool-failure', async () => {
+  it('cautions about a user-verified risk even when it is tagged tool-failure', async () => {
     await audrey.encode({
       content: 'Deploying without draining the queue corrupts in-flight jobs',
       source: 'told-by-user',
@@ -78,11 +78,13 @@ describe('Memory Preflight', () => {
     });
 
     // The user's warning does not parse as an Autopilot failure record, so it
-    // must not be tool-matched away or downgraded to medium.
+    // must not be tool-matched away. It says what can go wrong, not what is
+    // forbidden, and names nothing that would lift a block.
     const risk = result.warnings.find(w => w.type === 'risk');
     expect(risk).toBeDefined();
-    expect(risk.severity).toBe('high');
+    expect(risk.severity).toBe('medium');
     expect(risk.message).toContain('draining the queue');
+    expect(result.decision).toBe('caution');
   });
 
   it('does not let an unverified risk-tagged memory hard-block a strict session', async () => {
