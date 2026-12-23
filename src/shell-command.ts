@@ -514,7 +514,6 @@ const GIT_READ_ONLY = new Set([
   'show',
   'ls-files',
   'ls-tree',
-  'ls-remote',
   'rev-parse',
   'rev-list',
   'describe',
@@ -552,26 +551,6 @@ const GIT_BARE_OPTIONS = new Set([
   '--literal-pathspecs',
 ]);
 
-const GIT_BRANCH_WRITE_FLAGS = new Set([
-  '-d',
-  '-D',
-  '-m',
-  '-M',
-  '-c',
-  '-C',
-  '--delete',
-  '--move',
-  '--copy',
-  '--set-upstream-to',
-  '-u',
-  '--unset-upstream',
-  '--edit-description',
-  '-f',
-  '--force',
-  '--track',
-  '--no-track',
-]);
-
 const GIT_BRANCH_LIST_FLAGS = new Set([
   '-l',
   '--list',
@@ -584,17 +563,6 @@ const GIT_BRANCH_LIST_FLAGS = new Set([
 ]);
 
 const GIT_TAG_LIST_FLAGS = new Set(['-l', '--list', '--contains', '--points-at', '-n']);
-
-const GIT_CONFIG_WRITE_FLAGS = new Set([
-  '--unset',
-  '--unset-all',
-  '--add',
-  '--replace-all',
-  '--edit',
-  '-e',
-  '--remove-section',
-  '--rename-section',
-]);
 
 const NPM_READ_ONLY = new Set([
   'ls',
@@ -928,6 +896,24 @@ function positional(args: string[]): string[] {
   return args.filter(arg => !isFlag(arg));
 }
 
+// What a program that counts its operands sees: a lone `-` is one of them,
+// and after `--` so is everything else.
+function operands(args: string[]): string[] {
+  const end = args.indexOf('--');
+  if (end === -1) return args.filter(arg => !isFlag(arg) || arg === '-');
+  return [...operands(args.slice(0, end)), ...args.slice(end + 1)];
+}
+
+// The words left once each of these options has taken the word after it.
+function withoutValues(args: string[], options: Set<string>): string[] {
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (options.has(args[i]!)) i++;
+    else rest.push(args[i]!);
+  }
+  return rest;
+}
+
 function scriptName(arg: string): string {
   return (arg.split(/[\\/]/).pop() ?? arg).toLowerCase();
 }
@@ -955,28 +941,86 @@ function gitArgs(args: string[]): string[] | undefined {
   return rest;
 }
 
+// A flag that is not here either writes (`--delete`, `--set-upstream-to=x`) or
+// takes the command out of list mode (`--no-list`), after which a name is a
+// branch or a tag to create.
+const GIT_BRANCH_OPTIONS: OptionList = {
+  short: /^-[ailrv]+$/,
+  long: wordSet(`
+    --abbrev --all --color --column --contains --format --ignore-case --list --merged --no-abbrev
+    --no-color --no-column --no-contains --no-merged --omit-empty --points-at --remotes
+    --show-current --sort --verbose
+  `),
+};
+const GIT_TAG_OPTIONS: OptionList = {
+  short: /^-[il]*(?:n\d*)?$/,
+  long: wordSet(`
+    --color --column --contains --format --ignore-case --list --merged --no-color --no-column
+    --no-contains --no-merged --omit-empty --points-at --sort
+  `),
+};
+const GIT_LIST_VALUE_OPTIONS = new Set(['--format', '--sort']);
+
+const GIT_CONFIG_OPTIONS: OptionList = {
+  short: /^-[flz]+$/,
+  long: wordSet(`
+    --all --blob --bool --bool-or-int --default --expiry-date --file --fixed-value --get --get-all
+    --get-color --get-colorbool --get-regexp --get-urlmatch --global --includes --int --list
+    --local --name-only --no-includes --null --path --regexp --show-names --show-origin
+    --show-scope --system --type --url --value --worktree
+  `),
+};
+const GIT_CONFIG_VALUE_OPTIONS = new Set([
+  '-f',
+  '--file',
+  '--blob',
+  '--type',
+  '--default',
+  '--get-regexp',
+]);
+
+const GIT_SYMBOLIC_REF_OPTIONS: OptionList = {
+  short: /^-q$/,
+  long: wordSet('--no-recurse --quiet --recurse --short'),
+};
+
+const GIT_LS_REMOTE_OPTIONS: OptionList = {
+  short: /^-[bhtq]+$/,
+  long: wordSet('--branches --exit-code --get-url --heads --quiet --refs --sort --symref --tags'),
+};
+
+// With an operand, `git branch` and `git tag` create unless a flag asks for
+// the list. The word after `--format` or `--sort` is a value, not that flag.
+function gitListsRefs(rest: string[], allowed: OptionList, listFlags: Set<string>): boolean {
+  if (!allowsOptions(rest, allowed)) return false;
+  const flags = withoutValues(rest, GIT_LIST_VALUE_OPTIONS);
+  return (
+    operands(rest).length === 0 || flags.some(arg => listFlags.has(arg) || /^-n\d*$/.test(arg))
+  );
+}
+
 function gitIsReadOnly(sub: string, rest: string[]): boolean {
   // Output and program-selection options defeat the read-only subcommand
-  // allowlist. Include Git's accepted long-option abbreviations.
+  // allowlist.
   if (
-    rest.some(arg =>
-      ['--output', '--upload-pack', '--exec', '--ext-diff', '--textconv'].some(option => {
-        const name = arg.split('=')[0]!;
-        return name.startsWith('--') && name.length > 3 && option.startsWith(name);
-      }),
-    )
-  )
+    usesLongOption(rest, '--output', '--upload-pack', '--exec', '--ext-diff', '--textconv') ||
+    // `cat-file --filters` runs the configured smudge filter.
+    (sub === 'cat-file' && usesLongOption(rest, '--filters'))
+  ) {
     return false;
+  }
+  if (sub === 'ls-remote') {
+    // A URL names a host, and `ext::` or any other `name::` a program to run.
+    return allowsOptions(rest, GIT_LS_REMOTE_OPTIONS) && /^[\w./-]*$/.test(operands(rest)[0] ?? '');
+  }
   if (GIT_READ_ONLY.has(sub)) return true;
   switch (sub) {
     case 'grep':
       // `-O` opens the matches in a pager or editor.
-      return (
-        !usesShortFlag(rest, 'O') && !rest.some(arg => arg.startsWith('--open-files-in-pager'))
-      );
+      return !usesShortFlag(rest, 'O') && !usesLongOption(rest, '--open-files-in-pager');
     case 'fsck':
       // `--lost-found` writes recovered objects under .git/lost-found.
-      return !rest.some(arg => arg.startsWith('--lost-found'));
+      return !usesLongOption(rest, '--lost-found');
     case 'reflog':
       return rest.length === 0 || rest[0] === 'show';
     case 'stash':
@@ -988,37 +1032,30 @@ function gitIsReadOnly(sub: string, rest: string[]): boolean {
     case 'notes':
       return rest[0] === 'list' || rest[0] === 'show';
     case 'symbolic-ref':
-      return (
-        positional(rest).length <= 1 &&
-        !usesShortFlag(rest, 'd') &&
-        !rest.some(arg => arg.startsWith('--delete'))
-      );
+      return allowsOptions(rest, GIT_SYMBOLIC_REF_OPTIONS) && operands(rest).length <= 1;
     case 'branch':
-      if (usesShortFlag(rest, 'dDmMcCuf') || rest.some(arg => GIT_BRANCH_WRITE_FLAGS.has(arg))) {
-        return false;
-      }
-      return positional(rest).length === 0 || rest.some(arg => GIT_BRANCH_LIST_FLAGS.has(arg));
+      return gitListsRefs(rest, GIT_BRANCH_OPTIONS, GIT_BRANCH_LIST_FLAGS);
     case 'remote': {
       // Verbose is a global option, not a read-only operation: it may precede
       // `add`, `remove`, `set-url`, or any other mutating subcommand.
       const args = [...rest];
       while (args[0] === '-v' || args[0] === '--verbose') args.shift();
+      // `show` also takes a URL, and contacts it.
+      if (args.some(arg => arg.includes(':'))) return false;
       return args.length === 0 || args[0] === 'show' || args[0] === 'get-url';
     }
     case 'tag':
-      if (usesShortFlag(rest, 'df') || rest.some(arg => arg === '--delete' || arg === '--force')) {
-        return false;
-      }
+      return gitListsRefs(rest, GIT_TAG_OPTIONS, GIT_TAG_LIST_FLAGS);
+    case 'config': {
+      if (!allowsOptions(rest, GIT_CONFIG_OPTIONS)) return false;
+      // `git config user.name` reads; `git config user.name Tyler` writes. A
+      // word without a dot is not a key but a subcommand: `git config edit`.
+      const keys = operands(withoutValues(rest, GIT_CONFIG_VALUE_OPTIONS));
       return (
-        positional(rest).length === 0 ||
-        rest.some(arg => GIT_TAG_LIST_FLAGS.has(arg) || /^-n\d*$/.test(arg))
+        operands(rest).length <= 1 &&
+        keys.every(key => key === 'list' || key === 'get' || key.includes('.'))
       );
-    case 'config':
-      if (usesShortFlag(rest, 'e') || rest.some(arg => GIT_CONFIG_WRITE_FLAGS.has(arg))) {
-        return false;
-      }
-      // `git config user.name` reads; `git config user.name Tyler` writes.
-      return positional(rest).length <= 1;
+    }
     default:
       return false;
   }
