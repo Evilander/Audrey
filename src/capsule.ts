@@ -20,16 +20,25 @@ import { entryBelongsToProject } from './project-memory.js';
 
 import type Database from './sqlite.js';
 import type { Audrey } from './audrey.js';
-import type { RecallError, RecallResult, RecallOptions, MemoryType, MemoryState } from './types.js';
+import type {
+  EpisodeRow,
+  RecallError,
+  RecallResult,
+  RecallOptions,
+  MemoryType,
+  MemoryState,
+} from './types.js';
 import { recentFailures, type FailurePattern } from './events.js';
+import { groundingForMemories } from './grounding.js';
 import { projectNamespace } from './project.js';
+import { scoreEpisodicRow } from './recall-scoring.js';
 import {
   commandFromFailureRecord,
   profileShellCommand,
   signaturesOverlap,
 } from './shell-command.js';
 import { requireAgent, resolveMemoryScope } from './utils.js';
-import { controlTrustFor, type ControlTrust } from './trust.js';
+import { controlTrustFor, TRUST_CONTEXT_KEY, type ControlTrust } from './trust.js';
 
 export type CapsuleMode = 'balanced' | 'conservative' | 'aggressive';
 
@@ -40,6 +49,7 @@ export interface CapsuleOptions {
   scope?: RecallOptions['scope'];
   agent?: string;
   recentChangeWindowHours?: number;
+  /** Recorded tool failures, from the event log and from Autopilot's failure memories. */
   includeRisks?: boolean;
   includeContradictions?: boolean;
   /** How far back to look for tool-failure risks. Defaults to 168 (7 days). */
@@ -79,6 +89,16 @@ export interface CapsuleOptions {
    * content is still returned whole. Unset charges the full length.
    */
   maxEntryChars?: number;
+  /**
+   * Leave out entries less relevant than this (see CapsuleEntry.relevance).
+   * They never consume budget, and `truncated` does not count them.
+   */
+  minRelevance?: number;
+  /**
+   * List each memory once, in the first of its sections in ONE_SECTION_ORDER.
+   * Unset lists it in every section it belongs to.
+   */
+  oncePerMemory?: boolean;
 }
 
 // Ceiling on how far excludeIds can widen the recall candidate pool, so a
@@ -181,7 +201,22 @@ const SECTION_PRIORITY: readonly (keyof MemoryCapsule['sections'])[] = [
   'uncertain_or_disputed',
 ];
 
+// Where a memory goes when it may be listed only once. Doubt comes before
+// everything but a rule, so a disputed memory never loses its warning label.
+const ONE_SECTION_ORDER: readonly (keyof MemoryCapsule['sections'])[] = [
+  'must_follow',
+  'uncertain_or_disputed',
+  'risks',
+  'procedures',
+  'user_preferences',
+  'project_facts',
+  'recent_changes',
+];
+
 const DEFAULT_PRIORITY_SECTIONS: readonly (keyof MemoryCapsule['sections'])[] = ['must_follow'];
+
+const MUST_FOLLOW_REASON = 'Tagged as a must-follow rule.';
+const USER_STATED_REASON = 'User-stated preference.';
 
 interface EpisodeTagRow {
   id: string;
@@ -575,6 +610,7 @@ export async function buildCapsule(
 
   function push(section: keyof MemoryCapsule['sections'], entry: CapsuleEntry): void {
     if (excludeIds?.has(entry.memory_id) || excludeEntryKeys.has(capsuleEntryKey(entry))) return;
+    if (entry.relevance < (options.minRelevance ?? 0)) return;
     if (
       options.projectNamespace &&
       !entryBelongsToProject(audrey, entry, options.projectNamespace, memoryAgent)
@@ -653,6 +689,7 @@ export async function buildCapsule(
     // they ran what the proposed action runs; a prompt query has no action
     // to compare against, so similarity alone decides there.
     if (result.type === 'episodic' && isAutopilotFailureEpisode(result.source, tags)) {
+      if (!includeRisks) continue;
       if (!failureEpisodeMatchesAction(rawContext, result.content, options.actionSignatures)) {
         continue;
       }
@@ -665,12 +702,15 @@ export async function buildCapsule(
       continue;
     }
     const assigned = categorize(entry, result, tags, recentWindowMs, controlTrust);
-    for (const section of assigned) {
+    const listed = options.oncePerMemory
+      ? ONE_SECTION_ORDER.filter(section => assigned.includes(section)).slice(0, 1)
+      : assigned;
+    for (const section of listed) {
       const entryForSection = { ...entry };
       if (section === 'recent_changes') {
         entryForSection.reason = 'Created or reinforced inside the recent-change window.';
       } else if (section === 'must_follow') {
-        entryForSection.reason = 'Tagged as a must-follow rule.';
+        entryForSection.reason = MUST_FOLLOW_REASON;
       } else if (section === 'procedures') {
         entryForSection.reason =
           entry.memory_type === 'procedural'
@@ -678,9 +718,7 @@ export async function buildCapsule(
             : 'Tagged as a procedure.';
       } else if (section === 'user_preferences') {
         entryForSection.reason =
-          result.source === 'told-by-user'
-            ? 'User-stated preference.'
-            : 'Tagged as a user preference.';
+          result.source === 'told-by-user' ? USER_STATED_REASON : 'Tagged as a user preference.';
       } else if (section === 'risks') {
         entryForSection.reason = 'Tagged as a risk or warning.';
       } else if (section === 'uncertain_or_disputed') {
@@ -786,4 +824,97 @@ export async function buildCapsule(
     evidence_ids: [...evidenceIds],
     ...(recallErrors.length > 0 ? { recall_errors: recallErrors } : {}),
   };
+}
+
+// Autopilot tags what it captures from a prompt with the kind of statement it
+// was. Rules typed before rules carried must-follow have only durable-intent.
+const STATED_RULE_TAGS = new Set(['must-follow', 'durable-intent']);
+
+export interface UserRulesOptions {
+  projectNamespace: string;
+  /** Characters of memory text to include at most. */
+  budgetChars: number;
+  scope?: RecallOptions['scope'];
+  maxEntryChars?: number;
+}
+
+/**
+ * The rules and preferences the user stated in their own words, for one
+ * project and for every project. A session start has no question to rank
+ * memories against, so these are read by who said them, newest first, and
+ * nothing is recalled: no embedding model has to load.
+ */
+export function buildUserRulesCapsule(audrey: Audrey, options: UserRulesOptions): MemoryCapsule {
+  const shared = resolveMemoryScope(options.scope, 'agent') === 'shared';
+  const rows = audrey.db
+    .prepare(
+      `SELECT * FROM episodes
+       WHERE source = 'told-by-user' AND superseded_by IS NULL AND "private" = 0
+         AND context LIKE '%"${TRUST_CONTEXT_KEY}"%'
+         ${shared ? '' : 'AND agent = ?'}
+       ORDER BY created_at DESC, id DESC`,
+    )
+    .all(...(shared ? [] : [audrey.agent])) as EpisodeRow[];
+  const grounding = groundingForMemories(
+    audrey.db,
+    rows.map(row => row.id),
+  );
+
+  const capsule: MemoryCapsule = {
+    query: '',
+    generated_at: new Date().toISOString(),
+    budget_chars: options.budgetChars,
+    used_chars: 0,
+    truncated: false,
+    policy: { mode: 'conservative', recent_change_window_hours: 0 },
+    sections: {
+      must_follow: [],
+      project_facts: [],
+      user_preferences: [],
+      procedures: [],
+      risks: [],
+      recent_changes: [],
+      contradictions: [],
+      uncertain_or_disputed: [],
+    },
+    evidence_ids: [],
+  };
+
+  const stated = rows.flatMap(row => {
+    const tags = parseTags(row.tags);
+    const lowerTags = tags.map(tag => tag.toLowerCase());
+    const isRule = hashMatchesAny(lowerTags, STATED_RULE_TAGS);
+    if (!isRule && !hashMatchesAny(lowerTags, PREFERENCE_TAGS)) return [];
+    const trust = controlTrustFor({
+      source: row.source,
+      context: row.context,
+      createdAt: row.created_at,
+    });
+    const state = grounding.get(row.id)?.state;
+    if (trust !== 'verified' || state === 'broken') return [];
+    const mustFollow = hashMatchesAny(lowerTags, MUST_FOLLOW_TAGS);
+    const entry = buildRecallEntry(
+      { ...scoreEpisodicRow(row, 0), ...(state ? { grounding: state } : {}) },
+      { tags, evidence: [], scope: row.agent ? `agent:${row.agent}` : undefined },
+      mustFollow ? MUST_FOLLOW_REASON : USER_STATED_REASON,
+      trust,
+    );
+    const section = mustFollow ? 'must_follow' : 'user_preferences';
+    return entryBelongsToProject(audrey, entry, options.projectNamespace, row.agent)
+      ? [{ entry, section, isRule } as const]
+      : [];
+  });
+
+  // Rules first: a preference left out costs less than a rule left out.
+  for (const { entry, section } of stated.sort((a, b) => Number(b.isRule) - Number(a.isRule))) {
+    const cost = charsOf(entry, options.maxEntryChars);
+    if (capsule.used_chars + cost > options.budgetChars) {
+      capsule.truncated = true;
+      continue;
+    }
+    capsule.sections[section].push(entry);
+    capsule.evidence_ids.push(entry.memory_id);
+    capsule.used_chars += cost;
+  }
+  return capsule;
 }

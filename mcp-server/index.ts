@@ -4768,6 +4768,8 @@ Environment:
   AUDREY_CHATGPT_AUTH_DIR       Protected OAuth storage (default: ~/.audrey/auth)
   AUDREY_CHATGPT_ACCOUNT        Saved ChatGPT registration ID (default: active account)
   AUDREY_AUTOPILOT_SCOPE        agent | shared (default: agent)
+  AUDREY_PACKET_MODE            off | relevant | always: memory the hooks add to the context (default: off)
+  AUDREY_GUARD_CAUTIONS=on      Attach Guard's warnings to actions it lets through (default: off)
   AUDREY_HOOK_FAIL_CLOSED=1     Deny guarded actions when Audrey itself fails
   AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes
   AUDREY_ENABLE_SHARED_SCOPE=1  Allow explicit cross-agent REST recall
