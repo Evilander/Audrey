@@ -7,9 +7,9 @@
  * arrives through a pipe, the step says so instead of passing for harmless.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
-import { absolutePath, NOWHERE, UNKNOWN } from './action-path.js';
+import { absolutePath, NOWHERE, readSmallFile, UNKNOWN } from './action-path.js';
 import {
   readCommand,
   type CommandWord,
@@ -20,7 +20,12 @@ import {
 import { canStartPrograms, localModules } from './inline-code.js';
 import { projectNamespace } from './project.js';
 import { redact } from './redact.js';
-import { PIPE_FILE, profileShellCommand, shellCommandSegments } from './shell-command.js';
+import {
+  PIPE_FILE,
+  profileShellCommand,
+  shellCommandSegments,
+  showSigns,
+} from './shell-command.js';
 import { EDIT_TOOLS, mcpReadingVerb } from './tool-names.js';
 
 export interface RuleAction {
@@ -42,6 +47,8 @@ export interface OperationName {
 /** One simple command, edit, or described operation, reduced to what a rule can name. */
 export interface Step {
   program?: string;
+  /** The program as written, when it is given by its path. */
+  programPath?: string;
   /** Names of the operation: a subcommand, a script, an MCP tool. */
   operations: OperationName[];
   operands: string[];
@@ -92,7 +99,7 @@ const RECORDED_FLAG = /^\w[\w-]+$/;
 export const words = (value: string): Set<string> => new Set(value.split(' '));
 
 export const SHELL_TOOLS = words(
-  'bash shell sh zsh powershell pwsh terminal exec_command local_shell unified_exec',
+  'bash shell sh zsh powershell pwsh terminal monitor exec_command local_shell unified_exec',
 );
 
 // Program names that are not also everyday English words, so a rule can name
@@ -345,10 +352,14 @@ const MESSAGE_FLAGS = words('-m -am --message -t --title -b --body --notes -F --
 const ASSIGNMENT = /^([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=([^]*)$/;
 const KEYWORD = /^(?:!|if|then|else|elif|while|until|do)$/;
 
-/** Whether the shell works out the name of the program only when it runs. */
-function isBuilt({ text }: CommandWord): boolean {
+/**
+ * Whether the shell works out the name of the program only when it runs. The
+ * folder it stands in may stay open: `"$TOOLS/git"` is git.
+ */
+function isBuilt({ text, open }: CommandWord): boolean {
   if (/^\[{1,2}$/.test(text)) return false;
-  return text.includes(UNKNOWN) || /[$`*?{}[]|^=/.test(text);
+  const name = open ? text : text.split(/[\\/]/).at(-1)!;
+  return name.includes(UNKNOWN) || /[$`*?{}[]/.test(name) || text.startsWith('=');
 }
 
 /** Where a command stands: what surrounds it and what feeds it. */
@@ -361,6 +372,10 @@ interface Site {
   piped: boolean;
   /** What the command in front of a pipe prints, when that is known. */
   feed?: string;
+  /** Something around it is given input, which it may be the one to read. */
+  fed?: boolean;
+  /** Files this action wrote before it, with what it put in them. */
+  scripts: Map<string, string>;
   /** Nothing before it in this action may have written a file. */
   settled: boolean;
   /** Virtual environments this action created before it. */
@@ -372,6 +387,8 @@ interface Site {
 
 interface StepsStart extends ReaderStart {
   settled?: boolean;
+  fed?: boolean;
+  scripts?: Map<string, string>;
 }
 
 const site = (read: Site['read'], command: Partial<ReadCommand> = {}): Site => ({
@@ -382,6 +399,7 @@ const site = (read: Site['read'], command: Partial<ReadCommand> = {}): Site => (
   piped: false,
   settled: false,
   environments: [],
+  scripts: new Map(),
   ...command,
   read,
 });
@@ -410,38 +428,59 @@ const unreadStep = (text: string): Step => ({ ...emptyStep(), unread: text });
 
 /** The steps of code a shell is given. A part it leaves unknown can add any other. */
 function codeSteps(code: string, at: Site, variables = at.variables): Step[] {
-  const { directories, budget, settled } = at;
-  const steps = at.read(code, { directories, variables, budget, settled });
+  const { directories, budget, settled, scripts } = at;
+  const fed = at.fed || at.piped || at.stdin.length > 0 || at.inputs.length > 0;
+  const steps = at.read(code, { directories, variables, budget, settled, fed, scripts });
   return code.includes(UNKNOWN) ? [...steps, unreadStep(code)] : steps;
 }
 
 const MAX_SCRIPT_BYTES = 64 * 1024;
+const OWN_INPUT = /^(?:-|\/dev\/stdin|(?:\/proc\/self|\/dev)\/fd\/0)$/;
 
 /** The steps of a file the shell reads as if its lines were typed here. */
 function sourcedSteps(file: string, at: Site): Step[] {
+  const input = OWN_INPUT.test(file) ? inputCode(at) : undefined;
+  if (input !== undefined) return codeSteps(input, at);
   const [path, ...others] = at.directories.map(directory => absolutePath(file, directory));
   const activates = at.environments.some(folder =>
     [`${folder}/bin/activate`, `${folder}/Scripts/activate`].includes(path!),
   );
   if (at.settled && activates) return [];
   if (at.settled && others.length === 0 && !path!.includes(UNKNOWN)) {
-    try {
-      const { size } = statSync(path!);
-      if (size <= MAX_SCRIPT_BYTES) {
-        const steps = codeSteps(readFileSync(path!, 'utf8'), at);
-        return steps.map(step => ({ ...step, sourced: true }));
-      }
-    } catch {
-      // No such file, or none this process may read.
+    const script = readSmallFile(path!, MAX_SCRIPT_BYTES);
+    if (script !== undefined) {
+      return codeSteps(script, at).map(step => ({ ...step, sourced: true }));
     }
   }
-  return [unreadStep(`source ${file}`)];
+  const written = writtenScript(file, at);
+  return [unreadStep(`source ${file}`), ...(written ? codeSteps(written, at) : [])];
+}
+
+/** What this action put in a file before it runs it. */
+function writtenScript(file: string, at: Site): string | undefined {
+  if (at.scripts.size === 0) return undefined;
+  const texts = at.directories.map(directory => at.scripts.get(absolutePath(file, directory)));
+  return texts.find(written => written !== undefined);
 }
 
 /** Code on a program's input: a heredoc, a file, or what a pipe brings. */
 function inputCode(at: Site): string | undefined {
   if (at.stdin.length > 0) return at.stdin.join('\n');
   return at.piped ? (at.feed ?? UNKNOWN) : undefined;
+}
+
+/** The same for a shell or an interpreter, which takes any input for code. */
+function codeOnInput(program: string, args: CommandWord[], at: Site): string | undefined {
+  const asksOnly = SHELLS.has(program)
+    ? /^--(?:version|help)$/
+    : /^python/.test(program)
+      ? /^(?:-[Vh]|--(?:version|help))$/
+      : /^(?:-[vVh]|--(?:version|help|test|check|run|v8-options))$/;
+  for (const { text } of args) {
+    if (text === '-' || !text.startsWith('-')) break;
+    if (asksOnly.test(text)) return undefined;
+  }
+  return inputCode(at) ?? (at.fed && at.inputs.length === 0 ? UNKNOWN : undefined);
 }
 
 interface Handover {
@@ -484,10 +523,12 @@ function shellHandover(program: string, args: CommandWord[], at: Site): Handover
     for (const all of ['@', '*']) variables.set(all, [rest.slice(1).join(' ')]);
     return { steps: codeSteps(operand, at, variables) };
   }
-  if (operand !== undefined && operand !== '-' && !takesInput) {
-    return operand === PIPE_FILE ? { steps: [unreadStep(PIPE_FILE)], acts: true } : undefined;
+  if (operand !== undefined && !OWN_INPUT.test(operand) && !takesInput) {
+    if (operand === PIPE_FILE) return { steps: [unreadStep(PIPE_FILE)], acts: true };
+    const script = writtenScript(operand, at);
+    return script === undefined ? undefined : { steps: codeSteps(script, at), acts: true };
   }
-  const code = inputCode(at);
+  const code = codeOnInput(program, args, at);
   if (code !== undefined) return { steps: codeSteps(code, at), acts: true };
   const [file] = at.inputs;
   return file === undefined ? undefined : { steps: sourcedSteps(file, at), acts: true };
@@ -509,10 +550,27 @@ function handover(program: string, args: CommandWord[], at: Site): Handover | un
   if (program === 'ssh') {
     const remote = skipOptions(program, args).slice(1);
     const elsewhere = { ...at, directories: [NOWHERE] };
-    const command = remote.map(arg => arg.text).join(' ');
-    return command ? { steps: codeSteps(command, elsewhere), acts: true } : undefined;
+    const steps = optionSteps(program, args, at);
+    if (remote.length === 0) steps.push(...codeSteps(inputCode(at) ?? '', elsewhere));
+    else if (remote.every(({ text }) => /^[\w@%+=:,./-]+$/.test(text))) {
+      // Plain words are one command, which reads the input ssh is given.
+      steps.push(...commandSteps(remote, elsewhere));
+    } else steps.push(...codeSteps(remote.map(arg => arg.text).join(' '), elsewhere));
+    return { steps, acts: true };
+  }
+  if (DECLARES.test(program)) {
+    const steps = text.flatMap(word => {
+      const [, name, value] = ASSIGNMENT.exec(word) ?? [];
+      return name && HOLDS_COMMAND.test(name) ? codeSteps(value!, at) : [];
+    });
+    return steps.length > 0 ? { steps, acts: true } : undefined;
   }
   if (/^python3?$/.test(program) && text[0] === '-m') return { words: args.slice(1) };
+  // The usual stand-in for `timeout` where there is none.
+  if (program === 'perl' && text[0] === '-e') {
+    const [, limit] = LIMITS_TIME.exec(text[1] ?? '') ?? [];
+    if (limit !== undefined) return { words: args.slice(/^\d/.test(limit) ? 2 : 3) };
+  }
   if (program === 'find') return { steps: foundSteps(text, at), acts: true };
   if (program === 'git') return { steps: gitSteps(text, at), acts: true };
   let rest = skipOptions(program, args);
@@ -533,6 +591,9 @@ function handover(program: string, args: CommandWord[], at: Site): Handover | un
   const name = version > 0 ? target.text.slice(0, version) : target.text;
   return { words: [{ ...target, text: name }, ...rest.slice(1)] };
 }
+
+const LIMITS_TIME =
+  /^\s*alarm\s*\(?\s*(\d+|shift(?:\s*\(?@ARGV\)?)?)\s*\)?\s*;\s*exec\s*\(?\s*@ARGV\s*\)?\s*;?\s*$/;
 
 /** What `find` does with the files it finds. */
 function foundSteps(args: string[], at: Site): Step[] {
@@ -568,13 +629,22 @@ function foundSteps(args: string[], at: Site): Step[] {
   return steps;
 }
 
+const DECLARES = /^(?:export|declare|typeset|local|readonly)$/;
+// Variables and git settings whose value is a command that something else runs.
+const HOLDS_COMMAND =
+  /^(?:GIT_(?:SSH_COMMAND|SSH|EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|ASKPASS)|EDITOR|VISUAL|PAGER|MANPAGER|BROWSER|LESSOPEN|PROMPT_COMMAND)$/;
+const GIT_COMMAND_SETTING =
+  /^(alias\.[^=\s]+|core\.(?:sshcommand|pager|editor|askpass|fsmonitor)|sequence\.editor|pager\.[\w-]+|diff\.external|(?:diff|difftool|merge|mergetool|filter)\.[^=\s]+\.(?:command|textconv|cmd|driver|clean|smudge|process)|credential\.(?:[^=\s]+\.)?helper|gpg\.(?:[^=\s]+\.)?program)(?:=([^]*))?$/i;
+
 /** Commands git is told to run: an alias, or one for every commit or submodule. */
 function gitSteps(args: string[], at: Site): Step[] {
-  const run = (body: string): Step[] =>
-    codeSteps(body.startsWith('!') ? body.slice(1) : `git ${body}`, at);
   return args.flatMap((arg, index) => {
-    const alias = /^alias\.[^=\s]+(?:=([^]*))?$/.exec(arg);
-    if (alias) return run(alias[1] ?? args[index + 1] ?? '');
+    const [, name, value] = GIT_COMMAND_SETTING.exec(arg) ?? [];
+    if (name !== undefined) {
+      const command = value ?? args[index + 1] ?? '';
+      if (command.startsWith('!')) return codeSteps(command.slice(1), at);
+      return codeSteps(/^alias\./i.test(name) ? `git ${command}` : command, at);
+    }
     if (/^(?:-x|--exec)$/.test(arg) && args.includes('rebase')) {
       return codeSteps(args[index + 1] ?? '', at);
     }
@@ -591,16 +661,102 @@ function gitSteps(args: string[], at: Site): Step[] {
 const startsProgram = (text: string): boolean => {
   const name = programName(text);
   return (
-    (PROGRAMS.has(name) || SHELLS.has(name) || WRAPPERS.has(name) || name === 'audrey') &&
+    (PROGRAMS.has(name) || INTERPRETERS.has(name) || WRAPPERS.has(name) || name === 'audrey') &&
     !/\s/.test(text)
   );
 };
+
+// Options that take a command to run, by the programs that have them.
+const COMMAND_OPTIONS: Array<[programs: RegExp, option: RegExp]> = [
+  [
+    /^(?:g|bsd)?tar$/,
+    /^(?:-I|-F|--(?:checkpoint-action|to-command|use-compress-program|rsh-command|info-script|new-volume-script))$/,
+  ],
+  [/^rsync$/, /^(?:-e|--rsh|--rsync-path)$/],
+  [/^(?:g?split)$/, /^--filter$/],
+  [/^g?sort$/, /^--compress-program$/],
+  [/^man$/, /^(?:-P|--pager)$/],
+  [/^(?:ssh|scp|sftp)$/, /^-o$/],
+];
+
+/** Commands a program is given as the value of an option. */
+function optionSteps(program: string, args: CommandWord[], at: Site): Step[] {
+  const [, option] = COMMAND_OPTIONS.find(([programs]) => programs.test(program)) ?? [];
+  if (!option) return [];
+  return args.flatMap(({ text }, index) => {
+    const [, name, glued] = /^(-[A-Za-z]|--[\w-]+)(?:=([^]*))?$/.exec(text) ?? [];
+    if (name === undefined || !option.test(name)) return [];
+    const value = glued ?? args[index + 1]?.text ?? '';
+    if (name === '-o') {
+      const command = /^(?:Proxy|Local|KnownHosts)Command[= ]([^]*)$/i.exec(value)?.[1];
+      return command === undefined ? [] : codeSteps(command, at);
+    }
+    if (name === '--checkpoint-action') {
+      return value.startsWith('exec=') ? codeSteps(value.slice(5), at) : [];
+    }
+    return codeSteps(value, at);
+  });
+}
+
+const EDITORS = /^(?:vim?|nvim|gvim|mvim|view|ex)$/;
+const PAGERS = /^(?:less|more|most)$/;
+// Where to go in the file, how to show it, and how to leave.
+const EDITOR_MOVES =
+  /^[: ]*(?:\d*|\$|[gGF]|\/[^|]*|q(?:a|all)?!?|wq?a?!?|x|set?l?\s+[\w=, ]+|syntax \w+|%?s\/(?!.*\\=)[^|]*)$/;
+
+/**
+ * Commands in what a program is told to do, where it has a way out to the
+ * shell: `vim -c ':!make'`, `psql -c '\\! make'`, `sqlite3 x '.shell make'`.
+ */
+function escapeSteps(program: string, args: CommandWord[], at: Site): Step[] {
+  const texts = args.map(arg => arg.text);
+  if (EDITORS.test(program) || PAGERS.test(program)) {
+    return texts.flatMap((text, index) => {
+      const told = EDITORS.test(program) && /^(?:-c|--cmd)$/.test(texts[index - 1] ?? '');
+      const command = told ? text : /^\+([^]*)$/.exec(text)?.[1];
+      if (command === undefined || EDITOR_MOVES.test(command)) return [];
+      const [, line] = /^[: ]*(?:silent!? *)?!([^]*)$/.exec(command) ?? [];
+      return line === undefined ? [unreadStep(command)] : codeSteps(line, at);
+    });
+  }
+  if (/^(?:emacs|emacsclient)$/.test(program)) {
+    return texts
+      .filter((_, index) => /^--?e(?:val|xecute)?$/.test(texts[index - 1] ?? ''))
+      .map(unreadStep);
+  }
+  const [, shell, opens] = SHELL_ESCAPES.find(([programs]) => programs.test(program)) ?? [];
+  if (!shell || !opens) return [];
+  return [...texts, inputCode(at) ?? ''].flatMap(text => [
+    ...[...text.matchAll(shell)].flatMap(match => codeSteps(match[1]!, at)),
+    ...(opens.test(text) ? [unreadStep(text)] : []),
+  ]);
+}
+
+const SHELL_ESCAPES: Array<[programs: RegExp, shell: RegExp, opens: RegExp]> = [
+  [
+    /^psql$/,
+    /\\!([^\n]*)/g,
+    /\\(?:o|out|g|gx|w|write|copy)\b[^\n]*(?:\||\bprogram\b)|\b(?:from|to)\s+program\b/i,
+  ],
+  [
+    /^(?:mysql|mariadb)$/,
+    /(?:\\!|(?:^|[;\n])\s*system\s)([^\n]*)/gi,
+    /(?:\\P|(?:^|[;\n])\s*pager)\s/,
+  ],
+  [
+    /^sqlite3?$/,
+    /(?:^|\n)\s*\.(?:shell|system)\s([^\n]*)/g,
+    /(?:^|\n)\s*\.(?!shell |system )(?:s[hy]\w*|o\w*|import|read|load)\s[^\n]*\||\bedit\s*\(/,
+  ],
+];
 
 /**
  * A command among the arguments of a program that starts it: `watch 'npm run
  * deploy'`, `script -q out git push`, `docker exec app npm test`.
  */
 function handedText(program: string, args: CommandWord[], at: Site): Handover | undefined {
+  const told = [...optionSteps(program, args, at), ...escapeSteps(program, args, at)];
+  if (told.length > 0) return { steps: told, acts: true };
   if (INTERPRETERS.has(program) || TAKES_TEXT.has(program)) return undefined;
   const inContainer =
     /^(?:docker|podman|kubectl)$/.test(program) &&
@@ -627,8 +783,9 @@ function commandSteps(input: CommandWord[], at: Site): Step[] {
   const steps: Step[] = [];
   let variables = at.variables;
   let { directories } = at;
+  let programPath: string | undefined;
   const add = (step: Step): void => {
-    steps.push({ directories, variables, ...step });
+    steps.push({ directories, variables, ...(programPath ? { programPath } : {}), ...step });
   };
   let rest = [...input];
   for (;;) {
@@ -640,6 +797,7 @@ function commandSteps(input: CommandWord[], at: Site): Step[] {
     }
     const [, assigned, value] = ASSIGNMENT.exec(head.text) ?? [];
     if (assigned !== undefined) {
+      if (HOLDS_COMMAND.test(assigned)) steps.push(...codeSteps(value!, at));
       variables = new Map(variables).set(assigned, [value!]);
       rest = rest.slice(1);
       continue;
@@ -649,6 +807,7 @@ function commandSteps(input: CommandWord[], at: Site): Step[] {
       return steps;
     }
     const program = programName(head.text);
+    programPath = /[\\/]/.test(head.text) ? head.text : undefined;
     const args = rest.slice(1);
     const here = { ...at, variables, directories };
     if (WRAPPERS.has(program)) {
@@ -669,6 +828,11 @@ function commandSteps(input: CommandWord[], at: Site): Step[] {
     }
     if (program === 'git' && args[0]?.text === '-C' && args[1]) {
       directories = directories.map(directory => absolutePath(args[1]!.text, directory));
+    }
+    const script = programPath === undefined ? undefined : writtenScript(programPath, here);
+    if (script !== undefined && !/^#!(?!.*\b(?:ba|z|da|k)?sh\b)/.test(script)) {
+      add(commandStep(program, args));
+      return [...steps, ...codeSteps(script, here)];
     }
     const inner = handover(program, args, { ...here, directories });
     if (inner) {
@@ -738,30 +902,47 @@ function inlineCode(program: string, args: CommandWord[], at: Site): string | un
   if (!option) return undefined;
   const code: string[] = [];
   let script = false;
+  // Without an option in front that may have taken it.
+  let sure = false;
   for (let index = 0; index < args.length; index++) {
     const { text } = args[index]!;
+    if (OWN_INPUT.test(text) && code.length === 0 && !sure) return codeOnInput(program, args, at);
+    if (text === PIPE_FILE && code.length === 0 && !sure) return UNKNOWN;
     if (option.test(text)) code.push(args[++index]?.text ?? '');
     else if (glued?.test(text)) code.push(text.replace(glued, ''));
     else if (VALUE_OPTIONS[program]?.has(text)) index += 1;
     else if (!text.startsWith('-')) {
       script = true;
       // What follows a script is for the script.
-      const follows = args[index - 1]?.text.startsWith('-');
-      if (code.length === 0 && !follows && /[./]/.test(text)) break;
+      sure ||= !args[index - 1]?.text.startsWith('-');
+      if (code.length === 0 && sure && /[./]/.test(text)) break;
     }
   }
   if (code.length > 0) return code.join('\n');
-  const asksOnly = /^(?:-[vVh]|--(?:version|help|test|check|run|v8-options))$/;
-  return script || args.some(({ text }) => asksOnly.test(text)) ? undefined : inputCode(at);
+  return script ? undefined : codeOnInput(program, args, at);
 }
+
+const SED_REPLACES =
+  /(^|[;{}\n!\d$/IM])\s*s([^\w\s\\])(?:\\[^]|(?!\2)[^\\])*\2(?:\\[^]|(?!\2)[^\\])*\2(\w*)/g;
 
 /** GNU sed's `e` command and `s///e` flag run what they are given. */
 function sedRunsPrograms(args: CommandWord[]): boolean {
-  return args.some(
-    ({ text }) =>
-      /(?:^|[;{}\n]|\d|\$|\/)\s*e(?:\s+\S|$)/.test(text) ||
-      /s([^\w\s\\])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[gpiIM0-9]*e/.test(text),
-  );
+  const texts = args.map(arg => arg.text);
+  const given = texts.flatMap((text, index) => {
+    if (/^(?:-[A-Za-z]*e|--expression)$/.test(texts[index - 1] ?? '')) return [text];
+    return /^--expression=([^]*)/.exec(text)?.[1] ?? /^-e(.+)/s.exec(text)?.[1] ?? [];
+  });
+  // Neither the empty suffix of `-i ''` nor the number of `-l 80` is a script.
+  const operand = texts.find(text => !text.startsWith('-') && !/^\d*$/.test(text));
+  const scripts = given.length > 0 ? given : [operand ?? ''];
+  return scripts.some(script => {
+    let runs = false;
+    const rest = script.replace(SED_REPLACES, (_, before: string, _sign, flags: string) => {
+      runs ||= flags.includes('e');
+      return before;
+    });
+    return runs || /(?:^|[;{}\n]|\d|\$|\/)\s*e(?:\s+\S|$)/.test(rest);
+  });
 }
 
 /** How many operands name the operation: `gh pr create` has two, `git push` one. */
@@ -801,6 +982,7 @@ function commandStep(program: string, args: CommandWord[]): Step {
     } else if (text !== '-' && text.startsWith('-')) {
       if (/^--dry-run=(?:false|none)$/.test(text)) continue;
       if (text === '--') optionsEnded = true;
+      else if (text.includes(UNKNOWN) && !optionsEnded) loose.push(text);
       for (const name of flagNames(text)) flags.add(name);
       if (MESSAGE_FLAGS.has(text)) i++;
       else if (!text.includes('=')) sure &&= SWITCHES.has(text);
@@ -844,8 +1026,13 @@ function commandStep(program: string, args: CommandWord[]): Step {
   if (names.some(name => stem(name) === stem('publish')))
     operations.push({ parts: [stem('release')] });
   const deletesRef = program === 'git' && (flags.has('delete') || flags.has('d') || flags.has('D'));
-  if (DELETE_PROGRAMS.has(program) || deletesRef) operations.push({ parts: [stem('delete')] });
-  if (DELETE_PROGRAMS.has(program)) for (const word of FILE_STEMS) implied.add(word);
+  const deletesFiles =
+    DELETE_PROGRAMS.has(program) ||
+    (program === 'git' && operands[0] === 'rm' && !flags.has('cached')) ||
+    (program === 'git' && operands[0] === 'clean' && !flags.has('n') && !flags.has('dry-run'));
+  if (deletesFiles || deletesRef) operations.push({ parts: [stem('delete')] });
+  if (deletesFiles) for (const word of FILE_STEMS) implied.add(word);
+  if (program === 'git' && operands[0] === 'commit' && flags.has('n')) flags.add('no-verify');
   if ((program === 'sed' || program === 'perl') && [...flags].some(name => /^-?i/.test(name))) {
     for (const verb of EDIT_STEMS) operations.push({ parts: [verb] });
     for (const word of FILE_STEMS) implied.add(word);
@@ -870,12 +1057,18 @@ function commandStep(program: string, args: CommandWord[]): Step {
     operands,
     sureOperands: unsure === -1 ? operands.length : unsure,
     flags,
-    paths: [...operands, ...values],
+    paths: [
+      ...operands,
+      ...values,
+      // Without a path, `git clean` goes through the folder it runs in.
+      ...(program === 'git' && operands.join() === 'clean' ? ['.'] : []),
+    ],
     implied,
     ...(partial ? { partial } : {}),
     ...(loose.length > 0 ? { loose } : {}),
     ...(openName ? { openName } : {}),
-    ...(DELETE_PROGRAMS.has(program) && (program !== 'rm' || flags.has('recursive'))
+    ...(deletesFiles &&
+    (operands[0] === 'clean' || !/^(?:rm|git)$/.test(program) || flags.has('recursive'))
       ? { removes: true }
       : {}),
   };
@@ -979,8 +1172,7 @@ function environmentsOf({ program, operands, directories = [] }: Step): string[]
 }
 
 /** What a command prints, when it only repeats text it was given. */
-function printed({ words: said, stdin, targets }: ReadCommand): string | undefined {
-  if (targets.length > 0) return undefined;
+function printed({ words: said, stdin }: ReadCommand): string | undefined {
   const [program, ...args] = said.map(word => word.text);
   if (program === 'cat' && args.length === 0 && stdin.length > 0) return stdin.join('\n');
   if (program !== 'echo' && !(program === 'printf' && args.length === 1)) return undefined;
@@ -998,14 +1190,26 @@ export function stepsOfCommand(command: string, start: StepsStart = {}, depth = 
   const nested: Site['read'] = (inner, from) => stepsOfCommand(inner, from, depth + 1);
   let { settled = true } = start;
   const environments: string[] = [];
+  const scripts = new Map(start.scripts);
+  const fed =
+    start.fed ||
+    commands.some(({ piped, stdin, inputs }) => piped || stdin.length > 0 || inputs.length > 0);
   return commands.flatMap((read, index) => {
     const before = commands[index - 1];
-    const feed = read.piped && before && !before.piped ? printed(before) : undefined;
-    const at = { ...site(nested, read), settled, environments: [...environments], feed };
+    const direct = read.piped && before && !before.piped && before.targets.length === 0;
+    const feed = direct ? printed(before) : undefined;
+    const surroundings = { settled, environments: [...environments], feed, fed, scripts };
+    const at = { ...site(nested, read), ...surroundings };
     const steps = commandSteps(read.words, at);
     const own = steps.filter(step => step.program !== undefined);
     const created = own.flatMap(environmentsOf);
     environments.push(...created);
+    const [target, ...others] = read.targets;
+    const content = target !== undefined && others.length === 0 ? printed(read) : undefined;
+    if (content !== undefined) {
+      const path = absolutePath(target!, read.directories[0]);
+      scripts.set(path, [scripts.get(path), content].filter(Boolean).join('\n'));
+    }
     settled &&=
       read.targets.length === 0 &&
       steps.every(step => step.wraps || created.length > 0 || LEAVES_FILES.has(step.program ?? ''));
@@ -1038,7 +1242,10 @@ export function writtenSteps(command: string): Step[] {
   const segments = shellCommandSegments(command) ?? [];
   return segments
     .flatMap(({ words: segment, piped }) =>
-      commandSteps(segment, { ...site(writtenSteps), piped, feed: '' }),
+      commandSteps(
+        segment.map(word => ({ ...word, text: showSigns(word.text) })),
+        { ...site(writtenSteps), piped, feed: '' },
+      ),
     )
     .map(({ unread: _unread, ...step }) => step);
 }
@@ -1190,4 +1397,4 @@ export function editedProjects(action: RuleAction): string[] {
   return [...new Set([...new Set(directories)].map(projectNamespace))];
 }
 
-export { OPERAND_PROGRAMS, TARGET_RUNNERS };
+export { INTERPRETERS, OPERAND_PROGRAMS, SHELLS, TARGET_RUNNERS };

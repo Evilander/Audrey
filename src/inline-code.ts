@@ -23,9 +23,9 @@ const PYTHON_MODULES = words(
     'filecmp fileinput fnmatch fractions functools getpass glob gzip hashlib heapq hmac html http ' +
     'io ipaddress itertools json keyword locale logging lzma math mimetypes numbers operator os ' +
     'pathlib plistlib pprint queue random re reprlib secrets shlex shutil signal socket sqlite3 ' +
-    'ssl stat statistics string struct sys tarfile tempfile textwrap time token tokenize ' +
+    'ssl stat statistics string struct sys mmap compression tarfile tempfile textwrap time token tokenize ' +
     'tomllib traceback types typing unicodedata urllib uuid warnings weakref xml zipfile zlib ' +
-    'zoneinfo __future__ yaml numpy pandas toml requests',
+    'zoneinfo __future__ yaml numpy pandas toml requests httpx pydantic',
 );
 const RUBY_LIBRARIES = words('json yaml time date set pathname digest csv erb uri net/http pp');
 
@@ -83,7 +83,11 @@ const jsLoads = (code: string): string[] =>
   [...code.matchAll(JS_LOADS)].map(match => (match[2] ?? match[4]!).replace(/^node:/, ''));
 const isLocalModule = (name: string): boolean => /^(?:\.{0,2}\/|file:)/.test(name);
 
-function jsReaches(source: string): boolean {
+// Data and no code, wherever it lies.
+const JS_LOADS_JSON = /\brequire\s*\(\s*[\w$.]+\s*\+\s*(["'])[^"'\\\n]*\.json\1\s*\)/g;
+
+function jsReaches(text: string): boolean {
+  const source = text.replace(JS_LOADS_JSON, '{}');
   const loads = jsLoads(source);
   if (!loads.every(name => NODE_MODULES.has(name) || isLocalModule(name))) return true;
   const code = source.replace(JS_TEXT, match => (/^["']/.test(match) ? '""' : ' '));

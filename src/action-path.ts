@@ -8,7 +8,7 @@
  * name it matches, and an unknown part may be anything.
  */
 
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 
 /** Whether something applies, when the action may not say enough to tell. */
@@ -325,4 +325,19 @@ export function reachesInto(
         return inside ? 'yes' : 'no';
       }) === 'yes',
   );
+}
+
+const MAX_SMALL_FILE_BYTES = 256 * 1024;
+
+/**
+ * The text of an ordinary file of modest size. Undefined for anything else: to
+ * open a pipe or a device is to wait for whoever holds the other end.
+ */
+export function readSmallFile(path: string, maxBytes = MAX_SMALL_FILE_BYTES): string | undefined {
+  try {
+    const found = statSync(path);
+    return found.isFile() && found.size <= maxBytes ? readFileSync(path, 'utf8') : undefined;
+  } catch {
+    return undefined;
+  }
 }

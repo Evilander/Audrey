@@ -537,6 +537,10 @@ function argumentCovers(step: Step, word: string, targetStems: Set<string>): Mat
 /** Whether a command has a flag, or a word that may turn out to be it. */
 function hasFlag(step: Step, flag: string): Match {
   if (step.flags.has(flag)) return 'yes';
+  // Git takes a long option cut short, as in `--no-verif`.
+  const shortened = (name: string): boolean =>
+    name.length > 1 && flag.startsWith(name) && flag[name.length] !== '-';
+  if (step.program === 'git' && [...step.flags].some(shortened)) return 'yes';
   const short = flag === 'recursive' ? 'r' : flag[0]!;
   const spellings = flag.startsWith('-') ? [flag] : [`--${flag}`, `-${short}`];
   const open = step.loose?.some(word => spellings.some(spelling => couldBe(word, spelling)));
@@ -715,7 +719,12 @@ function matchesShown(target: Target, steps: Step[], index: number, context: Act
     if ([...step.flags].some(flag => namesFlag(flag, word.stem))) continue;
     if (step.implied.has(word.stem)) continue;
     if (!word.destination && context.places.has(word.stem)) continue;
-    match = bothMatch(match, argumentCovers(step, word.stem, targetStems));
+    let covers = argumentCovers(step, word.stem, targetStems);
+    const spelling = `--${word.stem}*`;
+    if (covers === 'no' && step.loose?.some(arg => arg[0] === '-' && couldBe(arg, spelling))) {
+      covers = 'maybe';
+    }
+    match = bothMatch(match, covers);
     if (match === 'no') return match;
   }
   if (operationNamed) return match;

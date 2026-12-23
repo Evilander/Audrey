@@ -9,12 +9,17 @@
  * may have is kept, because one of them being forbidden is what matters.
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
-import { absolutePath, expandBraces, NOWHERE, UNKNOWN } from './action-path.js';
+import { absolutePath, expandBraces, NOWHERE, readSmallFile, UNKNOWN } from './action-path.js';
 import { checkoutRoot } from './project.js';
-import { shellCommandSegments, type ShellCommandSegment, type ShellWord } from './shell-command.js';
+import {
+  shellCommandSegments,
+  showSigns,
+  type ShellCommandSegment,
+  type ShellWord,
+} from './shell-command.js';
 
 export interface CommandWord {
   text: string;
@@ -22,6 +27,8 @@ export interface CommandWord {
   quoted?: boolean;
   /** Some part of it came out of a variable or another command. */
   filled?: boolean;
+  /** What the shell fills in here may be several words. */
+  open?: boolean;
 }
 
 export type Variables = Map<string, string[]>;
@@ -69,17 +76,16 @@ function currentBranch(directory: string): string | undefined {
     const git = join(root, '.git');
     const folder = statSync(git).isDirectory()
       ? git
-      : resolve(
-          root,
-          readFileSync(git, 'utf8')
-            .replace(/^gitdir:\s*/, '')
-            .trim(),
-        );
-    return /^ref: refs\/heads\/(\S+)/.exec(readFileSync(join(folder, 'HEAD'), 'utf8'))?.[1];
+      : resolve(root, (readSmallFile(git) ?? '').replace(/^gitdir:\s*/, '').trim());
+    return /^ref: refs\/heads\/(\S+)/.exec(readSmallFile(join(folder, 'HEAD')) ?? '')?.[1];
   } catch {
     return undefined;
   }
 }
+
+// These print one path or name, whatever it is on this machine.
+const PRINTS_NAME =
+  /^\s*(?:npm (?:bin|root|prefix)(?: -g)?|brew --prefix(?: [\w@.-]+)?|go env \w+|xcode-select -p|uname(?: -\w)?)\s*$/;
 
 /** What a substitution prints, for the few commands whose output is known beforehand. */
 function outputOf(body: string, shell: Shell): string {
@@ -184,43 +190,72 @@ class Shell {
   private expand(word: ShellWord): CommandWord[][] {
     const { quoted } = word;
     const texts = word.expands ? expandBraces(word.text) : [word.text];
-    if (!word.live) return [texts.map(text => ({ text, quoted }))];
+    if (!word.live) return [texts.map(text => ({ text: showSigns(text), quoted }))];
     let variants: CommandWord[][] = [[]];
+    const splitsAt = word.expands ? this.fieldSeparators() : [/\s+/];
+    if (splitsAt.length === 0) return [[{ text: UNKNOWN, filled: true, open: true }]];
     for (const text of texts) {
-      const next = this.fill(text, word).map(({ text: filled, list }) => {
-        const parts = word.expands || list ? filled.split(/\s+/).filter(Boolean) : [filled];
-        return parts.map((part): CommandWord => ({ text: part, quoted, filled: true }));
+      const next = this.fill(text, word).flatMap(({ text: filled, list, open }) => {
+        const splits = word.expands || list;
+        return splitsAt.map(separator =>
+          (splits ? filled.split(separator).filter(Boolean) : [filled]).map(
+            (part): CommandWord => ({
+              text: showSigns(part),
+              quoted,
+              filled: true,
+              ...(splits && open ? { open } : {}),
+            }),
+          ),
+        );
       });
       variants = variants.flatMap(before => next.map(after => [...before, ...after]));
-      if (variants.length > MAX_VARIANTS) return [[{ text: UNKNOWN, filled: true }]];
+      if (variants.length > MAX_VARIANTS) return [[{ text: UNKNOWN, filled: true, open: true }]];
     }
     return variants;
   }
 
-  private fill(text: string, { fills }: ShellWord): Array<{ text: string; list: boolean }> {
+  /** Where a value is split into words, in each way it may be. None when that is not known. */
+  private fieldSeparators(): RegExp[] {
+    const signs = (this.variables.get('IFS') ?? []).join('').replace(/\s/g, '');
+    if (signs === '') return [/\s+/];
+    if (signs.includes(UNKNOWN)) return [];
+    return [/\s+/, new RegExp(`[\\s${signs.replace(/[\]\\^-]/g, '\\$&')}]+`)];
+  }
+
+  private fill(
+    text: string,
+    { fills }: ShellWord,
+  ): Array<{ text: string; list: boolean; open: boolean }> {
     let variants = [''];
     let list = false;
+    // A variable this command never set comes from the environment, where it is
+    // a path or a name and not a command in disguise.
+    let open = false;
     let copied = 0;
     let filled = 0;
     // A quoted `$()` next to a real one leaves no telling which is which.
-    const known = text.split('$()').length - 1 === fills.length;
+    const matched = text.split('$()').length - 1 === fills.length;
     for (const match of text.matchAll(EXPANSION)) {
       const [found, braced, array, plain, positional] = match;
       const name = braced ?? array ?? plain ?? positional;
       list ||= array !== undefined || positional === '@' || positional === '*';
       let values = [UNKNOWN];
+      let single = name !== undefined && positional === undefined && !this.variables.has(name);
       if (name !== undefined) values = this.valuesOf(name);
       else if (found === '$()') {
-        const body = known ? fills[filled++] : undefined;
+        const body = matched ? fills[filled++] : undefined;
+        single = body !== undefined && PRINTS_NAME.test(body);
         if (body !== undefined) values = [body.startsWith('(') ? '0' : outputOf(body, this)];
-      } else if (/^\$[#?$!-]$/.test(found)) values = ['0'];
+      } else if (found === '$!') values = ['', '0'];
+      else if (/^\$[#?$-]$/.test(found)) values = ['0'];
       else if (found === '$' && PLAIN_DOLLAR.test(text.slice(match.index + 1))) values = ['$'];
+      open ||= !single && values.some(value => value.includes(UNKNOWN));
       const literal = text.slice(copied, match.index);
       variants = variants.flatMap(before => values.map(value => before + literal + value));
-      if (variants.length > MAX_VARIANTS) return [{ text: UNKNOWN, list: false }];
+      if (variants.length > MAX_VARIANTS) return [{ text: UNKNOWN, list: false, open: true }];
       copied = match.index + found.length;
     }
-    return variants.map(before => ({ text: before + text.slice(copied), list }));
+    return variants.map(before => ({ text: before + text.slice(copied), list, open }));
   }
 
   /** Every reading of a list of words. Past a limit, a word that has several is unknown. */
@@ -228,7 +263,9 @@ class Shell {
     let variants: CommandWord[][] = [[]];
     for (const word of words) {
       let next = this.expand(word);
-      if (variants.length * next.length > MAX_VARIANTS) next = [[{ text: UNKNOWN, filled: true }]];
+      if (variants.length * next.length > MAX_VARIANTS) {
+        next = [[{ text: UNKNOWN, filled: true, open: true }]];
+      }
       variants = variants.flatMap(before => next.map(after => [...before, ...after]));
     }
     return variants;
@@ -297,6 +334,28 @@ function isDirectory(path: string): boolean {
   }
 }
 
+const COMPARES = /^(?:==?|!=|=~|-(?:eq|ne|lt|le|gt|ge|nt|ot|ef))$/;
+
+/** Marks what stands behind a `&&` or `||` inside `[[ ]]`, where no command can. */
+function conditionParts(segments: ShellCommandSegment[]): Set<number> {
+  const parts = new Set<number>();
+  let open = false;
+  for (const [index, { words }] of segments.entries()) {
+    const texts = words.map(word => (word.quoted ? '' : word.text));
+    const start = texts.findIndex(text => !KEYWORD.test(text));
+    const closed = texts.at(-1) === ']]';
+    if (open) {
+      const test = texts.filter(text => text !== '!' && text !== ']]');
+      const isTest =
+        (test.length === 3 && COMPARES.test(test[1]!)) ||
+        (test.length === 2 && /^-[A-Za-z]$/.test(test[0]!));
+      if (isTest) parts.add(index);
+      open = isTest && !closed;
+    } else open = texts[start] === '[[' && !closed;
+  }
+  return parts;
+}
+
 /** Marks the `a|b)` patterns of a `case`, which stand where a command would. */
 function casePatterns(segments: ShellCommandSegment[]): Set<number> {
   const patterns = new Set<number>();
@@ -326,9 +385,11 @@ export function readCommand(command: string, start: ReaderStart = {}): ReadComma
   if (!segments || segments.length > MAX_COMMANDS) return undefined;
   if (segments.reduce((sum, { words }) => sum + words.length, 0) > MAX_WORDS) return undefined;
   const shell = new Shell(start);
-  shell.budget.left -= 1;
+  // A long text read over and over costs as much as many short ones.
+  shell.budget.left -= 1 + Math.floor(segments.length / 10);
   if (shell.budget.left < 0) return undefined;
   const patterns = casePatterns(segments);
+  const conditions = conditionParts(segments);
   const commands: ReadCommand[] = [];
   let array: { name: string; append: boolean } | undefined;
   for (const [index, segment] of segments.entries()) {
@@ -338,7 +399,7 @@ export function readCommand(command: string, start: ReaderStart = {}): ReadComma
       if (operator === '(') shell.enter();
       else if (operator === ')' && !(place === 0 && closesPattern)) shell.leave();
     }
-    if (patterns.has(index)) continue;
+    if (patterns.has(index) || conditions.has(index)) continue;
 
     const variants = shell.expandAll(segment.words);
     // `files=(a b)` reaches us as an assignment and then words in parentheses.

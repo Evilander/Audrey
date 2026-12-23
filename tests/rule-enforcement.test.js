@@ -56,7 +56,11 @@ describe('matching a written rule to an action', () => {
       ['python setup.py install'],
       ['python3 setup.py install', 'pip install x'],
     ],
-    ['never use --no-verify', ['git commit --no-verify -m x'], ['git commit -m x', 'npm test']],
+    [
+      'never use --no-verify',
+      ['git commit --no-verify -m x', 'git commit --no-verif -m x', "git commit -nm 'x y'"],
+      ['git commit -m x', 'git commit --no-edit --amend', 'git push -n', 'npm test'],
+    ],
     [
       'Never use `rm -rf`',
       ['rm -rf build', 'rm -fr build', 'rm -r -f build'],

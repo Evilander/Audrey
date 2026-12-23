@@ -62,6 +62,9 @@ type Token =
 // around it is parsed.
 const SUBSTITUTION_START = '\uE000';
 const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
+// The same for text in single quotes, which means nothing to the shell.
+const LITERAL_MARK = /\uE005(\d+)\uE006/g;
+const LITERAL_BASE = 0xe100;
 
 const startsExpansion = (ch: string): boolean =>
   ch === '$' || ch === '`' || ch === SUBSTITUTION_START;
@@ -99,6 +102,14 @@ function tokenize(command: string): Token[] {
     hasWord = false;
   }
 
+  // In `$'...'` a backslash also keeps the quote behind it from ending the text.
+  function readAnsiText(): string {
+    const start = i + 2;
+    const end = ansiEnd(command, start);
+    i = end + 1;
+    return ansiText(command.slice(start, end));
+  }
+
   function skipBalanced(open: string, close: string): void {
     let depth = 0;
     while (i < command.length) {
@@ -122,6 +133,11 @@ function tokenize(command: string): Token[] {
     let found = false;
     while (i < command.length) {
       const ch = command.charAt(i);
+      if (ch === '$' && command[i + 1] === "'") {
+        text += readAnsiText();
+        wasQuoted = wordExpands = wordLive = found = true;
+        continue;
+      }
       if (ch === "'") {
         const end = command.indexOf("'", i + 1);
         text += command.slice(i + 1, end === -1 ? command.length : end);
@@ -187,6 +203,12 @@ function tokenize(command: string): Token[] {
   while (i < command.length) {
     const ch = command.charAt(i);
     const next = i + 1 < command.length ? command.charAt(i + 1) : undefined;
+
+    if (ch === '$' && next === "'") {
+      buffer += readAnsiText();
+      quoted = expands = live = hasWord = true;
+      continue;
+    }
 
     if (ch === "'") {
       const end = command.indexOf("'", i + 1);
@@ -378,7 +400,7 @@ function splitSegments(
 
   function finishSegment(): void {
     settleRedirect();
-    const reads = keepBareInputs && current.inputs.length > 0;
+    const reads = keepBareInputs && current.inputs.length + current.stdin.length > 0;
     if (current.words.length === 0 && !current.writes && !reads) return;
     result.push({ ...current, separators });
     separators = [];
@@ -1757,6 +1779,7 @@ export function profileShellCommand(
   return { readOnly, signatures: [...signatures].sort() };
 }
 
+/** A word whose text may hold signs that only `showSigns` turns back. */
 export interface ShellWord extends Word {
   /**
    * What each `$()` left in the text stands for, in order. The other kind of
@@ -1767,6 +1790,16 @@ export interface ShellWord extends Word {
 
 /** The path a command finds in place of `<(...)`. */
 export const PIPE_FILE = '/dev/fd/63';
+
+/**
+ * Text from single quotes keeps its signs out of sight while the word around
+ * it is expanded: `'{a,b} '$X` has one brace, one comma and one space in it.
+ */
+const hideSigns = (text: string): string =>
+  text.replace(/[\s{},$`]/g, sign => String.fromCharCode(LITERAL_BASE + sign.charCodeAt(0)));
+
+export const showSigns = (text: string): string =>
+  text.replace(/[\uE100-\uE1FF]/g, sign => String.fromCharCode(sign.charCodeAt(0) - LITERAL_BASE));
 
 export interface ShellCommandSegment {
   words: ShellWord[];
@@ -1786,6 +1819,15 @@ interface Substitution {
   start: number;
   bodyStart: number;
   bodyEnd: number;
+  /** What it stands for, when it is quoted text and not a command. */
+  literal?: string;
+}
+
+/** What a walk through shell text comes across. */
+interface Findings {
+  substitution(found: Substitution): void;
+  /** Text of which it cannot be told where it ends. */
+  unreadable(): void;
 }
 
 interface Heredoc {
@@ -1798,7 +1840,48 @@ const MAX_SUBSTITUTION_DEPTH = 8;
 // Far above the classifier's limit: a file written through a heredoc is an
 // ordinary command, and what stands behind it still has to be read.
 const MAX_READABLE_CHARS = 200_000;
-const HEREDOC_OPERATOR = /<<(-?)[ \t]*(?:(['"])(.*?)\2|(\\?)([^\s;&|<>()'"]+))/y;
+const HEREDOC_OPERATOR =
+  /<<(-?)[ \t]*(?:(['"])([^'"\\$`\n]*)\2|(\\?)([^\s;&|<>()'"\\$`]+))(?=[\s;&|<>()]|$)/y;
+const ANSI_ESCAPE =
+  /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c([^])|([^]))/g;
+const ANSI_LETTERS: Record<string, string> = {
+  a: '\x07',
+  b: '\b',
+  e: '\x1B',
+  E: '\x1B',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+};
+
+/** Where the text of a `$'...'` that starts at `from` ends. */
+function ansiEnd(text: string, from: number): number {
+  let end = from;
+  while (end < text.length && text[end] !== "'") end += text[end] === '\\' ? 2 : 1;
+  return Math.min(end, text.length);
+}
+
+/** The text between the quotes of a `$'...'` as the shell reads it. */
+function ansiText(body: string): string {
+  const text = body.replace(
+    ANSI_ESCAPE,
+    (found, octal?: string, hex?: string, short?: string, long?: string, control?: string) => {
+      if (octal !== undefined) return String.fromCharCode(parseInt(octal, 8) & 0xff);
+      const code = hex ?? short ?? long;
+      if (code !== undefined) {
+        const point = parseInt(code, 16);
+        return point > 0x10ffff ? found : String.fromCodePoint(point);
+      }
+      if (control !== undefined) return String.fromCharCode(control.charCodeAt(0) & 0x1f);
+      const letter = found[1]!;
+      return ANSI_LETTERS[letter] ?? (/['"\\?]/.test(letter) ? letter : found);
+    },
+  );
+  // A shell string ends at its first NUL.
+  return text.split('\0')[0]!;
+}
 
 function indexOrEnd(text: string, needle: string, from: number): number {
   const index = text.indexOf(needle, from);
@@ -1808,14 +1891,15 @@ function indexOrEnd(text: string, needle: string, from: number): number {
 /**
  * Walks shell text from `at` to the unquoted `close`, or to the end, and
  * returns the index it stopped at. Reports the outermost substitutions it
- * passes. Unlike the classifier above, which only has to notice that there is
+ * passes, and a heredoc it cannot find the end of: what looks like its text may
+ * be commands. Unlike the classifier above, which only has to notice that there is
  * one, this has to find where each ends, whatever quotes it holds.
  */
 function scanShell(
   text: string,
   at: number,
   close: '' | ')' | '"' | '`',
-  found?: (substitution: Substitution) => void,
+  findings?: Findings,
   depth = 0,
 ): number {
   if (depth > MAX_SUBSTITUTION_DEPTH) return text.length;
@@ -1824,24 +1908,35 @@ function scanShell(
 
   function pastSubstitution(bodyStart: number, end: ')' | '`'): number {
     const bodyEnd = scanShell(text, bodyStart, end, undefined, depth + 1);
-    found?.({ start: i, bodyStart, bodyEnd });
+    findings?.substitution({ start: i, bodyStart, bodyEnd });
+    return bodyEnd + 1;
+  }
+
+  function pastLiteral(): number {
+    const ansi = text[i] === '$';
+    const bodyStart = i + (ansi ? 2 : 1);
+    const bodyEnd = ansi ? ansiEnd(text, bodyStart) : indexOrEnd(text, "'", bodyStart);
+    const body = text.slice(bodyStart, bodyEnd);
+    const literal = ansi ? ansiText(body) : body;
+    findings?.substitution({ start: i, bodyStart, bodyEnd, literal });
     return bodyEnd + 1;
   }
 
   function skipHeredocs(): void {
     for (const { delimiter, stripTabs, expands } of heredocs) {
-      while (i < text.length) {
+      let ended = false;
+      while (i < text.length && !ended) {
         const lineEnd = indexOrEnd(text, '\n', i);
         const line = text.slice(i, lineEnd).replace(/\r$/, '');
-        const ends = (stripTabs ? line.replace(/^\t+/, '') : line) === delimiter;
-        while (expands && !ends && i < lineEnd) {
+        ended = (stripTabs ? line.replace(/^\t+/, '') : line) === delimiter;
+        while (expands && !ended && i < lineEnd) {
           if (text[i] === '`') i = pastSubstitution(i + 1, '`');
           else if (text.startsWith('$(', i)) i = pastSubstitution(i + 2, ')');
           else i += text[i] === '\\' ? 2 : 1;
         }
         i = Math.max(i, lineEnd + 1);
-        if (ends) break;
       }
+      if (!ended) findings?.unreadable();
     }
     heredocs.length = 0;
   }
@@ -1855,9 +1950,12 @@ function scanShell(
     else if (text.startsWith('$(', i)) i = pastSubstitution(i + 2, ')');
     else if (close === '"') i++;
     else if (text.startsWith('<(', i) || text.startsWith('>(', i)) i = pastSubstitution(i + 2, ')');
-    else if (ch === "'") i = indexOrEnd(text, "'", i + 1) + 1;
-    else if (ch === '"') i = scanShell(text, i + 1, '"', found, depth + 1) + 1;
-    else if (ch === '(') i = scanShell(text, i + 1, ')', found, depth + 1) + 1;
+    else if (ch === "'" || text.startsWith("$'", i)) i = pastLiteral();
+    else if (text.startsWith('$"', i)) {
+      findings?.substitution({ start: i, bodyStart: i, bodyEnd: i, literal: '' });
+      i++;
+    } else if (ch === '"') i = scanShell(text, i + 1, '"', findings, depth + 1) + 1;
+    else if (ch === '(') i = scanShell(text, i + 1, ')', findings, depth + 1) + 1;
     else if (ch === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) i = indexOrEnd(text, '\n', i);
     else if (text.startsWith('<<<', i)) i += 3;
     else if (text.startsWith('<<', i)) {
@@ -1869,7 +1967,7 @@ function scanShell(
           stripTabs: operator[1] === '-',
           expands: operator[4] === '',
         });
-      }
+      } else findings?.unreadable();
       i += operator?.[0].length ?? 2;
     } else {
       i++;
@@ -1889,17 +1987,30 @@ export function shellCommandSegments(
   depth = 0,
 ): ShellCommandSegment[] | undefined {
   if (command.length > MAX_READABLE_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return undefined;
-  const source = command.replace(/\\\r?\n/g, '').replace(/[\uE000\uE001]/g, '');
+  const source = command.replace(/\\\r?\n/g, '').replace(/[\uE000\uE001\uE005\uE006]/g, '');
   const bodies: string[] = [];
+  const literals: string[] = [];
   const files = new Set<number>();
   let outer = '';
   let copied = 0;
-  scanShell(source, 0, '', ({ start, bodyStart, bodyEnd }) => {
-    outer += `${source.slice(copied, start)}\uE000${bodies.length}\uE001`;
-    copied = bodyEnd + 1;
-    if (/[<>]/.test(source[start]!)) files.add(bodies.length);
-    bodies.push(source.slice(bodyStart, bodyEnd));
+  let readable = true;
+  scanShell(source, 0, '', {
+    substitution({ start, bodyStart, bodyEnd, literal }) {
+      outer += source.slice(copied, start);
+      copied = bodyEnd + 1;
+      if (literal !== undefined) {
+        outer += `\uE005${literals.push(literal) - 1}\uE006`;
+        return;
+      }
+      outer += `\uE000${bodies.length}\uE001`;
+      if (/[<>]/.test(source[start]!)) files.add(bodies.length);
+      bodies.push(source.slice(bodyStart, bodyEnd));
+    },
+    unreadable() {
+      readable = false;
+    },
   });
+  if (!readable) return undefined;
   outer += source.slice(copied);
 
   const result: ShellCommandSegment[] = [];
@@ -1928,9 +2039,13 @@ export function shellCommandSegments(
       quoted: true,
       expands: false,
       ...word,
-      text: word.text.replace(SUBSTITUTION_MARK, (_, index) =>
-        files.has(Number(index)) ? PIPE_FILE : '$()',
-      ),
+      ...(word.text.includes('\uE005') ? { quoted: true } : {}),
+      text: word.text
+        .replace(SUBSTITUTION_MARK, (_, index) => (files.has(Number(index)) ? PIPE_FILE : '$()'))
+        .replace(LITERAL_MARK, (_, index) => {
+          const literal = literals[Number(index)]!;
+          return word.live || ('expands' in word && word.expands) ? hideSigns(literal) : literal;
+        }),
       fills: [...word.text.matchAll(SUBSTITUTION_MARK)]
         .map(mark => Number(mark[1]))
         .filter(index => !files.has(index))
@@ -1941,7 +2056,8 @@ export function shellCommandSegments(
       targets: targets.map(read),
       inputs: inputs.map(read),
       stdin: stdin.map(read),
-      piped: segment.consumer,
+      // A group behind the pipe hands it on to the commands in it.
+      piped: segment.consumer || segment.separators.some(op => op === '|' || op === '|&'),
       separators,
     });
   }
