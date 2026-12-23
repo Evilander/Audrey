@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import Database from './sqlite.js';
 import type {
   EmbeddingProvider,
@@ -9,6 +10,7 @@ import type {
 import { assertEmbedding, MockEmbeddingProvider } from './embedding.js';
 import { requestLogTruncation, truncateRequestedLog } from './db.js';
 import { EventTextSearch, MemoryText, type DeletedMemory } from './event-text.js';
+import { PROMOTION_LEDGER_PREFIX } from './events.js';
 import { generateId } from './ulid.js';
 import { requireAgent, safeJsonParse } from './utils.js';
 import { commandFromFailureRecord, profileShellCommand } from './shell-command.js';
@@ -258,9 +260,19 @@ interface Removal {
   table: MemoryTable;
   row: MemoryRow;
   episodes: Going[];
+  keptSources: string[];
   search: EventTextSearch;
 }
 
+/**
+ * A consolidated memory is written from its source episodes, so they hold its
+ * text as well. The ones that repeat any of it go too: left alone they would
+ * show it on the next recall. A source that shares no text with it stays, and
+ * the result names it.
+ *
+ * A purge also takes hidden episodes that are copies of the text or earlier
+ * versions of it. The user has already let go of those.
+ */
 function planRemoval(db: Database, id: string, purge: boolean): Removal {
   // Older snapshots could reuse an id across types. Reject ambiguous ids
   // before touching any data, including for a nearest-neighbor match.
@@ -273,6 +285,37 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
   const { table, row } = match;
   const named: Going = { id, text: new MemoryText(row), causeId: null };
   const going = [named];
+  const keptSources: string[] = [];
+  if (table !== 'episodes') {
+    const sources = memoryRows(
+      db,
+      'episodes',
+      `id IN ${LISTED_IDS}`,
+      JSON.stringify(evidenceIds(row)),
+    );
+    for (const source of sources) {
+      if (source.hidden && !purge) continue;
+      const text = new MemoryText(source);
+      if (named.text.repeatedBy(text)) going.push({ id: source.id, text, causeId: id });
+      else if (!source.hidden) keptSources.push(source.id);
+    }
+  }
+  if (purge) {
+    const taken = new Set(going.map(memory => memory.id));
+    const hidden = memoryRows(db, 'episodes', `${HIDDEN_ROW.episodes} AND agent = ?`, row.agent)
+      .filter(copy => !taken.has(copy.id))
+      .map(copy => ({ ...copy, text: new MemoryText(copy) }));
+    // Visits what it adds, so a chain of earlier versions goes to its end.
+    for (const { id: causeId, text } of going) {
+      for (const copy of hidden) {
+        if (taken.has(copy.id)) continue;
+        const earlier = copy.superseded_by === causeId && text.repeatedBy(copy.text);
+        if (!earlier && !text.copiedBy(copy.text)) continue;
+        taken.add(copy.id);
+        going.push({ id: copy.id, text: copy.text, causeId });
+      }
+    }
+  }
   const episodes = table === 'episodes' ? going : going.slice(1);
   const texts = going.map(memory => memory.text.memory);
   if (purge) {
@@ -285,7 +328,7 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
   }
   const search = new EventTextSearch(db, texts, !purge);
   search.find();
-  return { table, row, episodes, search };
+  return { table, row, episodes, keptSources, search };
 }
 
 /** Whether a plan made before the writer lock was taken still describes the memory. */
@@ -422,6 +465,19 @@ function otherHolders(
   };
 }
 
+function promotedFiles(db: Database, memoryIds: string[]): string[] {
+  const rows = db
+    .prepare('SELECT value FROM audrey_config WHERE key GLOB ?')
+    .all(`${PROMOTION_LEDGER_PREFIX}*`) as Array<{ value: string }>;
+  const paths = rows.flatMap(({ value }) => {
+    const record = safeJsonParse<{ memory_id?: string; absolute_path?: string }>(value, {});
+    return record.absolute_path && memoryIds.includes(record.memory_id ?? '')
+      ? [record.absolute_path]
+      : [];
+  });
+  return [...new Set(paths)].filter(path => existsSync(path));
+}
+
 /**
  * Forgets or purges the memory that `select` picks. Everything that only reads
  * is done before the writer lock is taken, because reading the event log takes
@@ -479,7 +535,9 @@ function removeMemory(
   });
   if (!finish.immediate()) return null;
 
-  const { table, row } = removal;
+  const { table, row, keptSources } = removal;
+  const episodesToo = taken.episodes - (table === 'episodes' ? 1 : 0);
+  const files = promotedFiles(db, [row.id, ...taken.derived]);
   return {
     id: row.id,
     type: MEMORY_TYPES[table],
@@ -487,7 +545,10 @@ function removeMemory(
     ...(purge && (table === 'episodes' || taken.derived.length > 0)
       ? { cascadedSemantics: taken.semantics, cascadedProcedures: taken.procedures }
       : {}),
+    ...(episodesToo > 0 ? { cascadedEpisodes: episodesToo } : {}),
+    ...(keptSources.length > 0 ? { keptSources: keptSources.slice(0, MAX_NAMED) } : {}),
     ...otherHolders(db, row, [new MemoryText(row), ...texts], purge),
+    ...(files.length > 0 ? { promotedFiles: files } : {}),
   };
 }
 

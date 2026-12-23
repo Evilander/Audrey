@@ -622,6 +622,16 @@ export interface ForgetResult {
   cascadedSemantics?: number;
   cascadedProcedures?: number;
   /**
+   * Episodes that went too: those a consolidated memory took its text from,
+   * and on a purge the hidden copies and earlier versions of what was purged.
+   */
+  cascadedEpisodes?: number;
+  /**
+   * Sources of a consolidated memory that repeat none of its text and were
+   * left. They may say the same in other words. The first 20.
+   */
+  keptSources?: string[];
+  /**
    * Memories of the same agent that still hold this text, such as the same
    * error from another command. After a forget only those that can still show
    * it. The first 20, absent when there are none.
@@ -629,6 +639,8 @@ export interface ForgetResult {
   alsoHeldBy?: string[];
   /** How many memories of other agents still hold this text. */
   heldByOtherAgents?: number;
+  /** Rule files that promotion wrote from what was deleted. They are not removed. */
+  promotedFiles?: string[];
 }
 
 /** One entry in the deletion log. It never holds any of the deleted text. */

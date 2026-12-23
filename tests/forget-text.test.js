@@ -316,6 +316,241 @@ describe('text of a deleted memory', () => {
     });
   });
 
+  describe('behind a consolidated memory deleted by its own id', () => {
+    const principle = 'Ask Ada Sample, who keeps the code MARIGOLD-7.';
+    const sources = [VAULT, 'Ask Ada Sample, who runs the desk', 'office hours start at nine'];
+
+    it('is purged from the sources that state it, and the others are named', async () => {
+      const { ids, derived } = await consolidate(sources, principle);
+      const event = recordEvent(`desk said: ${VAULT}`);
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(result).toEqual({
+        id: derived.id,
+        type: 'semantic',
+        purged: true,
+        cascadedEpisodes: 2,
+        keptSources: [ids[2]],
+      });
+      expect(isLive(ids[2])).toBe(true);
+      expect(event().error_summary).toBe('desk said: [REMOVED]');
+      expect(audrey.deletionLog({ memoryId: ids[1] })).toMatchObject([
+        { kind: 'purge', cause_id: derived.id },
+      ]);
+    });
+
+    it('is gone from the store when the sources are quoted in it', async () => {
+      const { derived } = await consolidate([VAULT, 'note two', 'note three']);
+      recordEvent(`desk said: ${VAULT}`);
+      const kept = await note('the desk opens at nine');
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(result.cascadedEpisodes).toBe(3);
+      expect(placesHolding(audrey.db)).toEqual([]);
+      expect(isLive(kept)).toBe(true);
+    });
+
+    it('does not take sources that only name the same tool', async () => {
+      const { ids, derived } = await consolidate(
+        [
+          'python3 is missing on the build host',
+          'the installer wants python3 and utf8 names',
+          'macOS ships its own interpreter',
+        ],
+        'Install python3 before anything else.',
+      );
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(result.keptSources).toEqual(ids);
+      expect(ids.every(isLive)).toBe(true);
+    });
+
+    it('is not consolidated again from the sources that stay', async () => {
+      const { ids, derived } = await consolidate(
+        ['the desk opens at nine', 'the desk shuts at five', 'the desk is by the door'],
+        'Visit during office hours.',
+      );
+
+      const result = audrey.forget(derived.id, { purge: true });
+      await audrey.consolidate({ minClusterSize: 2, similarityThreshold: -1 });
+
+      expect(result.keptSources).toEqual(ids);
+      expect(audrey.introspect().semantic).toBe(0);
+    });
+
+    it('is hidden with the sources that state it on a forget', async () => {
+      const { ids, derived } = await consolidate([VAULT, 'note two', 'note three']);
+      const event = recordEvent(VAULT);
+
+      const result = audrey.forget(derived.id);
+
+      expect(result).toEqual({
+        id: derived.id,
+        type: 'semantic',
+        purged: false,
+        cascadedEpisodes: 3,
+      });
+      expect(event().error_summary).toBeNull();
+      expect(await audrey.recall('vault code', { retrieval: 'keyword' })).toEqual([]);
+      const stored = audrey.db.prepare('SELECT content FROM episodes WHERE id = ?').get(ids[0]);
+      expect(stored.content).toBe(VAULT);
+    });
+
+    it('takes a memory with many sources in several turns', async () => {
+      const contents = Array.from({ length: 130 }, (_, i) => `ledger row ${i} MARIGOLD-${i}`);
+      const { derived } = await consolidate(contents);
+      const events = contents.map(content => recordEvent(`saw ${content}`));
+      const gaps = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(result.cascadedEpisodes).toBe(130);
+      expect(gaps.mock.calls.length).toBeGreaterThan(1);
+      expect(events.every(event => event().error_summary === 'saw [REMOVED]')).toBe(true);
+      expect(placesHolding(audrey.db)).toEqual([]);
+      expect(audrey.deletionLog({ limit: 1000 })).toHaveLength(131);
+    });
+  });
+
+  describe('in hidden rows', () => {
+    it('goes with a purge of a later copy', async () => {
+      audrey.forget(await note(VAULT));
+      const again = await note(VAULT);
+
+      const result = audrey.forget(again, { purge: true });
+
+      expect(result.cascadedEpisodes).toBe(1);
+      expect(result).not.toHaveProperty('alsoHeldBy');
+      expect(placesHolding(audrey.db)).toEqual([]);
+    });
+
+    it('goes with a purge of the correction that replaced it', async () => {
+      const first = await note('Ada Sample keeps the vault code');
+      const second = await note('Ada Sample keeps the vault code, MARIGOLD-7', {
+        supersedes: first,
+      });
+      const third = await note('Ada Sample keeps it: MARIGOLD-7, changed in May', {
+        supersedes: second,
+      });
+
+      audrey.forget(third, { purge: true });
+
+      expect(placesHolding(audrey.db)).toEqual([]);
+    });
+
+    it('stays, and is named, when it is only part of another hidden memory', async () => {
+      const hidden = await note('the PIN 209 note from last year');
+      audrey.forget(hidden);
+
+      const result = audrey.forget(await note('PIN 209'), { purge: true });
+
+      expect(result.alsoHeldBy).toEqual([hidden]);
+    });
+
+    it('leaves unrelated hidden memories where they are', async () => {
+      const hidden = await note('the desk opens at nine');
+      audrey.forget(hidden);
+
+      audrey.forget(await note(VAULT), { purge: true });
+
+      expect(audrey.db.prepare('SELECT id FROM episodes').all()).toEqual([{ id: hidden }]);
+    });
+  });
+
+  describe('after a forget', () => {
+    /** Everything that hands memory text to an agent or a person. */
+    async function shown() {
+      const query = 'vault code MARIGOLD-7 Ada Sample';
+      const command = './open-vault.sh';
+      const call = {
+        tool_name: 'Bash',
+        tool_input: { command },
+        tool_use_id: `use-${Math.random()}`,
+      };
+      const outputs = {
+        hybrid: await audrey.recall(query),
+        vector: await audrey.recall(query, { retrieval: 'vector' }),
+        keyword: await audrey.recall(query, { retrieval: 'keyword', includeDormant: true }),
+        capsule: await audrey.capsule(query),
+        greeting: await audrey.greeting({ context: query }),
+        preflight: await audrey.preflight(command, { tool: 'Bash', includeCapsule: true }),
+        reflexes: await audrey.reflexes(command, { tool: 'Bash' }),
+        guard: await audrey.beforeAction(command, { tool: 'Bash', command }),
+        failures: audrey.recentFailures(),
+        impact: audrey.impact({ scope: 'shared', limit: 50 }),
+        promote: await audrey.promote({ dryRun: true, minEvidence: 1, allProjects: true }),
+        status: audrey.memoryStatus(),
+        sessionStart: await hook('SessionStart', { session_id: `s-${Math.random()}` }),
+        prompt: await hook('UserPromptSubmit', { prompt: query, session_id: `s-${Math.random()}` }),
+        toolUse: await hook('PreToolUse', call),
+      };
+      return Object.keys(outputs).filter(name => {
+        const text = JSON.stringify(outputs[name]).replaceAll(query, '').toLowerCase();
+        return TRACES.slice(0, 3).some(trace => text.includes(trace));
+      });
+    }
+
+    async function failingCommand() {
+      const call = {
+        tool_name: 'Bash',
+        tool_input: { command: './open-vault.sh' },
+        tool_use_id: 'use-1',
+      };
+      await hook('PreToolUse', call);
+      return (await hook('PostToolUseFailure', { ...call, error: `Exit code 1\n${VAULT}` }))
+        .learnedFailureId;
+    }
+
+    it.each([
+      ['a note', async () => note(VAULT)],
+      ['a recorded failure', failingCommand],
+      [
+        'a consolidated memory',
+        async () => (await consolidate([VAULT, 'two', 'three'])).derived.id,
+      ],
+      [
+        'a source of a principle that repeats it',
+        async () => (await consolidate([VAULT, 'two', 'three'], `Remember: ${VAULT}`)).ids[0],
+      ],
+      [
+        'a source of a procedure that repeats it',
+        async () =>
+          (await consolidate([VAULT, 'two', 'three'], `Remember: ${VAULT}`, 'procedural')).ids[0],
+      ],
+    ])('no hook, tool or report shows it: %s', async (_name, save) => {
+      const id = await save();
+      audrey.validate({ id, outcome: 'used' });
+      await audrey.waitForIdle();
+      expect((await shown()).length).toBeGreaterThan(1);
+
+      audrey.forget(id);
+
+      expect(await shown()).toEqual([]);
+      await audrey.dream({ minClusterSize: 2, similarityThreshold: -1 });
+      expect(await shown()).toEqual([]);
+    });
+
+    it('the result names rule files that were written from it', async () => {
+      const { derived } = await consolidate([VAULT, 'two', 'three'], `Remember: ${VAULT}`);
+      const { applied } = await audrey.promote({
+        yes: true,
+        projectDir: PROJECT,
+        minConfidence: 0,
+        minEvidence: 1,
+        allProjects: true,
+      });
+      expect(applied).toHaveLength(1);
+
+      const result = audrey.forget(derived.id);
+
+      expect(result.promotedFiles).toEqual([applied[0].absolute_path]);
+      expect(existsSync(applied[0].absolute_path)).toBe(true);
+    });
+  });
+
   describe('and the writer lock', () => {
     /** Runs `act` on a second connection when the next write transaction starts. */
     function beforeNextWrite(act) {
