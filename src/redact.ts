@@ -190,8 +190,14 @@ function redactProgramArgument(match: string, prefix: string, argument: string):
     : redactArgument(match, prefix, argument);
 }
 
-// scheme://user: with the scheme bounded, since any word could start one.
-const URL_USER = String.raw`[a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@/]*:`;
+// A quote inside a URL that ends it: whitespace comes next, or the punctuation
+// and the next value of the JSON or code around it. In compact JSON the next @
+// after "http://a.example" can be an email address in another field. Before
+// anything else the quote is part of the password.
+const URL_END = String.raw`\\?["'\x60](?:[)}\]>;|&,:]+(?:\\?["'\x60]|[{[(])|[)}\]>;|&,:]*(?:$|\s|\\[nrt]))`;
+// One character of a URL password, a backslash with what it escapes, or a
+// command substitution, which can hold spaces.
+const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$\([^()\n]*\)|\$(?!\([^()\n]*\)))`;
 
 function redactUrlPassword(match: string, prefix: string, password: string): string {
   return isPasswordPlaceholder(password) ? match : `${prefix}[REDACTED:url_credentials]@`;
@@ -272,21 +278,15 @@ const RULES: RedactionRule[] = [
   },
   {
     class: 'url_credentials',
-    // The user can be empty (redis://:secret@host) and the password can hold
-    // an unescaped @, so it runs to the last one before the path.
-    pattern: new RegExp(String.raw`(?<!["'\x60a-z])(${URL_USER})([^\s/]+)@`, 'gi'),
-    replacement: redactUrlPassword,
-  },
-  {
-    // The quote that opened the URL ends it too, unless a word goes on after
-    // it: in compact JSON the next @ after "http://host:8080" can be an email
-    // address in another field.
-    class: 'url_credentials',
+    // The user can be empty (redis://:secret@host) or an email address, and
+    // the password can hold an unescaped @, so it runs to the last one before
+    // the path. Digits up to a closing quote are a port. Some JSON encoders
+    // escape the slashes.
     pattern: new RegExp(
-      String.raw`(?<=(\\?["'\x60]))(${URL_USER})((?:(?!\1(?!\w))(?:\\[^\s/]|[^\s/\\]))+)@`,
+      String.raw`(?<=[a-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{1,5}\\?["'\x60][)}\]>;|&,:\s])((?:(?!${URL_END})${URL_PASSWORD_PART})+)@`,
       'gi',
     ),
-    replacement: (match, _quote, prefix, password) => redactUrlPassword(match, prefix, password),
+    replacement: redactUrlPassword,
   },
   {
     class: 'generic_bearer',
