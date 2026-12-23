@@ -40,6 +40,11 @@ interface Word {
    * several, so it can carry a flag or a positional the text does not show.
    */
   expands: boolean;
+  /**
+   * The word as the shell passes it on, without the backslashes `text` keeps,
+   * and with EXPANSION_MARK for each `$` that expands inside double quotes.
+   */
+  passed: string;
 }
 
 type Token =
@@ -57,18 +62,77 @@ const SEPARATOR_OPS = ['&&', '||', ';;', '|&', ';', '|', '&', '(', ')'];
 // less readable, never classify a command as safer than it is.
 const ESCAPABLE = new Set([...' \t\n"\'$`\\|&;()<>#*?[]~!{}']);
 
+// A private-use character for a `$` that expands inside double quotes. In an
+// awk or sed program it stands for text the check cannot see.
+const EXPANSION_MARK = '\uE002';
+
+// `${name}` and the forms that only default, slice or trim it. The others
+// assign (`${x:=y}`), look up another name (`${!x}`) or run what x holds
+// (`${x@P}`, zsh's `${(e)x}`), and quotes or braces inside one move the end of
+// the word.
+const PLAIN_PARAMETER =
+  /\$\{#?(?:\w+|[@*#?$-])(?:\[[\w@*$]+\])?(?::?[-+?][^{}'"\\`()]*|:[\w\s:$+*-]+|[#%/^,][^{}'"\\`()]*)?\}/y;
+
+function plainParameterAt(command: string, at: number): string | undefined {
+  PLAIN_PARAMETER.lastIndex = at;
+  return PLAIN_PARAMETER.exec(command)?.[0];
+}
+
+// Whether the `$` at `at` starts anything but a plain parameter: a command
+// substitution, arithmetic, or zsh's `$~x`, which expands x as a pattern.
+function expansionRuns(command: string, at: number): boolean {
+  const next = command.charAt(at + 1);
+  return next === '{' ? plainParameterAt(command, at) === undefined : /[([~]/.test(next);
+}
+
+// The closing quote of a `$'...'` whose text starts at `from`. There, unlike
+// in '...', a backslash escapes the quote.
+function ansiQuoteEnd(command: string, from: number): number {
+  let i = from;
+  while (i < command.length && command[i] !== "'") i += command[i] === '\\' ? 2 : 1;
+  return Math.min(i, command.length);
+}
+
+const QUOTED_EXPANSION = /\uE002(?:\{[^}]*\}|\w+|[@*#?$!-])/;
+const LEADING_EXPANSIONS = new RegExp(`^(?:${QUOTED_EXPANSION.source})+`);
+
+// Whether a quoted expansion can make an option of a word that does not read
+// as one. A plain `"$f"` cannot: headerIsReadOnly refuses the values that
+// would. But `"$@"` is several words, `"${x:--o}"` and `"$unset-o"` are both
+// `-o`, and `"-$x"` is any short option.
+function quotedExpansionHidesOption(passed: string): boolean {
+  if (/\uE002(?:[@*]|\{[@*]|\{\w+\[[@*])/.test(passed)) return true;
+  if (/^-(?!-[\w-]+=)/.test(passed)) return passed.includes(EXPANSION_MARK);
+  const leading = passed.match(LEADING_EXPANSIONS)?.[0];
+  return (
+    leading !== undefined &&
+    (/\{\w+[^\w}]/.test(leading) || /^[-+]/.test(passed.slice(leading.length)))
+  );
+}
+
 function tokenize(command: string): Token[] {
   const tokens: Token[] = [];
   const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; expands: boolean }> = [];
   let buffer = '';
+  let passed = '';
   let quoted = false;
   let expands = false;
   let hasWord = false;
   let i = 0;
 
+  function append(text: string, asPassed = text): void {
+    buffer += text;
+    passed += asPassed;
+    hasWord = true;
+  }
+
   function flush(): void {
-    if (hasWord) tokens.push({ kind: 'word', word: { text: buffer, quoted, expands } });
+    if (hasWord) {
+      if (quotedExpansionHidesOption(passed)) expands = true;
+      tokens.push({ kind: 'word', word: { text: buffer, quoted, expands, passed } });
+    }
     buffer = '';
+    passed = '';
     quoted = false;
     expands = false;
     hasWord = false;
@@ -96,11 +160,14 @@ function tokenize(command: string): Token[] {
     let found = false;
     while (i < command.length) {
       const ch = command.charAt(i);
-      if (ch === "'") {
-        const end = command.indexOf("'", i + 1);
-        text += command.slice(i + 1, end === -1 ? command.length : end);
-        i = end === -1 ? command.length : end + 1;
+      if (ch === "'" || command.startsWith("$'", i)) {
+        const start = ch === "'" ? i + 1 : i + 2;
+        const end = ch === "'" ? indexOrEnd(command, "'", start) : ansiQuoteEnd(command, start);
+        text += command.slice(start, end);
+        i = Math.min(end + 1, command.length);
         wasQuoted = found = true;
+        // What the escapes in `$'...'` spell is not decoded.
+        if (ch === '$') wordExpands = true;
         continue;
       }
       if (ch === '"') {
@@ -112,7 +179,9 @@ function tokenize(command: string): Token[] {
             i += 2;
             continue;
           }
-          if (c === '`' || (c === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
+          if (c === '`' || (c === '$' && expansionRuns(command, i))) {
+            tokens.push({ kind: 'subst' });
+          }
           text += c;
           i++;
         }
@@ -127,13 +196,18 @@ function tokenize(command: string): Token[] {
         continue;
       }
       if (/[\s;&|<>()]/.test(ch)) break;
-      if (ch === '`' || (ch === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
+      if (ch === '`' || (ch === '$' && expansionRuns(command, i))) tokens.push({ kind: 'subst' });
       if (ch === '$' || ch === '*' || ch === '?' || ch === '[') wordExpands = true;
       text += ch;
       found = true;
       i++;
     }
-    return found ? { text, quoted: wasQuoted, expands: wordExpands } : undefined;
+    return found ? { text, quoted: wasQuoted, expands: wordExpands, passed: text } : undefined;
+  }
+
+  function lineRuns(line: string): boolean {
+    if (line.includes('`')) return true;
+    return [...line.matchAll(/\$/g)].some(({ index }) => expansionRuns(line, index));
   }
 
   // A heredoc body starts on the line after its operator and ends at a line
@@ -149,7 +223,7 @@ function tokenize(command: string): Token[] {
         if (heredoc.stripTabs) line = line.replace(/^\t+/, '');
         i = Math.min(end + 1, command.length);
         if (line === heredoc.delimiter) break;
-        if (heredoc.expands && /\$\(|`/.test(line)) tokens.push({ kind: 'subst' });
+        if (heredoc.expands && lineRuns(line)) tokens.push({ kind: 'subst' });
       }
     }
     pendingHeredocs.length = 0;
@@ -160,10 +234,34 @@ function tokenize(command: string): Token[] {
     const next = i + 1 < command.length ? command.charAt(i + 1) : undefined;
 
     if (ch === "'") {
-      const end = command.indexOf("'", i + 1);
-      buffer += command.slice(i + 1, end === -1 ? command.length : end);
-      i = end === -1 ? command.length : end + 1;
-      quoted = hasWord = true;
+      const end = indexOrEnd(command, "'", i + 1);
+      append(command.slice(i + 1, end));
+      i = Math.min(end + 1, command.length);
+      quoted = true;
+      continue;
+    }
+
+    if (ch === '$' && next === "'") {
+      const end = ansiQuoteEnd(command, i + 2);
+      append(`$${command.slice(i + 2, end)}`);
+      i = Math.min(end + 1, command.length);
+      quoted = expands = true;
+      continue;
+    }
+
+    // `$$` is the process id, so a quote after it is an ordinary one.
+    if (ch === '$' && next === '$') {
+      append('$$');
+      i += 2;
+      continue;
+    }
+
+    // Taken whole: in `${x- # }` the `#` starts no comment.
+    const parameter = ch === '$' && next === '{' ? plainParameterAt(command, i) : undefined;
+    if (parameter && !/.\$[[~]/.test(parameter)) {
+      append(parameter);
+      i += parameter.length;
+      expands = true;
       continue;
     }
 
@@ -172,13 +270,14 @@ function tokenize(command: string): Token[] {
       while (i < command.length && command[i] !== '"') {
         const c = command.charAt(i);
         if (c === '\\' && i + 1 < command.length && '$`"\\\n'.includes(command.charAt(i + 1))) {
-          buffer += command.charAt(i + 1);
+          append(command.charAt(i + 1));
           i += 2;
           continue;
         }
         // Command substitution still expands inside double quotes.
-        if (c === '`' || (c === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
-        buffer += c;
+        if (c === '`' || (c === '$' && expansionRuns(command, i))) tokens.push({ kind: 'subst' });
+        const parameterStarts = c === '$' && /[\w{@*#?$!-]/.test(command.charAt(i + 1));
+        append(c, parameterStarts ? EXPANSION_MARK : c);
         i++;
       }
       i++;
@@ -192,13 +291,12 @@ function tokenize(command: string): Token[] {
         continue;
       }
       if (next !== undefined && ESCAPABLE.has(next)) {
-        buffer += next;
+        append(next);
         i += 2;
-        quoted = hasWord = true;
+        quoted = true;
         continue;
       }
-      buffer += ch;
-      hasWord = true;
+      append(ch, '');
       i++;
       continue;
     }
@@ -248,7 +346,13 @@ function tokenize(command: string): Token[] {
       const heredoc = rest.match(/^<<(-?)(?!<)/);
       if (heredoc) {
         i += heredoc[0].length;
+        const start = i;
         const delimiter = readWord();
+        // Where the body ends is only certain for a plainly written delimiter
+        // and for lines without a carriage return, which bash compares too.
+        if (!PLAIN_HEREDOC_DELIMITER.test(command.slice(start, i)) || command.includes('\r')) {
+          tokens.push({ kind: 'subst' });
+        }
         pendingHeredocs.push({
           delimiter: delimiter?.text ?? '',
           stripTabs: heredoc[1] === '-',
@@ -286,13 +390,14 @@ function tokenize(command: string): Token[] {
       continue;
     }
 
+    if (ch === '$' && expansionRuns(command, i)) tokens.push({ kind: 'subst' });
+
     // `$?`, `$$`, `$#` and `$!` expand to exactly one word; anything else
     // the shell may split into several, and a brace inside a word
     // (`f{1,2}.txt`) expands without any glob character at all.
     if (ch === '$' && !/[?$#!]/.test(next ?? '')) expands = true;
     if (ch === '*' || ch === '?' || ch === '[' || ch === '{') expands = true;
-    buffer += ch;
-    hasWord = true;
+    append(ch);
     i++;
   }
   flush();
@@ -305,13 +410,26 @@ interface Segment {
   writes: boolean;
   /** The files those redirects name. */
   targets: string[];
+  /** A redirect may read from bash's /dev/tcp or /dev/udp, which is a host. */
+  connects: boolean;
   /** The segment reads another segment's output through a pipe. */
   consumer: boolean;
 }
 
+// Two expansions, or one before the rest of the name, can spell the path too.
+function opensConnection({ text }: Word): boolean {
+  return /\/(?:tcp|udp)\/|\$.*\$/.test(text);
+}
+
 function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: boolean } {
   const result: Segment[] = [];
-  let current: Segment = { words: [], writes: false, targets: [], consumer: false };
+  let current: Segment = {
+    words: [],
+    writes: false,
+    targets: [],
+    connects: false,
+    consumer: false,
+  };
   let substitution = false;
   let pendingRedirect: string | undefined;
 
@@ -326,25 +444,33 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
       substitution = true;
     } else if (token.kind === 'sep') {
       settleRedirect();
-      if (current.words.length > 0 || current.writes) result.push(current);
-      current = { words: [], writes: false, targets: [], consumer: token.pipe };
+      if (current.words.length > 0 || current.writes || current.connects) result.push(current);
+      current = {
+        words: [],
+        writes: false,
+        targets: [],
+        connects: false,
+        consumer: token.pipe,
+      };
     } else if (token.kind === 'redirect') {
       settleRedirect();
       pendingRedirect = token.op;
     } else if (pendingRedirect) {
       // This parser models shell commands, including Bash on Windows. DOS
       // device names and differently cased paths can be ordinary output files.
-      if (pendingRedirect.includes('>') && token.word.text !== '/dev/null') {
+      const target = token.word.text;
+      if (pendingRedirect.includes('>') && target !== '/dev/null') {
         current.writes = true;
-        current.targets.push(token.word.text);
+        current.targets.push(target);
       }
+      if (pendingRedirect === '<' && opensConnection(token.word)) current.connects = true;
       pendingRedirect = undefined;
     } else {
       current.words.push(token.word);
     }
   }
   settleRedirect();
-  if (current.words.length > 0 || current.writes) result.push(current);
+  if (current.words.length > 0 || current.writes || current.connects) result.push(current);
   return { segments: result, substitution };
 }
 
@@ -1109,9 +1235,17 @@ const NPM_OPTIONS: OptionList = {
   `),
 };
 
+const NPM_PATH_OPTIONS = new Set(['--prefix', '--userconfig', '--workspace', '-w']);
+
 function npmProfile(verb: string, args: string[]): VerbProfile {
   const profile = npmCommandProfile(verb, args);
-  return { ...profile, readOnly: profile.readOnly && allowsOptions(args, NPM_OPTIONS) };
+  // An empty user configuration names no registry.
+  const checked = args.filter(
+    (arg, index) =>
+      arg !== '--userconfig=/dev/null' &&
+      !(arg === '--userconfig' && args[index + 1] === '/dev/null'),
+  );
+  return { ...profile, readOnly: profile.readOnly && allowsOptions(checked, NPM_OPTIONS) };
 }
 
 function npmCommandProfile(verb: string, args: string[]): VerbProfile {
@@ -1149,7 +1283,9 @@ function npmCommandProfile(verb: string, args: string[]): VerbProfile {
   // A package can also be named by a URL, which npm fetches or clones.
   const fetches =
     ['view', 'info', 'show', 'v'].includes(sub) &&
-    args.some(arg => /:|^[^@-].*\/|\/.*\//.test(arg));
+    withoutValues(args, NPM_PATH_OPTIONS).some(
+      arg => !isFlag(arg) && /:|^[^@].*\/|\/.*\//.test(arg),
+    );
   return { readOnly: commands.has(sub) && !fetches, signature: `${verb} ${sub}` };
 }
 
@@ -1393,6 +1529,10 @@ function variableIsInert(name: string): boolean {
 
 // Text that a shell builtin doing arithmetic would run, though quotes kept
 // the shell from running it where it stands.
+function asPassed(word: Word): string {
+  return word.passed.replaceAll(EXPANSION_MARK, '$');
+}
+
 function holdsSubstitution(text: string): boolean {
   return /\$\(|`/.test(text);
 }
@@ -1416,7 +1556,7 @@ function headerIsReadOnly([keyword, name, next, ...rest]: Word[]): boolean {
   return (
     name !== undefined &&
     variableIsInert(name.text) &&
-    (next === undefined || (next.text === 'in' && rest.every(word => valueIsInert(word.text))))
+    (next === undefined || (next.text === 'in' && rest.every(word => valueIsInert(asPassed(word)))))
   );
 }
 
@@ -1540,6 +1680,7 @@ const SED_SIMPLE = new RegExp(
 const SED_TRANSFORM = new RegExp(`^(?:${SED_RANGE})?!?\\s*\\{?\\s*([sy])(.)`);
 
 function sedScriptIsReadOnly(script: string): boolean {
+  if (script.includes(EXPANSION_MARK)) return false;
   return script.split(/[;\n]/).every(command => {
     const text = command.trim();
     if (SED_SIMPLE.test(text)) return true;
@@ -1641,6 +1782,23 @@ function allowsOptions(args: string[], { short, long }: OptionList): boolean {
     if (!isFlag(arg) || arg === '-' || arg === '--') return true;
     return arg.startsWith('--') ? long.has(arg.split('=')[0]!) : short.test(arg);
   });
+}
+
+// GNU and BSD grep only read. ugrep, which some setups install as grep, can
+// filter its input through a command and save its options to a file. A search
+// for such an option (`grep -- "--filter"`, `grep -e "--filter"`) is fine.
+function grepIsReadOnly(args: string[]): boolean {
+  const words = withoutValues(args, new Set(['-e']));
+  // After an option that may take a value, `--` can be that value.
+  const end = words.findIndex(
+    (word, index) =>
+      word === '--' && !/^-(?:-[^=]+|[^-]*[ABCDJKMNOdefgmt])$/.test(words[index - 1] ?? ''),
+  );
+  const options = end === -1 ? words : words.slice(0, end);
+  return (
+    !usesLongOption(options, '--filter', '--pager', '--view', '--save-config', '--config') &&
+    !options.some(word => /^---./.test(word))
+  );
 }
 
 const SORT_OPTIONS: OptionList = {
@@ -1794,6 +1952,8 @@ function awkIsReadOnly(args: string[]): boolean {
       break;
     } else return false;
   }
+  // `awk "$x"` runs a program that is not in the command.
+  if (args[program]?.includes(EXPANSION_MARK)) return false;
   return args.slice(program).every(arg => arg === '-' || !isFlag(arg));
 }
 
@@ -1824,14 +1984,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'grep':
     case 'egrep':
     case 'fgrep':
-      // GNU and BSD grep only read. ugrep, which some setups install under
-      // these names, can filter through a command and save its options.
-      return {
-        readOnly:
-          !usesLongOption(args, '--filter', '--pager', '--view', '--save-config', '--config') &&
-          !args.some(arg => arg.startsWith('---')),
-        signature: verb,
-      };
+      return { readOnly: grepIsReadOnly(args), signature: verb };
     case 'find':
       return { readOnly: !args.some(arg => FIND_WRITE_FLAGS.has(arg)), signature: 'find' };
     case 'sort':
@@ -2029,7 +2182,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
 
 function profileSegment(segment: Segment, options: ShellProfileOptions): VerbProfile {
   const words = [...segment.words];
-  let readOnly = !segment.writes;
+  let readOnly = !segment.writes && !segment.connects;
   if (
     options.flattened &&
     words
@@ -2123,8 +2276,17 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
     verb,
     words.slice(1).map(word => word.text),
   );
-  return { readOnly: readOnly && profile.readOnly, signature: profile.signature };
+  const passed = words
+    .slice(1)
+    .map(word => (PROGRAM_VERBS.has(verb) ? word.passed : asPassed(word)));
+  return {
+    readOnly: readOnly && profile.readOnly && profileVerb(verb, passed).readOnly,
+    signature: profile.signature,
+  };
 }
+
+// Verbs whose program must be readable in the command itself.
+const PROGRAM_VERBS = new Set(['sed', 'awk', 'gawk', 'mawk', 'nawk']);
 
 const FLAG_SENSITIVE_VERBS = new Set([
   'sort',
@@ -2231,9 +2393,7 @@ export function profileShellCommand(
   ) {
     return { readOnly: false, signatures: [] };
   }
-  // Bash removes a backslash-newline before it reads anything else, so `$\`
-  // followed by a newline and `(` is a substitution. Do the same first.
-  const parsed = splitSegments(tokenize(command.replace(/\\\r?\n/g, '')));
+  const parsed = splitSegments(tokenize(joinContinuedLines(command)));
   let readOnly = !parsed.substitution && parsed.segments.length > 0;
   const signatures = new Set<string>();
   for (const segment of parsed.segments) {
@@ -2270,11 +2430,81 @@ interface Heredoc {
 }
 
 const MAX_SUBSTITUTION_DEPTH = 8;
+const PLAIN_HEREDOC_DELIMITER = /^[ \t]*(?:'[^'\n]*'|"[^"\\$`\n]*"|\\?[\w.+-]+)$/;
 const HEREDOC_OPERATOR = /<<(-?)[ \t]*(?:(['"])(.*?)\2|(\\?)([^\s;&|<>()'"]+))/y;
+
+function heredocFrom(operator: RegExpExecArray): Heredoc {
+  return {
+    delimiter: operator[3] ?? operator[5] ?? '',
+    stripTabs: operator[1] === '-',
+    expands: operator[4] === '',
+  };
+}
 
 function indexOrEnd(text: string, needle: string, from: number): number {
   const index = text.indexOf(needle, from);
   return index === -1 ? text.length : index;
+}
+
+// Bash drops a backslash-newline before it reads anything else, so `$\`
+// followed by a newline and `(` is a substitution. It does not in a comment, in
+// single quotes or in a heredoc with a quoted delimiter: the backslash stays
+// there, and the next line is a line of its own.
+function joinContinuedLines(command: string): string {
+  if (!command.includes('\\\n')) return command;
+  const heredocs: Heredoc[] = [];
+  let joined = '';
+  let inQuotes = false;
+  let i = 0;
+
+  function copyTo(end: number): void {
+    joined += command.slice(i, end);
+    i = Math.min(end, command.length);
+  }
+
+  function copyHeredocs(): void {
+    for (const { delimiter, stripTabs, expands } of heredocs) {
+      while (i < command.length) {
+        let line = '';
+        for (;;) {
+          const end = indexOrEnd(command, '\n', i);
+          line += command.slice(i, end);
+          i = Math.min(end + 1, command.length);
+          if (!expands || i >= command.length || !/(?:^|[^\\])(?:\\\\)*\\$/.test(line)) break;
+          line = line.slice(0, -1);
+        }
+        joined += `${line}\n`;
+        if ((stripTabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
+      }
+    }
+    heredocs.length = 0;
+  }
+
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (command.startsWith('\\\n', i)) i += 2;
+    else if (ch === '\\') copyTo(i + 2);
+    else if (ch === '"') {
+      inQuotes = !inQuotes;
+      copyTo(i + 1);
+    } else if (inQuotes) copyTo(i + 1);
+    else if (ch === "'") copyTo(indexOrEnd(command, "'", i + 1) + 1);
+    else if (command.startsWith("$'", i)) copyTo(ansiQuoteEnd(command, i + 2) + 1);
+    else if (command.startsWith('$$', i)) copyTo(i + 2);
+    else if (ch === '#' && /[\s;&|()]/.test(joined.at(-1) ?? ' ')) {
+      copyTo(indexOrEnd(command, '\n', i));
+    } else if (command.startsWith('<<<', i)) copyTo(i + 3);
+    else if (command.startsWith('<<', i)) {
+      HEREDOC_OPERATOR.lastIndex = i;
+      const operator = HEREDOC_OPERATOR.exec(command);
+      if (operator) heredocs.push(heredocFrom(operator));
+      copyTo(i + (operator?.[0].length ?? 2));
+    } else {
+      copyTo(i + 1);
+      if (ch === '\n') copyHeredocs();
+    }
+  }
+  return joined;
 }
 
 /**
@@ -2327,6 +2557,8 @@ function scanShell(
     else if (text.startsWith('$(', i)) i = pastSubstitution(i + 2, ')');
     else if (close === '"') i++;
     else if (text.startsWith('<(', i) || text.startsWith('>(', i)) i = pastSubstitution(i + 2, ')');
+    else if (text.startsWith("$'", i)) i = ansiQuoteEnd(text, i + 2) + 1;
+    else if (text.startsWith('$$', i)) i += 2;
     else if (ch === "'") i = indexOrEnd(text, "'", i + 1) + 1;
     else if (ch === '"') i = scanShell(text, i + 1, '"', found, depth + 1) + 1;
     else if (ch === '(') i = scanShell(text, i + 1, ')', found, depth + 1) + 1;
@@ -2335,13 +2567,7 @@ function scanShell(
     else if (text.startsWith('<<', i)) {
       HEREDOC_OPERATOR.lastIndex = i;
       const operator = HEREDOC_OPERATOR.exec(text);
-      if (operator) {
-        heredocs.push({
-          delimiter: operator[3] ?? operator[5] ?? '',
-          stripTabs: operator[1] === '-',
-          expands: operator[4] === '',
-        });
-      }
+      if (operator) heredocs.push(heredocFrom(operator));
       i += operator?.[0].length ?? 2;
     } else {
       i++;
@@ -2362,7 +2588,7 @@ const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
  */
 export function shellCommandSegments(command: string, depth = 0): ShellCommandSegment[] {
   if (command.length > MAX_COMMAND_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return [];
-  const source = command.replace(/\\\r?\n/g, '').replace(/[\uE000\uE001]/g, '');
+  const source = joinContinuedLines(command).replace(/[\uE000-\uE002]/g, '');
   const nested: ShellCommandSegment[][] = [];
   let outer = '';
   let copied = 0;
