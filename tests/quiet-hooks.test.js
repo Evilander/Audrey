@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
 import { guardCautionsEnabled, resolvePacketMode } from '../dist/src/autopilot.js';
+import { buildDoctorReport, MCP_INSTRUCTIONS } from '../dist/mcp-server/index.js';
 import { stripReservedTrustKeys } from '../dist/src/trust.js';
 import { wordPipeline } from './setup/word-embeddings.js';
 
@@ -187,6 +188,53 @@ describe('memory packets by default', () => {
       'relevant',
     ]);
     expect([undefined, '', 'on', 'yes'].map(mode)).toEqual(['off', 'off', 'off', 'off']);
+  });
+});
+
+describe('what is said about the settings', () => {
+  const contextCheck = env =>
+    buildDoctorReport({
+      dataDir: join(directory, 'missing-data'),
+      claudeJsonPath: join(directory, 'missing-claude.json'),
+      projectDir: project,
+      env: {
+        CODEX_HOME: join(directory, 'codex'),
+        CLAUDE_CONFIG_DIR: join(directory, 'claude'),
+        ...env,
+      },
+    }).checks.find(check => check.name === 'hook-context');
+
+  it('doctor names both, and how to turn them on', () => {
+    const quiet = contextCheck({});
+    expect(quiet).toMatchObject({ ok: true, severity: 'info' });
+    expect(quiet.message).toMatch(/^memory packets off, Guard cautions off\b/);
+    expect(quiet.hint).toContain('AUDREY_PACKET_MODE=relevant');
+    expect(quiet.hint).toContain('AUDREY_GUARD_CAUTIONS=on');
+
+    const speaking = contextCheck({ AUDREY_PACKET_MODE: 'Always', AUDREY_GUARD_CAUTIONS: '1' });
+    expect(speaking).toMatchObject({ ok: true, severity: 'info' });
+    expect(speaking.message).toMatch(/^memory packets always, Guard cautions on\b/);
+    expect(speaking.hint).toBeUndefined();
+  });
+
+  it('doctor warns about a packet mode that does not exist', () => {
+    const mistyped = contextCheck({ AUDREY_PACKET_MODE: 'on' });
+    expect(mistyped).toMatchObject({ ok: false, severity: 'warning' });
+    expect(mistyped.message).toContain('AUDREY_PACKET_MODE=on');
+    expect(mistyped.message).toContain('memory packets off');
+    expect(mistyped.hint).toContain('off, relevant or always');
+    expect(contextCheck({ AUDREY_PACKET_MODE: ' ' }).ok).toBe(true);
+    expect(contextCheck({ AUDREY_PACKET_MODE: 'off' }).ok).toBe(true);
+  });
+
+  it('connected agents are asked to look for memory themselves', () => {
+    const sentences = MCP_INSTRUCTIONS.split(/(?<=\.)\s+/);
+    const recall = sentences.find(sentence => sentence.includes('memory_recall'));
+    expect(recall).toContain('memory_capsule');
+    // Not only without hooks: by default the hooks stay silent.
+    expect(recall).not.toMatch(/hooks/i);
+    expect(recall).toContain('unless an <audrey-memory> packet');
+    expect(MCP_INSTRUCTIONS).not.toMatch(/inject/i);
   });
 });
 
