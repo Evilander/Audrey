@@ -280,6 +280,8 @@ export async function buildPreflight(
     ...(options.actionSignatures ? { actionSignatures: options.actionSignatures } : {}),
     recall: { scope, agent },
     projectNamespace: options.projectNamespace,
+    // The decision below reads these. Relevant facts must not take their budget.
+    prioritySections: ['must_follow', 'risks', 'contradictions', 'procedures'],
   });
 
   const warnings: PreflightWarning[] = [];

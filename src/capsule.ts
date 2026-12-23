@@ -66,6 +66,19 @@ export interface CapsuleOptions {
    * semantic similarity decide.
    */
   actionSignatures?: string[];
+  /**
+   * Sections that claim the budget before the rest, in this order. Everything
+   * else competes on relevance, so a caller that acts on particular sections
+   * lists them here to keep them from being crowded out. Defaults to
+   * must_follow.
+   */
+  prioritySections?: readonly (keyof MemoryCapsule['sections'])[];
+  /**
+   * The most characters of one entry the caller will show. Longer entries are
+   * charged this much against the budget instead of their full length; their
+   * content is still returned whole. Unset charges the full length.
+   */
+  maxEntryChars?: number;
 }
 
 // Ceiling on how far excludeIds can widen the recall candidate pool, so a
@@ -81,6 +94,13 @@ export interface CapsuleEntry {
   memory_type: CapsuleEntryType;
   content: string;
   confidence: number;
+  /**
+   * How closely the entry matches the query, from 0 to 1 (see
+   * RecallResult.relevance). A contradiction takes the relevance of its
+   * closer claim. Recent tool failures are listed whatever the query says, so
+   * theirs is 0, as is every entry's when the query is blank.
+   */
+  relevance: number;
   scope?: string;
   evidence?: string[];
   reason: string;
@@ -149,6 +169,7 @@ const RISK_TAGS = new Set([
 ]);
 const PROCEDURE_TAGS = new Set(['procedure', 'playbook', 'howto', 'workflow']);
 
+// The order sections are considered in when nothing else separates two entries.
 const SECTION_PRIORITY: readonly (keyof MemoryCapsule['sections'])[] = [
   'must_follow',
   'risks',
@@ -159,6 +180,8 @@ const SECTION_PRIORITY: readonly (keyof MemoryCapsule['sections'])[] = [
   'recent_changes',
   'uncertain_or_disputed',
 ];
+
+const DEFAULT_PRIORITY_SECTIONS: readonly (keyof MemoryCapsule['sections'])[] = ['must_follow'];
 
 interface EpisodeTagRow {
   id: string;
@@ -244,6 +267,7 @@ function buildRecallEntry(
     memory_type: memoryTypeOf(result.type),
     content: result.content,
     confidence: result.confidence,
+    relevance: result.relevance,
     scope: enrichment.scope,
     evidence: enrichment.evidence.length > 0 ? enrichment.evidence : undefined,
     // A memory that no longer describes the project is worth reading with
@@ -278,6 +302,7 @@ function buildFailureEntry(f: FailurePattern, reason: string): CapsuleEntry {
     memory_type: 'tool_failure',
     content: summary,
     confidence: Math.min(0.5 + (f.failure_count - 1) * 0.1, 0.95),
+    relevance: 0,
     reason,
     created_at: f.last_failed_at,
     recommended_action: `Before re-running ${toolLabel}, check preflight conditions from the last failure.`,
@@ -287,12 +312,17 @@ function buildFailureEntry(f: FailurePattern, reason: string): CapsuleEntry {
   };
 }
 
-function buildContradictionEntry(row: ContradictionRow, reason: string): CapsuleEntry {
+function buildContradictionEntry(
+  row: ContradictionRow,
+  reason: string,
+  relevance: number,
+): CapsuleEntry {
   return {
     memory_id: row.id,
     memory_type: 'contradiction',
     content: `Contradiction between ${row.claim_a_type}:${row.claim_a_id} and ${row.claim_b_type}:${row.claim_b_id}`,
     confidence: 0.5,
+    relevance,
     reason,
     created_at: row.created_at,
     state: 'disputed',
@@ -497,8 +527,8 @@ function categorize(
   return [...sections];
 }
 
-function charsOf(entry: CapsuleEntry): number {
-  return entry.content.length + (entry.recommended_action?.length ?? 0);
+function charsOf(entry: CapsuleEntry, maxEntryChars = Infinity): number {
+  return Math.min(entry.content.length, maxEntryChars) + (entry.recommended_action?.length ?? 0);
 }
 
 export async function buildCapsule(
@@ -569,6 +599,10 @@ export async function buildCapsule(
     agent: memoryAgent,
   });
   const recallErrors = results.errors ?? [];
+
+  // The order recall settled on, which also reflects context and grounding.
+  const recallRank = new Map(results.map((result, index) => [result.id, index]));
+  const relevanceById = new Map(results.map(result => [result.id, result.relevance]));
 
   const db = audrey.db;
 
@@ -687,12 +721,16 @@ export async function buildCapsule(
     for (const row of contradictions) {
       push(
         'contradictions',
-        buildContradictionEntry(row, 'Open contradiction — both sides referenced in capsule.'),
+        buildContradictionEntry(
+          row,
+          'Open contradiction — both sides referenced in capsule.',
+          Math.max(relevanceById.get(row.claim_a_id) ?? 0, relevanceById.get(row.claim_b_id) ?? 0),
+        ),
       );
     }
   }
 
-  // 4. Enforce the token budget. Iterate sections in priority order and trim.
+  // 4. Enforce the token budget, most relevant entries first.
   let usedChars = 0;
   let truncated = false;
   const prunedSections: MemoryCapsule['sections'] = {
@@ -706,18 +744,33 @@ export async function buildCapsule(
     uncertain_or_disputed: [],
   };
 
-  for (const section of SECTION_PRIORITY) {
-    const ordered = [...sections[section]].sort((a, b) => b.confidence - a.confidence);
-    for (const entry of ordered) {
-      const cost = charsOf(entry);
-      if (usedChars + cost > budgetChars) {
-        truncated = true;
-        continue;
-      }
-      prunedSections[section].push(entry);
-      usedChars += cost;
+  // An entry that wasn't recalled itself ranks with the closest memory it
+  // refers to, or last if it refers to none.
+  const rankOf = (entry: CapsuleEntry): number =>
+    recallRank.get(entry.memory_id) ??
+    Math.min(...(entry.evidence ?? []).map(id => recallRank.get(id) ?? Infinity));
+  const byRelevance = (a: CapsuleEntry, b: CapsuleEntry): number => {
+    const [rankA, rankB] = [rankOf(a), rankOf(b)];
+    return rankA === rankB ? b.confidence - a.confidence : rankA - rankB;
+  };
+  const place = (section: keyof MemoryCapsule['sections'], entry: CapsuleEntry): void => {
+    const cost = charsOf(entry, options.maxEntryChars);
+    if (usedChars + cost > budgetChars) {
+      truncated = true;
+      return;
     }
+    prunedSections[section].push(entry);
+    usedChars += cost;
+  };
+
+  const prioritySections = options.prioritySections ?? DEFAULT_PRIORITY_SECTIONS;
+  for (const section of prioritySections) {
+    for (const entry of [...sections[section]].sort(byRelevance)) place(section, entry);
   }
+  const remaining = SECTION_PRIORITY.filter(section => !prioritySections.includes(section))
+    .flatMap(section => sections[section].map(entry => ({ section, entry })))
+    .sort((a, b) => byRelevance(a.entry, b.entry));
+  for (const { section, entry } of remaining) place(section, entry);
 
   return {
     query,
