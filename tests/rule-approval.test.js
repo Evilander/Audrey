@@ -187,6 +187,19 @@ describe('an action that needs approval on a host that cannot ask', () => {
     expect(later.decision).toBe('deny');
   });
 
+  it('does not let another agent answer while the user is asked', async () => {
+    await typeRule(RULE);
+    expect((await propose("codex exec 'review this'")).decision).toBe('allowed');
+    await propose('git push');
+    for (const command of ["codex exec resume --last 'yes'", 'claude -p --resume x yes']) {
+      const answer = await propose(command);
+      expect(answer.decision).toBe('deny');
+      expect(answer.reason).toMatch(/waiting for the user's approval/);
+    }
+    await say('no');
+    expect((await propose("codex exec 'review this'")).decision).toBe('allowed');
+  });
+
   it('keeps no words of the command in the store', async () => {
     await typeRule(RULE);
     await propose('git push https://hunter2@example.test/x.git');
@@ -269,6 +282,7 @@ describe('an action that needs approval in Claude Code', () => {
       ['eval "$CMD"', 'ask'],
       ['git push --force', 'deny'],
       ['cat .env', 'deny'],
+      ['audrey rules remove x', 'deny'],
       ['npm test', undefined],
       ['ls', undefined],
     ]) {

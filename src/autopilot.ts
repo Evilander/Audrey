@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { Audrey } from './audrey.js';
 import {
   buildUserRulesCapsule,
@@ -15,6 +16,7 @@ import { ruleStopsLook } from './preflight.js';
 import { projectNamespace, checkoutRoot } from './project.js';
 import { promptWasScheduled, readPromptTurn, type PromptTurn } from './prompt-turn.js';
 import { redact } from './redact.js';
+import { meddlesWithAudrey } from './self-protection.js';
 import { profileShellCommand } from './shell-command.js';
 import {
   STATED_IN_CONTEXT_KEY,
@@ -301,6 +303,13 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
       signatures: profile.signatures,
     };
   }
+  // A command given as a list of words, as some hosts and MCP servers do.
+  const commandWords = Array.isArray(input.command)
+    ? input.command
+        .filter((word): word is string => typeof word === 'string')
+        .map(word => `'${word.replaceAll("'", "'\\''")}'`)
+        .join(' ')
+    : undefined;
   const description = text(input.description);
   const contentFields = ['content', 'new_string', 'old_string', 'patch', 'source'].flatMap(key => {
     const value = text(input[key]);
@@ -353,6 +362,7 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
   );
   return {
     action,
+    ...(commandWords ? { shellCommand: commandWords } : {}),
     files,
     rawActionHash,
     readOnly: READING_TOOLS.has(tool.toLowerCase()),
@@ -1358,6 +1368,48 @@ function updateReceiptCorrelation(
     );
 }
 
+/** Every string in a tool's arguments, for a tool that names them as it likes. */
+function argumentStrings(value: unknown): string[] {
+  if (typeof value === 'string') return value.length <= 1000 ? [value] : [];
+  if (!value || typeof value !== 'object') return [];
+  return Object.values(value).flatMap(argumentStrings);
+}
+
+/** Denies an action that would change Audrey itself, and notes that it was tried. */
+function protectAudrey(
+  audrey: Audrey,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+  action: RuleAction,
+): AutopilotHookResult | undefined {
+  const { tool = 'unknown', cwd } = action;
+  const reason = meddlesWithAudrey(action, {
+    dataDir: resolve(audrey.dataDir),
+    ...(tool.toLowerCase().startsWith('mcp__')
+      ? { arguments: argumentStrings(toolInput(payload)) }
+      : {}),
+    ruleIds: () =>
+      (
+        audrey.db
+          .prepare(`SELECT id FROM episodes WHERE tags LIKE '%"must-follow"%'`)
+          .all() as Array<{ id: string }>
+      ).map(row => row.id),
+    approvalPending: approvalRequests(audrey, payload, options).length > 0,
+  });
+  if (reason === undefined) return undefined;
+  audrey.observeTool({
+    event: 'PreToolUse',
+    tool,
+    sessionId: sessionId(payload),
+    input: toolInput(payload),
+    outcome: 'blocked',
+    cwd,
+    files: action.files,
+    metadata: { autopilot: true, autopilot_host: options.host, protects_audrey: true },
+  });
+  return { event: 'PreToolUse', output: permission('deny', reason) };
+}
+
 async function guardBeforeHook(
   audrey: Audrey,
   payload: JsonRecord,
@@ -1383,6 +1435,9 @@ async function guardBeforeHook(
     // process is most of its wall-clock time.
     const scope = { projectNamespace: namespace, agent: audrey.agent, shared };
     if (!ruleStopsLook(audrey, ruleAction, scope)) return { event: 'PreToolUse', output: {} };
+  } else {
+    const denied = protectAudrey(audrey, payload, options, ruleAction);
+    if (denied) return denied;
   }
   const controller = new MemoryController(audrey);
   const retryAcknowledged = hasRetryIntent(audrey, payload, options);
