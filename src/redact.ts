@@ -99,26 +99,46 @@ const ASSIGNED = String.raw`(?=(?:\\?["'])?[^\s"'&]{4}|"[^"\n]{4}|'[^'\n]{4}|\\"
 // a crafted line would take exponential time.
 const SAME_COMMAND = String.raw`(?:[^\n|;&\\"']|\\[\s\S]|&(?=>)|(?<=[^\s&])&(?=[^\s&>])|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|"(?!(?:[^"\\\n]|\\.)*")|'(?![^'\n]*')){0,500}?`;
 
-// What can come right before the program a command runs. Anywhere else its name
-// is an argument, such as the container in `docker run --name mongo -p 8081`.
-const BEFORE_PROGRAM = [
-  // The start of a line or command, an opening quote, a prompt, a list item.
-  String.raw`(?:^|[\n|;&({])\s*(?:exec\s+)?`,
-  String.raw`["'\x60]`,
-  String.raw`(?:[.:$#%>*-]\s+|\bcommand=)`,
-  // An assignment, or a word that runs or introduces the command after it.
-  String.raw`(?:^|\s)\w+=\S*\s+`,
-  String.raw`\b(?:sudo|doas|env|time|nohup|nice|xargs|command|watch|if|then|else|do|while|until)\s+(?:-\S+\s+(?:\w\S*\s+)?){0,6}`,
-  String.raw`\b(?:with|via|using|use|is|was|by|ran|running|try|and|or|(?<!\b(?:docker|podman|compose|kubectl|services|npm|pnpm|yarn)\s)run)\s+`,
-  // The container, image or host that runs it. The word after an option that
-  // takes a value is that value, and the container is still to come.
-  String.raw`\b(?:exec|run|ssh)\s(?:[^\n|;&]{0,200}\s)?(?<!\s(?:-[a-z]*[cehnuvw]|--(?!rm|tty|init|interactive)[a-z-]+)\s+)[^\s-]\S*\s+`,
+// Options with a value, and the ones in front of them that have none. Only a
+// value that starts with "-" could be read both ways, and none may.
+const CONTAINER_VALUE = String.raw`(?:-[a-zA-Z]*[ehlmnpuvw]|--(?:name|hostname|network|net|network-alias|link|volume|volumes-from|mount|env|env-file|label|user|workdir|publish|namespace|container|context|platform|restart|memory|cpus|add-host|ip|index))`;
+const CONTAINER_OPTIONS = String.raw`(?:${CONTAINER_VALUE}\s+[^\s-]\S*\s+|-\S+\s+){0,30}`;
+const CONTAINER_COMMAND = String.raw`\b(?:docker|podman|nerdctl|kubectl|oc|(?:docker|podman)-compose)(?:\.exe)?\s(?:[^\n|;&"']{0,100}\s)?`;
+const SSH_OPTIONS = String.raw`(?:-[46AaCfGgKkMNnqsTtVvXxYy]+\s+|-[BbcDEeFIiJLlmOoPpQRSWw](?:\S+|\s+[^\s-]\S*)\s+){0,30}`;
+// The start of a command, where its program is named.
+const COMMAND_START = String.raw`(?:^|[\n|;&("'\x60]|[$#%>]\s)\s*(?:sudo\s+|xargs\s+)?(?:[\w.~-]*\/)*`;
+// The name is run after all: the word before it says so, or the options after
+// it are a client's. A line of prose can start with "find" too.
+const RUNS_AFTER_ALL = String.raw`(?<!\b(?:and|by|exec|is|or|ran|run|running|then|try|use|using|via|was|with)\s+)(?!\S+\s+-(?:[uhDP]|-user|-host|-port))`;
+
+// Where the name of a program is an argument instead: the container in
+// `docker run --name mongo -p 8081`. Anywhere else a program is taken to run,
+// since a wrapper this list does not know would otherwise hide a password.
+const NAMES_ARGUMENT = [
+  // The value of an option, or the container, that docker and kubectl take.
+  String.raw`\s--?i?name(?:\s+|=)\S*`,
+  String.raw`${CONTAINER_COMMAND}(?:run|create|exec)\s+${CONTAINER_OPTIONS}${CONTAINER_VALUE}(?:\s+|=)\S*`,
+  String.raw`${CONTAINER_COMMAND}exec\s+${CONTAINER_OPTIONS}`,
+  // The host ssh connects to.
+  String.raw`\bssh\s+${SSH_OPTIONS}`,
+  // An operand of a command that runs no other program.
+  String.raw`${COMMAND_START}(?:find|fd|ls|cp|mv|rm|mkdir|rmdir|touch|chown|chmod|tar|rsync|scp|grep|egrep|rg|ag|which|whereis|man|pgrep|pkill|killall|nmap|du|stat|git)\s(?:(?!-(?:exec|ok)(?:dir)?\s)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
+  // A package, a service or a container that is managed, not run.
+  String.raw`${COMMAND_START}(?:docker|podman|docker-compose|kubectl|systemctl|service|brew|apt|apt-get|yum|dnf|apk|pacman|choco|winget|npm|pnpm|yarn|pip3?|uv|gem|helm)\s+(?:(?!(?:run|exec)\s)[^\s|;&"'\x60()]+\s+){0,8}(?:install|i|add|remove|rm|uninstall|upgrade|update|start|stop|restart|reload|status|enable|disable|up|down|logs|pull|push|build|inspect|describe|get|delete|scale|rollout|info|search)\s[^\n|;&"'\x60()]{0,200}${RUNS_AFTER_ALL}`,
 ].join('|');
 
-/** A program being run, by any path, up to the space before its arguments. */
-function program(names: string): string {
-  return String.raw`\b(?=(?:${names})(?:\.exe)?\s)(?<=(?:${BEFORE_PROGRAM})(?:[\w.~-]*\/)*)(?:${names})(?:\.exe)?(?=\s)`;
+/**
+ * A program and the arguments up to one of its options. The program can be
+ * quoted with its path, and the path can be a Windows one. The arguments can be
+ * an array too, as in ['mysql', '-uroot', '-psecret'].
+ */
+function programOption(names: string, option: string): string {
+  const name = String.raw`(?:${names})(?:\.(?:exe|cmd|bat))?`;
+  return String.raw`(?:(?<![\w.@-])|(?<=\\[nrt]))(?=${name}\\?["'\x60]?[\s,])(?<!${NAMES_ARGUMENT})${name}(?=\W)${SAME_COMMAND}(?<=[\s"'])${option}`;
 }
+
+// What stands between an option and its value.
+const OPTION_GAP = String.raw`(?:\s+|\\?["'],\s*)`;
 
 // A name whose assigned value is a credential. "password" needs no boundary
 // before it: PGPASSWORD is one word. A quoted name, as in a config literal or
@@ -557,7 +577,7 @@ const RULES: RedactionRule[] = [
   {
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`((?:\bsshpass\s+-p\s*|(?:${program('redis-cli')}${SAME_COMMAND}\s-a|\b(?:docker|podman)\s+login\b${SAME_COMMAND}\s-p|${program('mongo(?:sh|dump|restore|export|import|stat|top|files)?')}${SAME_COMMAND}\s-p)\s+))${ARGUMENT}`,
+      String.raw`((?:\bsshpass(?:\.exe)?(?:[\s"',]+-(?:v|P\s*\S+)){0,4}[\s"',]+-p(?:${OPTION_GAP})?|(?:${programOption('redis-cli', '-a')}|\b(?:docker|podman)(?:\.exe)?\\?["']?(?:\s+-[\w-]+(?:[ =][^\s-]\S*)?){0,4}\s+login\b${SAME_COMMAND}\s-p|${programOption('mongo(?:sh|dump|restore|export|import|stat|top|files)?', '-p')})${OPTION_GAP}(?!--[a-z])))${ARGUMENT}`,
       'g',
     ),
     replacement: redactProgramArgument,
@@ -566,18 +586,16 @@ const RULES: RedactionRule[] = [
     // MySQL clients take the password attached: -pSECRET. A bare -p prompts.
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`(${program(String.raw`mysql\w*|mariadb(?:-\w+)?`)}${SAME_COMMAND}\s-p)${ARGUMENT}`,
+      String.raw`(${programOption(String.raw`mysql\w*|mariadb(?:-\w+)?`, '-p')})${ARGUMENT}`,
       'g',
     ),
     replacement: redactProgramArgument,
   },
   {
-    // The colon in user:password marks this one, so curl can be anywhere, as
-    // in `docker run curlimages/curl -u`. -u can end a group of short options
-    // that take no value, as in -sSu.
+    // -u can end a group of short options that take no value, as in -sSu.
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`((?<![\w.-])curl(?:\.exe)?(?=\s)${SAME_COMMAND}\s(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU]\s*|--(?:proxy-)?user(?:\s+|=)))(?=(?:\\?["'])?[^\s:]*:)${ARGUMENT}`,
+      String.raw`(${programOption('curl', String.raw`(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU](?:${OPTION_GAP})?|--(?:proxy-)?user(?:${OPTION_GAP}|=))`)})(?=(?:\\?["'])?[^\s:]*:)${ARGUMENT}`,
       'g',
     ),
     replacement: (match, prefix, argument) => {

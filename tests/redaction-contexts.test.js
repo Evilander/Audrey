@@ -182,3 +182,95 @@ describe('JSON that is only text', () => {
     '{"next_page_token":"abc","name":"cut off he',
   ])('leaves %s', expectUntouched);
 });
+
+describe('passwords on a command line', () => {
+  it.each([
+    // Whatever runs the program.
+    'timeout 5',
+    'timeout -k 5 10',
+    'timeout --signal=KILL 5s',
+    'winpty',
+    'stdbuf -oL',
+    'ionice -c 3',
+    'strace -f -e trace=network',
+    'nice -n 10',
+    'sudo -u postgres -H',
+    'sudo --user=postgres',
+    'su - postgres -c',
+    'caffeinate -i',
+    'flock /tmp/lock',
+    'chroot /mnt',
+    'a-wrapper-nobody-knows --its option',
+    'if !',
+    'please run',
+    'find it with',
+    'docker exec -u root db',
+    'docker exec -it mysql',
+    'docker run --rm --name db mysql:8',
+    'docker compose exec -T db',
+    'kubectl exec -n prod db-0 --',
+    'ssh -p 2222 deploy@host',
+    'ssh -i key mysql',
+    'find . -name dump.sql -exec',
+    'find . | xargs',
+  ])('are found after %s', wrapper => {
+    expectRedacted(`${wrapper} mysql -uroot -phunter2x app`);
+    expectRedacted(`${wrapper} redis-cli -a hunter2x ping`);
+    expectRedacted(`${wrapper} mongosh -u root -p hunter2x`);
+    expectRedacted(`${wrapper} curl -u bob:hunter2x https://x.example`);
+  });
+
+  it.each([
+    `sh -c 'mysql -uroot -phunter2x app'`,
+    `bash -lc "cd app && mysql -uroot -phunter2x app"`,
+    raw`{\"command\":\"bash -c 'mysql -uroot -phunter2x app'\"}`,
+    raw`{"command":"cd app\nmysql -uroot -phunter2x app"}`,
+    // Paths, on Windows too, and quotes around them.
+    '$MYSQL_HOME/bin/mysql -uroot -phunter2x',
+    '/opt/homebrew/opt/mysql@8.0/bin/mysql -uroot -phunter2x',
+    raw`C:\mysql\bin\mysql -uroot -phunter2x`,
+    raw`C:\mysql\bin\mysql.exe -uroot -phunter2x`,
+    raw`& "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe" -uroot -phunter2x`,
+    raw`{"command":"\"C:\\Program Files\\MySQL\\bin\\mysql.exe\" -uroot -phunter2x"}`,
+    raw`"C:\redis\redis-cli.exe" -a hunter2x ping`,
+    raw`"C:\curl\curl.exe" -u bob:hunter2x https://x.example`,
+    '"docker" login -u bob -p hunter2x',
+    'docker --context prod login -u bob -p hunter2x',
+    'sshpass -v -p hunter2x ssh host',
+    // The arguments as an array, which is how Python reports a failed command.
+    `Command '['mysql', '-uroot', '-phunter2x']' returned non-zero exit status 1.`,
+    'spawn("mongosh", ["-u", "root", "-p", "hunter2x"])',
+    'CMD ["redis-cli", "-a", "hunter2x"]',
+    // The first name is an argument and the second is the program.
+    'docker run --name mysql mysql mysql -uroot -phunter2x',
+    'docker run --entrypoint mysql mysql:8 -uroot -phunter2x',
+    'docker exec -u mysql mysql mysqldump -phunter2x app',
+  ])('are found in %s', expectRedacted);
+
+  it.each([
+    'docker run -d --name mongo -p 8081 mongo:7',
+    'docker run -d --name=mongo -p 8081 mongo:7',
+    'docker run -d --rm -v /srv/mongo -p 8081 mongo:7',
+    'docker run -d -e DB_HOST=mongo -p 8081 app:1',
+    'docker run -d --network mongo -p 8081 app:1',
+    'docker exec mongo mkdir -p data/db',
+    'docker exec -it -u root mongo mkdir -p data/db',
+    'docker compose exec mongo mkdir -p data/db',
+    'docker compose up -d mongo -p storefront',
+    'kubectl exec -n prod mongo -- mkdir -p data/db',
+    'ssh mongo mkdir -p /srv/data',
+    'ssh -t -i ~/.ssh/key mongo mkdir -p /srv/data',
+    'ssh mysql -p2222',
+    'find . -name mysql -print',
+    'find /opt/mysql -path "*/x" -prune',
+    'grep -r redis-cli -a src',
+    'git log --grep mongo -p src/db.ts',
+    'cp -r mongo -p backup',
+    'apt-get install -y mysql -purge',
+    'npm install --save mysql -production',
+    'brew services restart mongo -a all',
+    'mongosh -u root -p --authenticationDatabase admin',
+    'mysql -h db -u root -p app',
+    'mysql_upgrade && mkdir -pv build',
+  ])('are not seen in %s', expectUntouched);
+});
