@@ -72,9 +72,7 @@ async function withStore(use) {
 }
 
 const listRules = () =>
-  withStore(audrey =>
-    JSON.parse(rulesCommand(audrey, ['--json'], { cwd: project, inTerminal: false })),
-  );
+  withStore(audrey => JSON.parse(rulesCommand(audrey, ['--json'], { cwd: project })));
 
 describe('a rule on its way through the hooks', () => {
   it('is enforced from the start when typed in an interactive Claude Code session', async () => {
@@ -127,7 +125,7 @@ describe('a rule on its way through the hooks', () => {
 
     // The user can, in their own terminal.
     const answer = await withStore(audrey =>
-      rulesCommand(audrey, ['confirm', rule.memory_id], { cwd: project, inTerminal: true }),
+      rulesCommand(audrey, ['confirm', rule.memory_id], { cwd: project, ask: () => 'confirm' }),
     );
     expect(answer).toContain('confirmed: From now on, never read secrets.json');
     expect(propose('cat secrets.json', host).permissionDecision).toBe('deny');

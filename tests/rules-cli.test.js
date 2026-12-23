@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { rulesCommand } from '../dist/mcp-server/rules-cli.js';
 import { readStoredDimensions } from '../dist/src/db.js';
@@ -53,8 +53,9 @@ describe('audrey rules', () => {
       context: { cwd: PROJECT, projectNamespace: projectNamespace(PROJECT), ...context },
     });
 
-  const rules = (argv = [], { cwd = PROJECT, inTerminal = true } = {}) =>
-    rulesCommand(audrey, argv, { cwd, inTerminal });
+  /** At a terminal, where the user types what the command asks for. */
+  const rules = (argv = [], { cwd = PROJECT, answer = argv[0] } = {}) =>
+    rulesCommand(audrey, argv, { cwd, ask: () => answer });
   const push = () =>
     audrey.beforeAction('git push origin main', { tool: 'Bash', cwd: PROJECT, strict: true });
 
@@ -167,6 +168,63 @@ describe('audrey rules', () => {
     expect((await push()).decision).toBe('go');
     expect(rules()).toMatch(/no must-follow rules/);
   });
+
+  it('changes nothing until the user has typed what it asks for', async () => {
+    const id = await typeRule('Never push to main.');
+    const waiting = await foundRule('Never publish.', { stated_in: 'a Codex prompt' });
+    const before = rules(['--json']);
+    for (const answer of ['', 'y', 'yes', 'no', 'confirm remove']) {
+      expect(rules(['remove', id], { answer })).toBe('[audrey] nothing changed');
+      expect(rules(['confirm', waiting], { answer })).toBe('[audrey] nothing changed');
+    }
+    // Nobody could be asked.
+    const ask = () => undefined;
+    expect(() => rulesCommand(audrey, ['remove', id], { cwd: PROJECT, ask })).toThrow(
+      /only the user/,
+    );
+    expect(rules(['--json'])).toBe(before);
+
+    const questions = [];
+    const answerTo = question => {
+      questions.push(question);
+      return 'Remove';
+    };
+    rulesCommand(audrey, ['remove', id], { cwd: PROJECT, ask: answerTo });
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toContain('Never push to main.');
+    expect(rules()).not.toContain('Never push to main.');
+  });
+
+  const hasScript = spawnSync('sh', ['-c', 'command -v script']).status === 0;
+  it.skipIf(process.platform === 'win32' || !hasScript)(
+    'asks on a terminal, and only when its input and its output are one',
+    async () => {
+      const id = await typeRule('Never push to main.');
+      const inTerminal = (command, answer) => {
+        writeFileSync(join(PROJECT, 'run.sh'), command);
+        writeFileSync(join(PROJECT, 'answer'), `${answer}\n`);
+        const script =
+          process.platform === 'darwin'
+            ? 'script -q /dev/null sh run.sh'
+            : 'script -qec "sh run.sh" /dev/null';
+        // The input stays open for a while: its end would come before the question.
+        return spawnSync('sh', ['-c', `(cat answer; sleep 1) | ${script}`], {
+          cwd: PROJECT,
+          encoding: 'utf8',
+          env: { ...process.env, AUDREY_DATA_DIR: resolve(TEST_DIR) },
+        }).stdout;
+      };
+      const remove = `'${process.execPath}' '${CLI}' rules remove ${id}`;
+      inTerminal(`${remove} > out.txt 2> err.txt`, 'remove');
+      expect(readFileSync(join(PROJECT, 'err.txt'), 'utf8')).toContain('only the user can remove');
+      expect(readFileSync(join(PROJECT, 'out.txt'), 'utf8')).toBe('');
+      expect(inTerminal(remove, 'no')).toContain('nothing changed');
+      expect(rules()).toContain('Never push to main.');
+      expect(inTerminal(remove, 'remove')).toContain('removed: Never push to main.');
+      expect(rules()).toMatch(/no must-follow rules/);
+    },
+    20_000,
+  );
 
   it('confirms and removes nothing but a rule of this project', async () => {
     const elsewhere = await typeRule('Never publish.', { project: OTHER_PROJECT });

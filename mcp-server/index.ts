@@ -86,7 +86,7 @@ import {
   type HookScope,
   type HostHookApplyResult,
 } from './hooks.js';
-import { rulesCommand } from './rules-cli.js';
+import { askOnTerminal, rulesCommand } from './rules-cli.js';
 import {
   claudeRegistrationAgent,
   codexRegistrationAgent,
@@ -4922,7 +4922,7 @@ async function rulesCli(): Promise<void> {
   try {
     const output = rulesCommand(audrey, process.argv.slice(3), {
       cwd: process.cwd(),
-      inTerminal: process.stdin.isTTY === true && process.stdout.isTTY === true,
+      ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: askOnTerminal } : {}),
     });
     process.stdout.write(`${output}\n`);
   } finally {
