@@ -15,67 +15,16 @@ import { sourceReliability } from './confidence.js';
 import { assertEmbedding } from './embedding.js';
 import { groundingForMemories, describeBrokenGrounding, groundingModifier } from './grounding.js';
 import { requireAgent, resolveMemoryScope, safeJsonParse } from './utils.js';
-import { ftsIdsByType, fuseResults } from './hybrid-recall.js';
-import { scoreEpisodicRow, scoreSemanticRow, scoreProceduralRow } from './recall-scoring.js';
+import { STOPWORDS } from './fts.js';
+import { fuseResults, keywordHitsByType, type KeywordHit } from './hybrid-recall.js';
+import {
+  compareResults,
+  scoreEpisodicRow,
+  scoreSemanticRow,
+  scoreProceduralRow,
+  withRelevance,
+} from './recall-scoring.js';
 import type { ProfileRecorder } from './profile.js';
-
-const STOPWORDS = new Set([
-  'a',
-  'an',
-  'and',
-  'are',
-  'at',
-  'be',
-  'by',
-  'did',
-  'do',
-  'does',
-  'find',
-  'for',
-  'from',
-  'give',
-  'had',
-  'has',
-  'have',
-  'how',
-  'i',
-  'in',
-  'is',
-  'it',
-  'lookup',
-  'me',
-  'my',
-  'now',
-  'of',
-  'on',
-  'or',
-  'our',
-  's',
-  'she',
-  'show',
-  'that',
-  'the',
-  'their',
-  'them',
-  'there',
-  'they',
-  'this',
-  'tell',
-  'to',
-  'was',
-  'we',
-  'were',
-  'what',
-  'when',
-  'where',
-  'which',
-  'who',
-  'why',
-  'with',
-  'would',
-  'you',
-  'your',
-]);
 
 const IDENTIFIER_TERMS = new Set([
   'account',
@@ -206,10 +155,24 @@ function significantTokens(text: string): string[] {
   return tokenize(text).filter(token => !STOPWORDS.has(token));
 }
 
-function lexicalCoverage(query: string, content: string): number {
-  const queryTokens = significantTokens(query);
+type TokenReader = (content: string) => Set<string>;
+
+// Judging duplicates compares the same few memories against each other over and
+// over, and some of them are long.
+function tokenReader(): TokenReader {
+  const seen = new Map<string, Set<string>>();
+  return content => {
+    let tokens = seen.get(content);
+    if (!tokens) {
+      tokens = new Set(significantTokens(content));
+      seen.set(content, tokens);
+    }
+    return tokens;
+  };
+}
+
+function lexicalCoverage(queryTokens: string[], contentTokens: Set<string>): number {
   if (queryTokens.length === 0) return 1;
-  const contentTokens = new Set(significantTokens(content));
   let matched = 0;
   for (const token of queryTokens) {
     if (contentTokens.has(token)) matched++;
@@ -272,27 +235,15 @@ function hasIdentifierAnchor(query: string, content: string): boolean {
   return contextTokens.length === 0 || contextTokens.every(token => contentTokens.has(token));
 }
 
-function adjustedScore(query: string, entry: RecallResult): { score: number; coverage: number } {
-  const coverage = lexicalCoverage(query, entry.content);
-  let score = entry.score;
-
-  if (hasIdentifierIntent(query) && !hasIdentifierValueEvidence(entry.content)) {
-    score *= 0.02;
-  }
-
-  return { score, coverage };
-}
-
-function overlapRatio(contentA: string, contentB: string): number {
-  const tokensA = significantTokens(contentA);
-  const tokensB = significantTokens(contentB);
-  if (tokensA.length === 0 || tokensB.length === 0) return 0;
-  const setB = new Set(tokensB);
+// Counts distinct words. Counting repeats would let a long memory that keeps
+// using a few common words pass for a copy of any short one.
+function overlapRatio(tokensA: Set<string>, tokensB: Set<string>): number {
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
   let matched = 0;
   for (const token of tokensA) {
-    if (setB.has(token)) matched++;
+    if (tokensB.has(token)) matched++;
   }
-  return matched / Math.min(tokensA.length, tokensB.length);
+  return matched / Math.min(tokensA.size, tokensB.size);
 }
 
 function reliabilityForRecallSource(source: string): number {
@@ -302,32 +253,42 @@ function reliabilityForRecallSource(source: string): number {
   return sourceReliability(source);
 }
 
-function shouldSuppressDuplicate(existing: RecallResult, candidate: RecallResult): boolean {
-  const overlap = overlapRatio(existing.content, candidate.content);
-  if (overlap < 0.5) return false;
+// Two memories making the same claim are both relevant to it, so which one to
+// show is a question of trust. This is the one comparison that weighs confidence.
+function claimWeight(entry: RecallResult): number {
+  return entry.score * entry.confidence;
+}
+
+function shouldSuppressDuplicate(
+  existing: RecallResult,
+  candidate: RecallResult,
+  tokensOf: TokenReader,
+): boolean {
   if (existing.type !== candidate.type) return false;
+  const overlap = overlapRatio(tokensOf(existing.content), tokensOf(candidate.content));
+  if (overlap < 0.5) return false;
   const existingReliability = reliabilityForRecallSource(existing.source);
   const candidateReliability = reliabilityForRecallSource(candidate.source);
 
   if (existingReliability === candidateReliability) {
     // The reliability gap below can never fire for two results from the same
     // source class (e.g. two consolidation-derived semantics both at 0.85),
-    // so an equal-reliability duplicate pair falls back to the score, with a
-    // deterministic id tiebreak so ordering never depends on iteration order.
-    // With no reliability signal to lean on, the general 0.5 overlap gate is
-    // too loose here — "low salience episode memory" and "high salience
-    // episode memory" clear it while describing opposite things, so this
-    // branch additionally requires near-identical content before treating
+    // so an equal-reliability duplicate pair falls back to the claim weight,
+    // with a deterministic id tiebreak so ordering never depends on iteration
+    // order. With no reliability signal to lean on, the general 0.5 overlap
+    // gate is too loose here — "low salience episode memory" and "high
+    // salience episode memory" clear it while describing opposite things, so
+    // this branch additionally requires near-identical content before treating
     // the pair as a duplicate at all.
     if (overlap < 0.95) return false;
-    if (existing.score > candidate.score) return true;
-    if (existing.score < candidate.score) return false;
+    if (claimWeight(existing) > claimWeight(candidate)) return true;
+    if (claimWeight(existing) < claimWeight(candidate)) return false;
     return existing.id < candidate.id;
   }
 
   if (existingReliability < candidateReliability) return false;
   if (existingReliability - candidateReliability < 0.2) return false;
-  return existing.score >= candidate.score * 0.95;
+  return claimWeight(existing) >= claimWeight(candidate) * 0.95;
 }
 
 function applyResultGuards(
@@ -337,37 +298,36 @@ function applyResultGuards(
   retrieval: NonNullable<RecallOptions['retrieval']>,
 ): RecallResult[] {
   const identifierIntent = hasIdentifierIntent(query);
-  const rescored = results
-    .map(entry => {
-      const { score, coverage } = adjustedScore(query, entry);
-      return { ...entry, score, lexicalCoverage: coverage };
-    })
+  const queryTokens = significantTokens(query);
+  const tokensOf = tokenReader();
+  const coverageOf = (entry: RecallResult): number =>
+    lexicalCoverage(queryTokens, tokensOf(entry.content));
+  const eligible = results
     .filter(
       entry =>
         !identifierIntent ||
         (hasIdentifierValueEvidence(entry.content) &&
           (retrieval === 'keyword'
-            ? entry.lexicalCoverage === 1
+            ? coverageOf(entry) === 1
             : hasIdentifierAnchor(query, entry.content))),
     )
-    // Tie-break on id, not just score: shouldSuppressDuplicate's own id
-    // tiebreak only produces a deterministic winner if the smaller-id member
-    // of an exact-score tie is guaranteed to be processed (and accepted)
-    // first. Without this, which one wins would depend on whatever order
-    // fuseResults happened to emit them in, and a duplicate could survive
-    // simply by landing on the "processed first" side of an arbitrary order.
-    .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort(compareResults);
 
   const accepted: RecallResult[] = [];
-  for (const candidate of rescored) {
-    if (accepted.some(existing => shouldSuppressDuplicate(existing, candidate))) {
+  for (const candidate of eligible) {
+    if (accepted.some(existing => shouldSuppressDuplicate(existing, candidate, tokensOf))) {
       continue;
     }
-    accepted.push(candidate);
+    // Relevance decides the order, so the better-supported copy of a claim can
+    // arrive second. It then takes the place of the weaker one.
+    const kept = accepted.filter(
+      existing => !shouldSuppressDuplicate(candidate, existing, tokensOf),
+    );
+    accepted.splice(0, accepted.length, ...kept, candidate);
     if (accepted.length >= limit) break;
   }
 
-  return accepted;
+  return accepted.map(entry => ({ ...entry, lexicalCoverage: coverageOf(entry) }));
 }
 
 function stateClause(alias: 's' | 'p', includeDormant: boolean): string {
@@ -796,32 +756,36 @@ export async function* recallStream(
     vectorResults = runVectorPass(queryBuffer, vectorCounts, vectorCandidateK);
   }
 
-  let ftsIds = new Map<MemoryType, string[]>();
+  let keywordHits = new Map<MemoryType, KeywordHit[]>();
   let ftsLookupSucceeded = false;
   if (retrieval !== 'vector') {
     const candidateK = initialCandidateK(limit, Boolean(hasFilters));
-    const ftsQuery = hasIdentifierIntent(query) ? significantTokens(query).join(' ') : query;
     try {
-      ftsIds = profile
+      keywordHits = profile
         ? profile.measureSync('recall.fts_lookup', () =>
-            ftsIdsByType(db, ftsQuery, searchTypes, candidateK, agentFilter, includeDormant),
+            keywordHitsByType(db, query, searchTypes, candidateK, agentFilter, includeDormant),
           )
-        : ftsIdsByType(db, ftsQuery, searchTypes, candidateK, agentFilter, includeDormant);
+        : keywordHitsByType(db, query, searchTypes, candidateK, agentFilter, includeDormant);
       ftsLookupSucceeded = true;
     } catch (err) {
       recordPartialFailure(options, 'fts', 'recall.fts_lookup', err);
     }
   }
 
-  const fuseAndGuard = (candidates: RecallResult[]): RecallResult[] => {
+  const fuseAndGuard = (vectorCandidates: RecallResult[]): RecallResult[] => {
+    // A blank query still embeds to some vector. The distance to it means nothing.
+    const candidates = query.trim()
+      ? vectorCandidates
+      : vectorCandidates.map(entry => withRelevance(entry, 0));
     let resultsToGuard = candidates;
     if (retrieval !== 'vector') {
       if (ftsLookupSucceeded) {
         const fuse = (): RecallResult[] =>
           fuseResults(db, {
             vectorResults: candidates,
-            ftsIds,
+            keywordHits,
             mode: retrieval,
+            queryBuffer,
             includePrivate,
             includeDormant,
             minConfidence,
@@ -943,7 +907,7 @@ function annotateGrounding(db: Database, results: RecallResults): void {
       demoted = true;
     }
     if (demoted) {
-      results.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      results.sort(compareResults);
     }
   } catch {
     // Annotation only. An unreadable anchors table leaves recall intact.

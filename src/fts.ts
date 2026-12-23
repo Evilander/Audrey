@@ -5,9 +5,76 @@
 
 import Database from './sqlite.js';
 
+/** Words that say how a question is asked rather than what it is about. */
+export const STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'at',
+  'be',
+  'by',
+  'did',
+  'do',
+  'does',
+  'find',
+  'for',
+  'from',
+  'give',
+  'had',
+  'has',
+  'have',
+  'how',
+  'i',
+  'in',
+  'is',
+  'it',
+  'lookup',
+  'me',
+  'my',
+  'now',
+  'of',
+  'on',
+  'or',
+  'our',
+  's',
+  'she',
+  'show',
+  'that',
+  'the',
+  'their',
+  'them',
+  'there',
+  'they',
+  'this',
+  'tell',
+  'to',
+  'was',
+  'we',
+  'were',
+  'what',
+  'when',
+  'where',
+  'which',
+  'who',
+  'why',
+  'with',
+  'would',
+  'you',
+  'your',
+]);
+
+// One long prompt must not turn into hundreds of index scans. The words past
+// this point add almost nothing to the ranking.
+const MAX_QUERY_TERMS = 64;
+
+// How many rare words a query is assumed to carry at least; see fullMatchRank.
+const MIN_RARE_TERMS = 3;
+
+export type FTSTable = 'fts_episodes' | 'fts_semantics' | 'fts_procedures';
+
 export interface FTSMatch {
   id: string;
-  content: string;
   agent: string;
   rank: number;
 }
@@ -78,7 +145,7 @@ export function searchFTSEpisodes(
   return db
     .prepare(
       `
-    SELECT f.id, f.content, e.agent, bm25(fts_episodes) AS rank
+    SELECT f.id, e.agent, bm25(fts_episodes) AS rank
     FROM fts_episodes f
     JOIN episodes e ON e.id = f.id
     WHERE fts_episodes MATCH ?
@@ -103,7 +170,7 @@ export function searchFTSSemantics(
   return db
     .prepare(
       `
-    SELECT f.id, f.content, s.agent, bm25(fts_semantics) AS rank
+    SELECT f.id, s.agent, bm25(fts_semantics) AS rank
     FROM fts_semantics f
     JOIN semantics s ON s.id = f.id
     WHERE fts_semantics MATCH ?
@@ -128,7 +195,7 @@ export function searchFTSProcedures(
   return db
     .prepare(
       `
-    SELECT f.id, f.content, p.agent, bm25(fts_procedures) AS rank
+    SELECT f.id, p.agent, bm25(fts_procedures) AS rank
     FROM fts_procedures f
     JOIN procedures p ON p.id = f.id
     WHERE fts_procedures MATCH ?
@@ -165,14 +232,47 @@ export function backfillFTS(db: Database): void {
 }
 
 /**
- * Sanitize FTS5 query — escape special characters.
+ * The distinct words of a query worth searching for. Only letters, digits and
+ * underscores survive, so nothing in a query can reach FTS5 as syntax.
  */
-export function sanitizeFTSQuery(query: string): string {
-  return query
-    .replace(/[^\p{L}\p{N}_]+/gu, ' ')
-    .replace(/\bAND\b|\bOR\b|\bNOT\b|\bNEAR\b/gi, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .join(' ');
+export function keywordTerms(query: string): string[] {
+  const words = query
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}_]+/u)
+    .filter(word => /[\p{L}\p{N}]/u.test(word) && !STOPWORDS.has(word));
+  return [...new Set(words)].slice(0, MAX_QUERY_TERMS);
+}
+
+/**
+ * Match memories holding any of the terms and leave the order to bm25. FTS5
+ * requires every term by default, which no memory satisfies for a sentence.
+ * Each term is quoted, so NOT and NEAR are words here and not operators.
+ */
+export function matchAnyTerm(terms: readonly string[]): string {
+  return terms.map(term => `"${term}"`).join(' OR ');
+}
+
+/**
+ * The bm25 magnitude that counts as holding the whole query: a memory of
+ * average length containing every term once. bm25 has no scale of its own and
+ * can't be compared between tables, so a hit is read as a share of this value.
+ *
+ * The unit is the weight of a word that only one memory holds. A word no
+ * memory holds counts the same, or in a store of two or three memories the
+ * missing words would drown out the ones that match. A short query is measured
+ * as if it carried MIN_RARE_TERMS such words. Otherwise "thanks" would be a
+ * perfect match for every memory using it.
+ */
+export function fullMatchRank(db: Database, table: FTSTable, terms: readonly string[]): number {
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM ${table}_docsize`).get() as { c: number }).c;
+  const matching = db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE ${table} MATCH ?`);
+  // The weight FTS5 gives a term inside bm25(), including its lower bound.
+  const weight = (matches: number): number =>
+    Math.max(1e-6, Math.log((total - matches + 0.5) / (matches + 0.5)));
+  let queryWeight = 0;
+  for (const term of terms) {
+    const matches = (matching.get(matchAnyTerm([term])) as { c: number }).c;
+    queryWeight += weight(Math.max(1, matches));
+  }
+  return Math.max(queryWeight, MIN_RARE_TERMS * weight(1));
 }

@@ -113,6 +113,13 @@ export interface RecallResult {
   content: string;
   type: MemoryType;
   confidence: number;
+  /**
+   * How closely the memory matches the query, from 0 to 1, by meaning and by
+   * the query words it contains. Independent of confidence. 0 for every result
+   * when the query is blank, because nothing can match it.
+   */
+  relevance: number;
+  /** What results are ordered by: relevance, adjusted for context, mood and grounding. */
   score: number;
   source: string;
   agent?: string;

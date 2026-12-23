@@ -5,6 +5,7 @@ import type {
   ProceduralRow,
   RecallResult,
 } from './types.js';
+import { isAutopilotFailureEpisode } from './capsule.js';
 import { computeConfidence, DEFAULT_HALF_LIVES, salienceModifier } from './confidence.js';
 import { interferenceModifier } from './interference.js';
 import { contextMatchRatio, contextModifier } from './context.js';
@@ -17,6 +18,33 @@ export interface RecallScoringOptions {
   now?: Date;
   confidenceConfig?: Partial<ConfidenceConfig>;
   includeProvenance?: boolean;
+}
+
+/**
+ * Sets what a result is ordered by: its relevance, raised when the memory was
+ * recorded in the context or mood the caller asked for. Confidence is left out
+ * on purpose. It says how far to trust a memory, not whether the memory
+ * answers the query.
+ */
+export function withRelevance(
+  entry: RecallResult,
+  relevance: number,
+  confidenceConfig: Partial<ConfidenceConfig> = {},
+): RecallResult {
+  const context = 1 + (confidenceConfig.contextWeight ?? 0.3) * (entry.contextMatch ?? 0);
+  const mood = 1 + (confidenceConfig.affectWeight ?? 0.2) * (entry.moodCongruence ?? 0);
+  return { ...entry, relevance, score: relevance * context * mood };
+}
+
+/** Best score first. Confidence decides only between equal scores, then the id. */
+export function compareResults(a: RecallResult, b: RecallResult): number {
+  return (
+    b.score - a.score || b.confidence - a.confidence || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+}
+
+function relevanceOf(similarity: number): number {
+  return Math.max(0, Math.min(1, similarity));
 }
 
 function computeEpisodicConfidence(
@@ -106,7 +134,6 @@ function computeProceduralConfidence(
 function buildEpisodicEntry(
   ep: EpisodeRow,
   confidence: number,
-  score: number,
   includeProvenance: boolean,
   contextMatch?: number,
   moodCongruence?: number,
@@ -116,7 +143,8 @@ function buildEpisodicEntry(
     content: ep.content,
     type: 'episodic',
     confidence,
-    score,
+    relevance: 0,
+    score: 0,
     source: ep.source,
     agent: ep.agent ?? 'default',
     createdAt: ep.created_at,
@@ -141,7 +169,6 @@ function buildEpisodicEntry(
 function buildSemanticEntry(
   sem: SemanticRow,
   confidence: number,
-  score: number,
   includeProvenance: boolean,
 ): RecallResult {
   const entry: RecallResult = {
@@ -149,7 +176,8 @@ function buildSemanticEntry(
     content: sem.content,
     type: 'semantic',
     confidence,
-    score,
+    relevance: 0,
+    score: 0,
     source: 'consolidation',
     agent: sem.agent ?? 'default',
     state: sem.state,
@@ -170,7 +198,6 @@ function buildSemanticEntry(
 function buildProceduralEntry(
   proc: ProceduralConfidenceRow,
   confidence: number,
-  score: number,
   includeProvenance: boolean,
 ): RecallResult {
   const entry: RecallResult = {
@@ -178,7 +205,8 @@ function buildProceduralEntry(
     content: proc.content,
     type: 'procedural',
     confidence,
-    score,
+    relevance: 0,
+    score: 0,
     source: 'consolidation',
     agent: proc.agent ?? 'default',
     state: proc.state,
@@ -203,7 +231,13 @@ export function scoreEpisodicRow(
   let confidence = computeEpisodicConfidence(row, now, confidenceConfig);
 
   let ctxMatch: number | undefined;
-  if (confidenceConfig?.retrievalContext) {
+  // Autopilot stamps every failure it records with the host and project it ran
+  // in, so on those rows a context match says where they were captured and
+  // nothing about what they are worth here.
+  if (
+    confidenceConfig?.retrievalContext &&
+    !isAutopilotFailureEpisode(row.source, safeJsonParse<string[]>(row.tags, []))
+  ) {
     const encodingCtx = safeJsonParse<Record<string, string>>(row.context, {});
     ctxMatch = contextMatchRatio(encodingCtx, confidenceConfig.retrievalContext);
     confidence *= contextModifier(
@@ -226,13 +260,10 @@ export function scoreEpisodicRow(
     confidence = Math.max(0, Math.min(1, confidence));
   }
 
-  return buildEpisodicEntry(
-    row,
-    confidence,
-    similarity * confidence,
-    includeProvenance,
-    ctxMatch,
-    moodMatch,
+  return withRelevance(
+    buildEpisodicEntry(row, confidence, includeProvenance, ctxMatch, moodMatch),
+    relevanceOf(similarity),
+    confidenceConfig,
   );
 }
 
@@ -242,7 +273,10 @@ export function scoreSemanticRow(
   { now = new Date(), confidenceConfig = {}, includeProvenance = false }: RecallScoringOptions = {},
 ): RecallResult {
   const confidence = computeSemanticConfidence(row, now, confidenceConfig);
-  return buildSemanticEntry(row, confidence, similarity * confidence, includeProvenance);
+  return withRelevance(
+    buildSemanticEntry(row, confidence, includeProvenance),
+    relevanceOf(similarity),
+  );
 }
 
 export function scoreProceduralRow(
@@ -251,5 +285,8 @@ export function scoreProceduralRow(
   { now = new Date(), confidenceConfig = {}, includeProvenance = false }: RecallScoringOptions = {},
 ): RecallResult {
   const confidence = computeProceduralConfidence(row, now, confidenceConfig);
-  return buildProceduralEntry(row, confidence, similarity * confidence, includeProvenance);
+  return withRelevance(
+    buildProceduralEntry(row, confidence, includeProvenance),
+    relevanceOf(similarity),
+  );
 }
