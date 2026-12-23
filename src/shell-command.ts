@@ -1121,7 +1121,7 @@ function dockerProfile(args: string[]): VerbProfile {
     }
     const nested = rest[0];
     // `compose config -o <file>` writes the resolved manifest.
-    const writesOutput = usesShortFlag(rest, 'o') || rest.some(arg => arg.startsWith('--output'));
+    const writesOutput = usesShortFlag(rest, 'o') || usesLongOption(rest, '--output');
     return {
       readOnly: nested !== undefined && DOCKER_GROUP_READ_ONLY.has(nested) && !writesOutput,
       signature: nested ? `docker ${sub} ${nested}` : `docker ${sub}`,
@@ -1311,6 +1311,114 @@ function usesShortFlag(args: string[], letters: string): boolean {
   return args.some(arg => pattern.test(arg));
 }
 
+// GNU tools and git accept any unambiguous abbreviation of a long option, so
+// `--outp=x` is `--output=x`. A word counts as the option when either name is
+// a prefix of the other, whatever value it carries.
+function usesLongOption(args: string[], ...options: string[]): boolean {
+  return args.some(arg => {
+    const name = arg.split('=')[0]!;
+    return (
+      name.startsWith('--') &&
+      name.length > 2 &&
+      options.some(option => option.startsWith(name) || name.startsWith(option))
+    );
+  });
+}
+
+interface OptionList {
+  /** Matches one whole single-dash word: an option, a cluster, a glued value. */
+  short: RegExp;
+  long: Set<string>;
+}
+
+function wordSet(text: string): Set<string> {
+  return new Set(text.trim().split(/\s+/));
+}
+
+// For a program with options that write, run code or reach another host, only
+// the listed ones pass. An abbreviation is not on a list, and neither is an
+// option a later version adds. Every word with a leading dash is checked,
+// even one that is really the value of the option before it.
+function allowsOptions(args: string[], { short, long }: OptionList): boolean {
+  return args.every(arg => {
+    if (!isFlag(arg) || arg === '-' || arg === '--') return true;
+    return arg.startsWith('--') ? long.has(arg.split('=')[0]!) : short.test(arg);
+  });
+}
+
+const SORT_OPTIONS: OptionList = {
+  short: /^-[bcCdfghiMmnrRsuVz]*(?:[kStT].*)?$/,
+  long: wordSet(`
+    --batch-size --buffer-size --check --debug --dictionary-order --field-separator --files0-from
+    --general-numeric-sort --help --human-numeric-sort --ignore-case --ignore-leading-blanks
+    --ignore-nonprinting --key --merge --month-sort --numeric-sort --parallel --random-sort
+    --random-source --reverse --sort --stable --unique --version --version-sort --zero-terminated
+  `),
+};
+
+// `-C` and `--compile` write a compiled magic file.
+const FILE_OPTIONS: OptionList = {
+  short: /^-[bhiIkLlnNrsSvzZ0]*(?:[eFfmP].*)?$/,
+  long: wordSet(`
+    --brief --checking-printout --dereference --exclude --extension --files-from --help --keep-going
+    --list --magic-file --mime --mime-encoding --mime-type --no-buffer --no-dereference --no-pad
+    --parameter --print0 --raw --separator --special-files --uncompress --version
+  `),
+};
+
+// `-o` logs the input to a file, and a `-k` key file can name a program that
+// less runs on every file it opens. less ends a glued string value at a `$`
+// and goes on reading options, so only numbers may be glued.
+const PAGER_OPTIONS: OptionList = {
+  short: /^-(?:[aABcCdeEfFgGiIJKlLmMnNqQrRsSuUVwWX~]|\d+)*(?:[bhjxyz][\d.,]*)?$/,
+  long: wordSet(`
+    --IGNORE-CASE --LINE-NUMBERS --QUIT-AT-EOF --RAW-CONTROL-CHARS --chop-long-lines --help
+    --ignore-case --line-numbers --no-init --quit-at-eof --quit-if-one-screen --raw-control-chars
+    --squeeze-blank-lines --tabs --use-color --version
+  `),
+};
+
+// Two programs are called yq. One edits in place with `-i` and writes a file
+// per document with `-s`; the other spells the first `--in-place`.
+const YQ_OPTIONS: OptionList = {
+  short: /^-(?:[0cCeIjMnNPrSvVyY]*\d*|[op]=?[a-z]*)$/,
+  long: wordSet(`
+    --arg --colors --exit-status --expression --from-file --help --indent --input-format
+    --no-colors --no-doc --null-input --output-format --prettyPrint --raw-output --slurp
+    --tojson --unwrapScalar --version --yaml-output --yaml-roundtrip
+  `),
+};
+
+const AWK_VALUE_OPTIONS = new Set(['-F', '-v', '--field-separator', '--assign']);
+
+// Output, a pipe, system(), a gawk directive that loads source or a library,
+// gawk's indirect call (`f = "sys" "tem"; @f("...")`), a file name the program
+// puts together itself, and gawk's network files.
+const AWK_UNSAFE =
+  />|\||system|getline|SYMTAB|\bARG[CV]\b|\/inet[46]?\/(?:tcp|udp|raw)|@[\s\\]*(?:(?:include|load|namespace)\b|[\w:]+[\s\\]*\()/;
+
+// awk takes a field separator and variables before its program. Every other
+// option is refused: `-f` and `-E` name a program file that cannot be
+// inspected, `-i inplace` edits the input files, `-l` loads a library, and
+// `-o`, `-p` and `-d` write files.
+function awkIsReadOnly(args: string[]): boolean {
+  if (args.length === 1 && args[0] === '--version') return true;
+  if (usesShortFlag(args, 'fE')) return false;
+  if (args.some(arg => AWK_UNSAFE.test(arg.replace(/\\\r?\n/g, '')))) return false;
+  let program = 0;
+  for (;;) {
+    const arg = args[program];
+    if (arg === undefined || !isFlag(arg)) break;
+    if (AWK_VALUE_OPTIONS.has(arg)) program += 2;
+    else if (/^(?:-[Fv][\s\S]|--(?:field-separator|assign)=)/.test(arg)) program++;
+    else if (arg === '--') {
+      program++;
+      break;
+    } else return false;
+  }
+  return args.slice(program).every(arg => arg === '-' || !isFlag(arg));
+}
+
 function subcommandProfile(verb: string, args: string[], readOnlySet: Set<string>): VerbProfile {
   const sub = args[0];
   return {
@@ -1327,21 +1435,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'gawk':
     case 'mawk':
     case 'nawk':
-      // A program file cannot be inspected; inline programs must not
-      // redirect, pipe, or call system().
-      return {
-        readOnly:
-          !usesShortFlag(args, 'fE') &&
-          !args.some(
-            arg =>
-              arg.startsWith('--file') ||
-              arg.startsWith('--exec') ||
-              arg.includes('>') ||
-              arg.includes('|') ||
-              arg.includes('system'),
-          ),
-        signature: 'awk',
-      };
+      return { readOnly: awkIsReadOnly(args), signature: 'awk' };
     case 'rg':
       // `--pre <command>` runs a preprocessor over every file.
       return { readOnly: !args.some(arg => arg.startsWith('--pre')), signature: 'rg' };
@@ -1350,19 +1444,15 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'sort':
       return {
         readOnly:
+          allowsOptions(args, SORT_OPTIONS) &&
           !usesShortFlag(args, 'o') &&
-          !args.some(
-            arg =>
-              arg.startsWith('--output') ||
-              arg.startsWith('--compress-program') ||
-              // Windows' own sort.exe spells its output switch /O.
-              /^\/[oO]/.test(arg),
-          ),
+          // Windows' own sort.exe spells its output switch /O.
+          !args.some(arg => /^\/[oO]/.test(arg)),
         signature: 'sort',
       };
     case 'file':
       return {
-        readOnly: !usesShortFlag(args, 'C') && !args.some(arg => arg.startsWith('--compile')),
+        readOnly: allowsOptions(args, FILE_OPTIONS) && !usesShortFlag(args, 'C'),
         signature: 'file',
       };
     case 'tree':
@@ -1372,11 +1462,9 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
       return { readOnly: positional(args).length <= 1, signature: 'xxd' };
     case 'less':
     case 'more':
-      // `-o` logs the input to a file; a `+` command can run anything.
+      // A `+` command can run anything.
       return {
-        readOnly:
-          !usesShortFlag(args, 'oO') &&
-          !args.some(arg => /^--log-file/i.test(arg) || arg.startsWith('+')),
+        readOnly: allowsOptions(args, PAGER_OPTIONS) && !args.some(arg => arg.startsWith('+')),
         signature: verb,
       };
     case 'printf':
@@ -1405,7 +1493,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
       return { readOnly: positional(args).length <= 1, signature: 'uniq' };
     case 'yq':
       return {
-        readOnly: !usesShortFlag(args, 'i') && !args.some(arg => arg.startsWith('--inplace')),
+        readOnly: allowsOptions(args, YQ_OPTIONS) && !usesShortFlag(args, 'i'),
         signature: 'yq',
       };
     case 'date':
