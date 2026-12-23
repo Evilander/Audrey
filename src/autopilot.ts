@@ -10,6 +10,8 @@ import { scopeCapsuleToProject, contextBelongsToProject } from './project-memory
 import { MemoryController, type ControllerGuardResult } from './controller.js';
 import { reconcileVectorIndex } from './db.js';
 import { deleteEventsBefore } from './events.js';
+import { READING_TOOLS, type RuleAction } from './command-steps.js';
+import { ruleStopsLook } from './preflight.js';
 import { projectNamespace, checkoutRoot } from './project.js';
 import { promptWasScheduled, readPromptTurn, type PromptTurn } from './prompt-turn.js';
 import { redact } from './redact.js';
@@ -78,6 +80,8 @@ type JsonRecord = Record<string, unknown>;
 
 const SIDE_EFFECT_TOOLS = new Set([
   'bash',
+  'monitor',
+  'powershell',
   'edit',
   'multiedit',
   'write',
@@ -199,10 +203,14 @@ function toolName(payload: JsonRecord): string {
   return text(payload.tool_name) ?? 'unknown';
 }
 
-function isSideEffectTool(tool: string): boolean {
+function isGuardedTool(tool: string): boolean {
   const normalized = tool.toLowerCase();
   if (normalized.startsWith(AUDREY_TOOL_PREFIX)) return false;
-  return SIDE_EFFECT_TOOLS.has(normalized) || normalized.startsWith('mcp__');
+  return (
+    SIDE_EFFECT_TOOLS.has(normalized) ||
+    READING_TOOLS.has(normalized) ||
+    normalized.startsWith('mcp__')
+  );
 }
 
 function toolInput(payload: JsonRecord): JsonRecord {
@@ -242,9 +250,10 @@ interface ActionSummary {
   rawActionHash: string;
   /**
    * A shell command every segment of which is positively recognised as
-   * read-only. Such an action has nothing for Guard to protect and nothing
-   * for failure capture to learn from: a non-zero exit is the probe's
-   * answer, not a mistake.
+   * read-only, or a host tool that shows a file. Such an action has nothing
+   * for Guard to protect but what a rule says about looking, and nothing for
+   * failure capture to learn from: a non-zero exit is the probe's answer, not
+   * a mistake.
    */
   readOnly: boolean;
   /** Verb signatures of a shell command; empty for every other tool. */
@@ -344,7 +353,7 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
     action,
     files,
     rawActionHash,
-    readOnly: false,
+    readOnly: READING_TOOLS.has(tool.toLowerCase()),
     signatures: [],
   };
 }
@@ -1181,14 +1190,26 @@ async function guardBeforeHook(
   options: AutopilotHookOptions,
 ): Promise<AutopilotHookResult> {
   const tool = toolName(payload);
-  if (!isSideEffectTool(tool)) return { event: 'PreToolUse', output: {} };
+  if (!isGuardedTool(tool)) return { event: 'PreToolUse', output: {} };
   const action = summarizeAction(payload);
-  // A read-only shell command is in the same class as the Read and Grep
-  // tools the host never routes here: there is no side effect to guard, so
-  // re-running one can never be the mistake Guard exists to prevent. Skipping
-  // it also spares every such call the embedding load and recall a preflight
-  // costs, which on a hook process is most of its wall-clock time.
-  if (action.readOnly) return { event: 'PreToolUse', output: {} };
+  const cwd = text(payload.cwd) ?? process.cwd();
+  const shared = options.scope === 'shared';
+  const namespace = shared ? undefined : payloadProjectNamespace(payload);
+  const ruleAction: RuleAction = {
+    tool,
+    action: action.action,
+    command: action.shellCommand,
+    files: action.files,
+    cwd,
+  };
+  if (action.readOnly) {
+    // There is no side effect to guard, so re-running a look can never be the
+    // mistake Guard exists to prevent. Unless a rule is about looking, it is
+    // spared the embedding load and recall a preflight costs, which on a hook
+    // process is most of its wall-clock time.
+    const scope = { projectNamespace: namespace, agent: audrey.agent, shared };
+    if (!ruleStopsLook(audrey, ruleAction, scope)) return { event: 'PreToolUse', output: {} };
+  }
   const controller = new MemoryController(audrey);
   const retryAcknowledged = hasRetryIntent(audrey, payload, options);
   const checked = await controller.beforeAction(

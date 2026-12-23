@@ -18,6 +18,7 @@ import {
   compileRule,
   withoutPrerequisites,
   type CommandHistory,
+  type CompiledRule,
   type RuleAction,
 } from './rule-match.js';
 import {
@@ -277,6 +278,8 @@ interface RuleScope extends Pick<PreflightOptions, 'projectNamespace' | 'cwd'> {
   shared: boolean;
   /** Include the rules nobody has confirmed, which are never enforced. */
   unconfirmed?: boolean;
+  /** Leaves out a rule by its text, before anything else about it is looked up. */
+  concerns?: (content: string) => boolean;
 }
 
 /**
@@ -305,12 +308,14 @@ function loadControlRules(audrey: Audrey, capsuleIds: string[], options: RuleSco
       capsuleIds: JSON.stringify(capsuleIds),
       agent: options.agent,
     }) as ControlRuleRow[];
-  if (rows.length === 0) return [];
+  const { concerns } = options;
+  const chosen = concerns ? rows.filter(row => concerns(row.content)) : rows;
+  if (chosen.length === 0) return [];
   const grounding = groundingForMemories(
     audrey.db,
-    rows.map(row => row.id),
+    chosen.map(row => row.id),
   );
-  return rows.flatMap(row => {
+  return chosen.flatMap(row => {
     // An untrusted tag is a claim, not a control directive.
     const trust = controlTrustFor({
       source: row.source,
@@ -339,6 +344,45 @@ function loadControlRules(audrey: Audrey, capsuleIds: string[], options: RuleSco
 function parsedContext(context: string | null): Record<string, unknown> {
   const parsed = safeJsonParse<unknown>(context, {});
   return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+}
+
+/** The commands recorded in the project at `cwd` that may meet a prerequisite. */
+function commandHistory(audrey: Audrey, cwd: string | undefined): CommandHistory {
+  const recorded = new Map<boolean, string[][]>();
+  return sinceLastEdit => {
+    const commands =
+      recorded.get(sinceLastEdit) ??
+      recordedCommands(audrey.db, {
+        since: new Date(Date.now() - PREREQUISITE_WINDOW_MS).toISOString(),
+        cwd,
+        sinceLastEdit,
+      });
+    recorded.set(sinceLastEdit, commands);
+    return commands;
+  };
+}
+
+/**
+ * Whether a rule in force stops an action that only looks at something. Such an
+ * action skips the rest of Guard, so this has to cost next to nothing: one
+ * indexed read, and the text of the rules it returns.
+ */
+export function ruleStopsLook(
+  audrey: Audrey,
+  action: RuleAction,
+  scope: Pick<PreflightOptions, 'projectNamespace'> & { agent: string; shared: boolean },
+): boolean {
+  const history = commandHistory(audrey, action.cwd);
+  const stops = (rule: CompiledRule): boolean =>
+    ['asks', 'blocks'].includes(applyRule(rule, action, history).outcome);
+  return loadControlRules(audrey, [], {
+    ...scope,
+    cwd: action.cwd,
+    concerns: content => stops(compileRule(content)),
+  }).some(
+    ({ trust, broken, content }) =>
+      trust === 'verified' && (!broken || stops(withoutPrerequisites(compileRule(content)))),
+  );
 }
 
 export interface StatedRule {
@@ -541,18 +585,7 @@ export async function buildPreflight(
         shared: scope === 'shared',
       },
     );
-    const recorded = new Map<boolean, string[][]>();
-    const applied = applyControlRules(rules, ruleAction, sinceLastEdit => {
-      const commands =
-        recorded.get(sinceLastEdit) ??
-        recordedCommands(audrey.db, {
-          since: new Date(Date.now() - PREREQUISITE_WINDOW_MS).toISOString(),
-          cwd: options.cwd,
-          sinceLastEdit,
-        });
-      recorded.set(sinceLastEdit, commands);
-      return commands;
-    });
+    const applied = applyControlRules(rules, ruleAction, commandHistory(audrey, options.cwd));
     for (const warning of applied.warnings) addWarning(warnings, seen, warning);
     unenforceable = applied.unenforceable;
     for (const rule of rules) judgedAsRule.add(rule.id);

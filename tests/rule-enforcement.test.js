@@ -714,6 +714,22 @@ describe('must-follow rules at the PreToolUse hook', () => {
     expect(outcome.outcome).toBe('succeeded');
   });
 
+  it('holds a look to a rule about looking, and spares every other look the check', async () => {
+    await typeRule('From now on, never push to main.');
+    // Without such a rule a look leaves no trace.
+    expect(await propose('cat .env')).toMatchObject({ decision: 'allowed', receiptId: undefined });
+    await typeRule('From now on, never read .env.');
+    for (const command of ['cat .env', 'git status && head -1 ./.env', 'grep KEY "$PWD/.env"']) {
+      expect([command, (await propose(command)).decision]).toEqual([command, 'deny']);
+    }
+    expect((await proposeCall('Read', { file_path: join(PROJECT, '.env') })).denied).toBe(true);
+    expect((await proposeCall('Monitor', { command: 'tail -f .env' })).denied).toBe(true);
+    for (const command of ['cat package.json', 'ls -la', 'git log -3', 'grep -rn env src']) {
+      expect(await propose(command)).toMatchObject({ decision: 'allowed', receiptId: undefined });
+    }
+    expect((await proposeCall('Read', { file_path: join(PROJECT, 'a.ts') })).denied).toBe(false);
+  });
+
   it('tells a host that cannot ask to get the approval first', async () => {
     await typeRule('From now on, never push without asking me first.');
     const told = await propose('git push', 'codex');
