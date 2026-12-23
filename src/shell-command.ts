@@ -93,7 +93,8 @@ function expansionRuns(command: string, at: number): boolean {
   // `$x[...]` is arithmetic, which assigns and runs what it holds.
   if (/[=^+]/.test(next)) return /[\w{]/.test(command.charAt(at + 2));
   SUBSCRIPT_START.lastIndex = PLAIN_SUBSCRIPT.lastIndex = at;
-  return SUBSCRIPT_START.test(command) && !PLAIN_SUBSCRIPT.test(command);
+  if (!SUBSCRIPT_START.test(command)) return false;
+  return LAST_ARGUMENT.test(PLAIN_SUBSCRIPT.exec(command)?.[0] ?? '_');
 }
 
 const SUBSCRIPT_START = /\$(?:#?\w+|[@*#?$!-])\[/y;
@@ -1658,8 +1659,9 @@ const PLAIN_EXPANSION = /\uE002(?:\w+|\{\w+\}|[@*]|\{\w+\[[@*]\]\})/g;
 const ANY_EXPANSION = /\uE002(?:\{([^}]*)\}|\d|[A-Za-z_]\w*|[@*#?$!-])/g;
 
 // What a pattern match, `select` and the shell itself leave in a variable.
-const SHELL_VALUE =
-  /\$[^'"\n]*\b(?:REPLY|reply|BASH_\w+|ZSH_\w+|MATCH|MBEGIN|MEND|match|mbegin|mend)\b/;
+const SHELL_NAMES = String.raw`REPLY|reply|BASH_\w+|ZSH_\w+|MATCH|MBEGIN|MEND|match|mbegin|mend`;
+const SHELL_VALUE = new RegExp(String.raw`\$[^'"\n]*\b(?:${SHELL_NAMES})\b`);
+const SHELL_VARIABLE = new RegExp(`^(?:_|${SHELL_NAMES})$`);
 
 function usesExpansion({ passed, expands }: Word): boolean {
   return passed.includes(EXPANSION_MARK) || (expands && passed.includes('$'));
@@ -2292,7 +2294,9 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'wait':
       // Some shells evaluate the operand as arithmetic; `wait -p` assigns.
       return {
-        readOnly: args.every(arg => /^(?:-[fn]|-\d+|%?[-+]|%?[\w$?!#{}]+)$/.test(arg)),
+        readOnly: args.every(arg =>
+          /^(?:-[fn]|-?\d+|%?[-+]|%[\w?]+|\$[?!#$]|\$\w+|\$\{#?\w+\})$/.test(arg),
+        ),
         signature: undefined,
       };
     case 'alias':
@@ -2436,19 +2440,24 @@ const PLAIN_VALUE_VERBS = new Set([
 
 function needsPlainValues(verb: string, args: string[]): boolean {
   if (PLAIN_VALUE_VERBS.has(verb)) return true;
-  if (verb === 'printf') {
-    return (
-      args.some(arg => /%[-+ #$0-9.'hlLjzt]*[*diouxXeEfFgGaA]/.test(arg)) || !args[0]?.includes('%')
-    );
-  }
+  if (verb === 'printf') return printsNumbers(args) || !args[0]?.includes('%');
   return CONDITIONS.has(verb) && args.some(arg => NUMERIC_TEST.test(arg) || /^-[tv]$/.test(arg));
 }
 
 const CONDITIONS = new Set(['test', '[', '[[']);
 
+function printsNumbers(args: string[]): boolean {
+  return args.some(arg => /%[-+ #$0-9.'hlLjzt]*[*diouxXeEfFgGaA]/.test(arg));
+}
+
 // Whether the verb still only reads with what the command itself put in the
 // variables among its arguments.
 function valuesFit(verb: string, args: Word[], values: Values): boolean {
+  // zsh takes a bare name for the variable where printf wants a number.
+  const names = args.map(word => word.text).filter(text => /^[A-Za-z_]\w*$/.test(text));
+  if (verb === 'printf' && names.length > 0 && printsNumbers(args.map(word => word.text))) {
+    if (!values.plain || names.some(name => SHELL_VARIABLE.test(name))) return false;
+  }
   if (!args.some(usesExpansion)) return true;
   const marked = args.map(markedExpansions);
   // Whatever it is, echo prints it, and `[[ "$x" = y ]]` compares it. Unlike
