@@ -43,7 +43,7 @@ interface CountRow {
   count: number;
 }
 
-function isToolFailureRow(episode: EpisodeRow): boolean {
+export function isToolFailureRow(episode: Pick<EpisodeRow, 'source' | 'tags'>): boolean {
   const tags = safeJsonParse<unknown>(episode.tags, []);
   return isToolFailureEvidence({
     source: episode.source,

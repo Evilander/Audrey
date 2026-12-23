@@ -29,14 +29,14 @@ describe('memories consolidated from tool failures', () => {
       { host: 'claude-code', ...options },
     );
 
+  // The same command failing again adds to the memory it already has, so each
+  // failure here is a new command.
+  let attempt = 0;
   async function recordFailures(count = 4) {
     const ids = [];
     for (let i = 0; i < count; i++) {
-      const call = {
-        tool_name: 'Bash',
-        tool_input: { command: `npm install --attempt=${i}` },
-        tool_use_id: `use-${i}`,
-      };
+      const command = `npm install --attempt=${attempt++}`;
+      const call = { tool_name: 'Bash', tool_input: { command }, tool_use_id: command };
       await hook('PreToolUse', call);
       const result = await hook('PostToolUseFailure', { ...call, error: `Exit code 1\n${ADVICE}` });
       ids.push(result.learnedFailureId);
@@ -139,8 +139,36 @@ describe('memories consolidated from tool failures', () => {
     expect(failed.content).not.toContain('uses npm workspaces');
   });
 
-  it('does not merge failure text into a stated fact, or the other way round', async () => {
-    const sameWords = () => ({ content: 'Installs need the internal registry.', type: 'semantic' });
+  it('does not count a failure record as evidence for a stated fact', async () => {
+    const content = 'Installs need the internal registry.';
+    for (const note of ['one', 'two', 'three']) {
+      await audrey.encode({ content: `registry note ${note}`, source: 'told-by-user' });
+    }
+    await consolidate({ content, type: 'semantic' });
+    const evidence = () =>
+      audrey.db
+        .prepare(
+          `SELECT evidence_episode_ids, evidence_count, supporting_count, source_type_diversity,
+             last_reinforced_at FROM semantics`,
+        )
+        .get();
+    const before = evidence();
+
+    await audrey.encode({ content, source: 'tool-result', tags: ['tool-failure', 'Bash'] });
+    await audrey.waitForIdle();
+    expect(evidence()).toEqual(before);
+
+    // Other tool output still counts, as it always has.
+    await audrey.encode({ content, source: 'tool-result' });
+    await audrey.waitForIdle();
+    expect(evidence().evidence_count).toBe(4);
+  });
+
+  it.each([
+    ['semantic', 'semantics', 'semanticsMerged'],
+    ['procedural', 'procedures', 'proceduresMerged'],
+  ])('keeps %s memories of failures and of statements apart', async (type, table, merged) => {
+    const sameWords = () => ({ content: 'Installs need the internal registry.', type });
     for (const note of ['one', 'two', 'three']) {
       await audrey.encode({ content: `registry note ${note}`, source: 'told-by-user' });
     }
@@ -148,17 +176,18 @@ describe('memories consolidated from tool failures', () => {
     await recordFailures(3);
     await consolidate(sameWords());
 
-    const rows = derived('semantics');
+    const rows = derived(table);
     expect(rows.map(row => row.derived_from)).toEqual([null, 'tool-failure']);
-    expect(rows.map(row => row.evidence_count)).toEqual([3, 3]);
+    const evidence = () => derived(table).map(row => JSON.parse(row.evidence_episode_ids).length);
+    expect(evidence()).toEqual([3, 3]);
 
     // Rows of one provenance still merge.
     for (const note of ['four', 'five', 'six']) {
       await audrey.encode({ content: `registry note ${note}`, source: 'told-by-user' });
     }
-    const merged = await consolidate(sameWords());
-    expect(merged.semanticsMerged).toBe(1);
-    expect(derived('semantics').map(row => row.evidence_count)).toEqual([6, 3]);
+    const again = await consolidate(sameWords());
+    expect(again[merged]).toBe(1);
+    expect(evidence()).toEqual([6, 3]);
   });
 
   it.each(['semantic', 'procedural'])(
@@ -194,6 +223,8 @@ describe('memories consolidated from tool failures', () => {
     await consolidate();
     await recordFailures(3);
     await consolidate({ content: `Before installing, ${ADVICE}.`, type: 'procedural' });
+    expect(derived('semantics')).toHaveLength(1);
+    expect(derived('procedures')).toHaveLength(1);
 
     expect(audrey.findPromotionCandidates({ minConfidence: 0, minEvidence: 0 })).toEqual([]);
     expect((await audrey.greeting()).principles).toEqual([]);
@@ -216,20 +247,24 @@ describe('memories consolidated from tool failures', () => {
     ]);
   });
 
-  it('marks what an older version already consolidated', async () => {
+  it.each([
+    ['semantic', 'semantics'],
+    ['procedural', 'procedures'],
+  ])('marks %s memories an older version already consolidated', async (type, table) => {
     await recordFailures(3);
+    await consolidate({ content: `Before installing, ${ADVICE}.`, type });
+    const [{ id: failed }] = derived(table);
     for (const note of ['one', 'two', 'three']) {
       await audrey.encode({ content: `stated note ${note}`, source: 'told-by-user' });
     }
-    await consolidate();
-    const failed = derived('semantics').find(row => row.derived_from === 'tool-failure').id;
-    audrey.db.prepare('UPDATE semantics SET derived_from = NULL').run();
+    await consolidate({ content: 'Stated notes go in the log.', type });
+    audrey.db.prepare(`UPDATE ${table} SET derived_from = NULL`).run();
     audrey.db.prepare("UPDATE audrey_config SET value = '17' WHERE key = 'schema_version'").run();
     await audrey.closeAsync();
 
     audrey = openStore(TEST_DIR);
 
-    const rows = derived('semantics');
+    const rows = derived(table);
     expect(rows).toHaveLength(2);
     for (const row of rows) {
       expect(row.derived_from).toBe(row.id === failed ? 'tool-failure' : null);
@@ -253,6 +288,25 @@ describe('memories consolidated from tool failures', () => {
       const provenance = db =>
         db.prepare('SELECT id, derived_from FROM semantics ORDER BY id').all();
       expect(provenance(restored.db)).toEqual(provenance(audrey.db));
+    } finally {
+      await restored.closeAsync();
+    }
+  });
+
+  it('keeps the label of an imported row whose evidence is gone', async () => {
+    await recordFailures(3);
+    await consolidate();
+    const snapshot = audrey.export();
+    snapshot.consolidationMetrics = [];
+    snapshot.episodes = [];
+    snapshot.memoryAnchors = [];
+
+    const restored = openStore(IMPORT_DIR);
+    try {
+      await restored.import(snapshot);
+      expect(restored.db.prepare('SELECT derived_from FROM semantics').all()).toEqual([
+        { derived_from: 'tool-failure' },
+      ]);
     } finally {
       await restored.closeAsync();
     }
