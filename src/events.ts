@@ -5,7 +5,7 @@
 
 import Database from './sqlite.js';
 import { namespaceMatcher, projectNamespace } from './project.js';
-import { EDIT_TOOLS } from './tool-names.js';
+import { EDIT_TOOLS, mcpReadingVerb } from './tool-names.js';
 import { generateId } from './ulid.js';
 import { requireAgent } from './utils.js';
 import { createHash } from 'node:crypto';
@@ -371,8 +371,10 @@ export interface ProjectChange {
 }
 
 export interface ProjectChangeOptions {
-  /** The failed event of the action that is being proposed again. */
+  /** The latest failure of the action that is being proposed again. */
   failure: MemoryEvent;
+  /** When the first of its unresolved failures was recorded. */
+  failingSince: string;
   actionKey: string;
   tool: string;
   cwd?: string;
@@ -392,9 +394,6 @@ const LOOKING_TOOLS = new Set([
   'todowrite',
 ]);
 
-const MCP_CHANGE_VERB =
-  /(?:^|[_-])(?:write|edit|create|update|delete|remove|move|rename|replace|insert|patch|apply|run|exec|execute)(?:[_-]|$)/;
-
 function mcpServer(tool: string): string | undefined {
   return tool.startsWith('mcp__') ? tool.split('__')[1] : undefined;
 }
@@ -405,17 +404,18 @@ function mcpServer(tool: string): string | undefined {
  * touched, so anything that cannot be ruled out counts: a block has to rest on
  * nothing having changed. An edit or MCP call that failed did nothing. A shell
  * command that failed may still have done its work, because its exit status is
- * only the last command's. MCP servers are judged by the tool's name, except
- * the failed action's own server, whose state any of its calls may have moved.
+ * only the last command's. An MCP tool whose name says it reads is ruled out,
+ * except on the failed action's own server, whose state any call may move.
  */
 function couldChangeResult(tool: string, failed: boolean, failedTool: string): boolean {
-  const server = mcpServer(tool);
+  const name = tool.toLowerCase();
+  const server = mcpServer(name);
   if (server !== undefined) {
     if (failed) return false;
-    return server === mcpServer(failedTool) || MCP_CHANGE_VERB.test(tool.split('__').at(-1) ?? '');
+    return server === mcpServer(failedTool.toLowerCase()) || !mcpReadingVerb(tool);
   }
-  if (EDIT_TOOLS.has(tool)) return !failed;
-  return !LOOKING_TOOLS.has(tool);
+  if (EDIT_TOOLS.has(name)) return !failed;
+  return !LOOKING_TOOLS.has(name);
 }
 
 const EDITED_PROJECTS = `(
@@ -443,8 +443,10 @@ function projectFilter(
  * The latest recorded change in the failed action's project since that action
  * last started: a file edit or a command that is not known to be read-only.
  * Counting from the start, not from the failure, keeps an edit made while a
- * long command ran. One range scan over created_at, and only Guard's
- * exact-repeat path calls it, so an ordinary action never pays for it.
+ * long command ran. A command that keeps failing alongside this one is not a
+ * change, or two broken commands could be retried in turn forever. One range
+ * scan over created_at, and only Guard's exact-repeat path calls it, so an
+ * ordinary action never pays for it.
  */
 export function latestProjectChange(
   db: Database,
@@ -459,7 +461,9 @@ export function latestProjectChange(
   const rows = db
     .prepare(
       `
-      SELECT tool_name AS tool, cwd, outcome = 'failed' AS failed, MAX(id) AS latest_change
+      SELECT tool_name AS tool, cwd, ${EDITED_PROJECTS} AS edited, outcome = 'failed' AS failed,
+             CASE WHEN outcome = 'failed' THEN action_key END AS failed_key,
+             MAX(id) AS latest_change
       FROM memory_events
       WHERE created_at >= @since
         AND (created_at > @since OR id > @sinceId)
@@ -469,7 +473,7 @@ export function latestProjectChange(
         AND (action_key IS NULL OR action_key <> @actionKey)
         AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
         AND NOT ${LOOKS_ONLY}
-      GROUP BY tool_name, cwd, outcome = 'failed'
+      GROUP BY tool_name, cwd, edited, failed, failed_key
       ORDER BY latest_change DESC
     `,
     )
@@ -480,16 +484,25 @@ export function latestProjectChange(
     }) as Array<{
     tool: string;
     cwd: string | null;
+    edited: string | null;
     failed: number | null;
+    failed_key: string | null;
     latest_change: string;
   }>;
-  const failedTool = options.tool.toLowerCase();
-  const candidates = rows.filter(row =>
-    couldChangeResult(row.tool.toLowerCase(), row.failed === 1, failedTool),
+  const countFailures = db.prepare(
+    `SELECT COUNT(*) AS failures FROM memory_events
+     WHERE action_key = ? AND outcome = 'failed' AND created_at >= ?`,
   );
-  if (candidates.length === 0) return undefined;
-  const inProject = options.cwd ? namespaceMatcher(options.cwd) : undefined;
-  const change = candidates.find(row => !inProject || (row.cwd !== null && inProject(row.cwd)));
+  const keepsFailing = (key: string | null): boolean =>
+    key !== null &&
+    (countFailures.get(key, options.failingSince) as { failures: number }).failures > 1;
+  const inProject = projectFilter(options.cwd);
+  const change = rows.find(
+    row =>
+      couldChangeResult(row.tool, row.failed === 1, options.tool) &&
+      inProject(row) &&
+      !keepsFailing(row.failed_key),
+  );
   return change ? { id: change.latest_change, tool: change.tool } : undefined;
 }
 

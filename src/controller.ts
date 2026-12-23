@@ -536,6 +536,7 @@ export class MemoryController {
       latestExactFailure && !acknowledgedPriorFailure
         ? latestProjectChange(this.audrey.db, {
             failure: latestExactFailure,
+            failingSince: exactFailures[0]!.created_at,
             actionKey: guardActionKey(exactAction),
             tool,
             cwd: exactAction.cwd,

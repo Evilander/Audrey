@@ -152,10 +152,36 @@ describe('releasing an exact-repeat block', () => {
   });
 
   it('counts changes anywhere in the same project and nowhere else', async () => {
+    const installIn = cwd => call('Bash', { command: 'npm install left-pad' }, { cwd });
     await failTests();
-    await editSource({ cwd: OTHER_PROJECT });
+    await installIn(OTHER_PROJECT);
     expect(decisionOf(await proposeTests())).toBe('deny');
-    await editSource({ cwd: join(PROJECT, 'packages', 'app') });
+    await installIn(join(PROJECT, 'packages', 'app'));
+    expect(decisionOf(await proposeTests())).toBe('allowed');
+  });
+
+  it('judges an edit by the project of the file, not by where the agent stands', async () => {
+    const editFile = (file_path, extra) =>
+      call('Edit', { file_path, old_string: 'a', new_string: 'b' }, extra);
+    await failTests();
+    await editFile(join(OTHER_PROJECT, 'src/sum.js'));
+    await editFile(resolve(TEST_DIR, 'notes.md'));
+    expect(decisionOf(await proposeTests())).toBe('deny');
+    // The folder of the edited file does not exist yet.
+    await editFile(join(PROJECT, 'src/new/sum.js'), { cwd: OTHER_PROJECT });
+    expect(decisionOf(await proposeTests())).toBe('allowed');
+  });
+
+  it('stops two failing commands from releasing each other forever', async () => {
+    const failLint = () => call('Bash', { command: 'npm run lint' }, { error: 'exit 1' });
+    const decisions = [];
+    for (let round = 0; round < 4; round++) {
+      decisions.push(decisionOf(await failTests()), decisionOf(await failLint()));
+    }
+    // The first failure of the other command may have changed something.
+    expect(decisions.slice(0, 4)).toEqual(['allowed', 'allowed', 'allowed', 'allowed']);
+    expect(decisions.slice(4)).toEqual(['deny', 'deny', 'deny', 'deny']);
+    await editSource();
     expect(decisionOf(await proposeTests())).toBe('allowed');
   });
 
@@ -205,12 +231,35 @@ describe('releasing an exact-repeat block', () => {
     expect(decisionOf(await propose())).toBe('deny');
     await call('mcp__browser__navigate', { url: 'http://localhost:3000' });
     expect(decisionOf(await propose())).toBe('allowed');
+  });
 
+  it.each([
+    'mcp__ide__executeCode',
+    'mcp__fs__writeFile',
+    'mcp__fs__save_file',
+    'mcp__vscode__applyEdits',
+    'mcp__x__set_env_var',
+    'mcp__x__start_server',
+    'mcp__serena__insert_after_symbol',
+    'mcp__github__update_issue_list',
+  ])('counts a successful %s call as a change', async tool => {
     await failTests();
-    await call('mcp__browser__navigate', { url: 'http://localhost:3000' });
+    await call(tool, { value: 'refused' }, { error: 'refused' });
     expect(decisionOf(await proposeTests())).toBe('deny');
-    await call('mcp__filesystem__write_file', { path: join(PROJECT, 'src/sum.js'), content: 'x' });
+    await call(tool, { value: 'accepted' });
     expect(decisionOf(await proposeTests())).toBe('allowed');
+  });
+
+  it.each([
+    'mcp__github__get_file_contents',
+    'mcp__github__issue_read',
+    'mcp__github__github_search_code',
+    'mcp__fs__listDirectory',
+    'mcp__playwright__browser_snapshot',
+  ])('does not count %s, which only reads', async tool => {
+    await failTests();
+    await call(tool, { value: 'x' });
+    expect(decisionOf(await proposeTests())).toBe('deny');
   });
 
   it('records what released the block and lets the outcome be closed normally', async () => {
