@@ -191,10 +191,41 @@ function derivedRows(db: Database, table: DerivedTable, episodeIds: string[]): M
   );
 }
 
+const FILLER_PREFIX = 'free_page_filler:';
+const FILLER_PAGES = 1000;
+
+/**
+ * Overwrites the free pages of the file. A forget or a merge of the keyword
+ * index frees a page with the text still on it, where a later purge of the row
+ * does not find it. Rows of zeroes take up every free page and are deleted
+ * again. Any left by a purge that stopped in between go as well.
+ */
+function overwriteFreePages(db: Database): void {
+  // An overflow page has the number of the next one in front of its content.
+  const room = Number(db.pragma('page_size', { simple: true })) - 4;
+  const fill = db.prepare('INSERT INTO audrey_config (key, value) VALUES (?, zeroblob(?))');
+  inTurns(db, () => {
+    const free = Number(db.pragma('freelist_count', { simple: true }));
+    if (free > 0) {
+      requestLogTruncation(db);
+      fill.run(FILLER_PREFIX + generateId(), Math.min(free, FILLER_PAGES) * room);
+    }
+    return free > FILLER_PAGES;
+  });
+  const fillers = db.prepare('SELECT key FROM audrey_config WHERE key GLOB ? LIMIT 2');
+  const drop = db.prepare('DELETE FROM audrey_config WHERE key = ?');
+  inTurns(db, () => {
+    const [filler, another] = fillers.all(`${FILLER_PREFIX}*`) as Array<{ key: string }>;
+    if (filler) drop.run(filler.key);
+    return another !== undefined;
+  });
+}
+
 /**
  * SQLite and FTS5 leave deleted content on their pages until something else
- * overwrites it. Zero it while a purge runs, then empty the write-ahead log,
- * as the purge asked in its own transaction.
+ * overwrites it. Zero it while a purge runs, and what earlier writes left on
+ * free pages after it. Then empty the write-ahead log, as the purge asked in
+ * its own transaction.
  */
 function overwritingDeleted<T>(db: Database, run: () => T): T {
   const previous = Number(db.pragma('secure_delete', { simple: true }));
@@ -202,6 +233,11 @@ function overwritingDeleted<T>(db: Database, run: () => T): T {
   db.pragma('secure_delete = ON');
   try {
     result = run();
+    try {
+      if (result !== null) overwriteFreePages(db);
+    } catch {
+      // The purge is done, and the next one overwrites what is still there.
+    }
   } finally {
     db.pragma(`secure_delete = ${previous === 2 ? 'FAST' : previous}`);
   }

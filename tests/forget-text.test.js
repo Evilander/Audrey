@@ -927,4 +927,58 @@ describe('text of a deleted memory', () => {
       ).toBe(0);
     });
   });
+
+  describe('in the database file', () => {
+    it('is overwritten on pages that a forget had freed', async () => {
+      await audrey.closeAsync();
+      rmSync(join(TEST_DIR, 'audrey.db'));
+      audrey = new Audrey({
+        dataDir: TEST_DIR,
+        agent: 'claude-code',
+        embedding: { provider: 'mock', dimensions: 384 },
+      });
+      // More than fits on one page, with the text at the end.
+      const long = `${'x '.repeat(3000)}${VAULT}`;
+      const { ids } = await consolidate(['desk note 0', 'note 1', 'note 2', 'note 3', long]);
+      // The principle quotes every note, so it is hidden with any of them.
+      audrey.forget(ids[0]);
+
+      audrey.forget(ids[4], { purge: true });
+
+      expect(placesHolding(audrey.db)).toEqual([]);
+      await audrey.closeAsync();
+      expect(filesHolding()).toEqual([]);
+    });
+
+    it('is overwritten on more free pages than one turn takes', async () => {
+      const id = await note('temporary note');
+      const add = audrey.db.prepare('INSERT INTO audrey_config (key, value) VALUES (?, ?)');
+      for (let i = 0; i < 6; i++) add.run(`scratch ${i}`, `${VAULT} `.repeat(20_000));
+      audrey.db.exec("DELETE FROM audrey_config WHERE key LIKE 'scratch %'");
+      const free = () => Number(audrey.db.pragma('freelist_count', { simple: true }));
+      const size = () => Number(audrey.db.pragma('page_count', { simple: true }));
+      const [freeBefore, sizeBefore] = [free(), size()];
+      expect(freeBefore).toBeGreaterThan(1000);
+
+      audrey.forget(id, { purge: true });
+
+      expect(free()).toBeGreaterThanOrEqual(freeBefore);
+      expect(size() - sizeBefore).toBeLessThan(5);
+      const fillers = audrey.db.prepare("SELECT key FROM audrey_config WHERE key LIKE '%fill%'");
+      expect(fillers.all()).toEqual([]);
+      await audrey.closeAsync();
+      expect(filesHolding()).toEqual([]);
+    });
+
+    it('is no longer padded by a purge that stopped partway', async () => {
+      audrey.db.exec(
+        "INSERT INTO audrey_config (key, value) VALUES ('free_page_filler:old', zeroblob(9000))",
+      );
+
+      audrey.purge();
+
+      const keys = audrey.db.prepare('SELECT key FROM audrey_config').all();
+      expect(keys.map(row => row.key)).not.toContain('free_page_filler:old');
+    });
+  });
 });
