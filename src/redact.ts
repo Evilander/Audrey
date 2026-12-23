@@ -358,7 +358,8 @@ function readsSecret(value: string): boolean {
  * holds it, a documentation placeholder, a type annotation, the path of a
  * directory or key file, or a marker from a rule that ran earlier and knew
  * what kind of credential it was. Only where a shell reads the value does $NAME
- * say where it is. In a URL, in JSON or in single quotes it is the value.
+ * say where the secret is. In a URL, JSON, prose or single quotes it can be the
+ * secret itself.
  */
 function isPlaceholder(value: string, expands: boolean): boolean {
   if (!value.replace(MARKER_SYMBOL, '')) return true;
@@ -409,14 +410,6 @@ function looksOpaque(value: string): boolean {
   );
 }
 
-/** A type, an encoding, a version, a grammar rule or, without quotes, a property. */
-function isCode(value: string, quote: string): boolean {
-  return (
-    /^(?:u?int|float|utf|base|sha|oauth)-?\d{1,4}$|^v?\d+(?:\.\d+)+$|^\d\*[a-z]+$/i.test(value) ||
-    (quote === '' && /^[a-z_]+\d?(?:\.[a-z_]+)+$/i.test(value))
-  );
-}
-
 function isSubstitution(value: string): boolean {
   return /^(?:\$\(|\x60)/.test(value);
 }
@@ -425,6 +418,14 @@ function isSubstitution(value: string): boolean {
 function holdsOpaque(value: string): boolean {
   if (!isSubstitution(value)) return looksOpaque(value);
   return value.split(/[^A-Za-z0-9._~+-]+/).some(looksOpaque);
+}
+
+/** A type, an encoding, a version, a grammar rule or, without quotes, a property. */
+function isCode(value: string, quote: string): boolean {
+  return (
+    /^(?:u?int|float|utf|base|sha|oauth)-?\d{1,4}$|^v?\d+(?:\.\d+)+$|^\d\*[a-z]+$/i.test(value) ||
+    (quote === '' && /^[a-z_]+\d?(?:\.[a-z_]+)+$/i.test(value))
+  );
 }
 
 // Words that follow an option's name in help text and error messages.
@@ -689,7 +690,7 @@ const RULES: RedactionRule[] = [
         : /^pass/i.test(name)
           ? secret.length >= 4 && (close !== '' || !isPlainWord(secret))
           : looksOpaque(secret);
-      if (!isSecret || isPlaceholder(secret, true)) return match;
+      if (!isSecret || isPlaceholder(secret, false)) return match;
       return `${prefix}${open}[REDACTED:password_assignment]${stop}${close}`;
     },
   },

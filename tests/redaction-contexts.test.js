@@ -110,6 +110,7 @@ describe('what a shell puts in place of a password', () => {
     `os.environ["DB_PASSWORD"] = "$HUNTER"`,
     "mysql -uroot -p'$HUNTER' app",
     "export DB_PASSWORD='$HUNTER'",
+    'the password is $HUNTER',
   ])('redacts %s', expectRedacted);
 
   it.each([
