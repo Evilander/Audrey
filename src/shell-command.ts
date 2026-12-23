@@ -1421,15 +1421,17 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'gawk':
     case 'mawk':
     case 'nawk':
-      // A program file cannot be inspected; inline programs must not
-      // redirect, pipe, or call system().
+      // A program file or an included library cannot be inspected, and `-i
+      // inplace` edits; inline programs must not redirect, pipe, or call system().
       return {
         readOnly:
-          !usesShortFlag(args, 'fE') &&
+          !usesShortFlag(args, 'fEil') &&
           !args.some(
             arg =>
               arg.startsWith('--file') ||
               arg.startsWith('--exec') ||
+              arg.startsWith('--include') ||
+              arg.startsWith('--load') ||
               arg.includes('>') ||
               arg.includes('|') ||
               arg.includes('system'),
