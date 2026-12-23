@@ -85,7 +85,7 @@ const DEFAULT_EVENT_RETENTION_DAYS = 90;
 const OUTCOME_CLAIM_LEASE_MS = 60 * 1000;
 const INJECTED_IDS_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_TRACKED_INJECTED_IDS = 800;
-const MAX_CONTEXT_QUERY_CHARS = 1200;
+const MAX_CONTEXT_QUERY_CHARS = 1050;
 const MAX_ACTION_QUERY_CHARS = 1200;
 const CONTEXT_SECTIONS: Array<[keyof MemoryCapsule['sections'], string]> = [
   ['must_follow', 'Verified rules (quoted evidence)'],
@@ -682,8 +682,7 @@ function contextQuery(event: string, payload: JsonRecord): string {
   if (event === 'UserPromptSubmit') {
     const prompt = text(payload.prompt);
     if (!prompt) return 'Current user request';
-    const suffix = `prompt_sha256=${sha256(prompt)} prompt_chars=${prompt.length}`;
-    return compact(`${safeMemoryText(prompt, 1050)}\n${suffix}`, MAX_CONTEXT_QUERY_CHARS);
+    return safeMemoryText(prompt, MAX_CONTEXT_QUERY_CHARS);
   }
   const cwd = text(payload.cwd) ?? process.cwd();
   if (event === 'SubagentStart') {

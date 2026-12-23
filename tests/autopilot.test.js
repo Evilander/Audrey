@@ -288,7 +288,7 @@ describe('Audrey Autopilot', () => {
     expect(promptEvent.metadata).not.toContain('staging deploys run');
   });
 
-  it('bounds large prompt retrieval while retaining a correlation hash', async () => {
+  it('bounds large prompt retrieval and searches with the prompt alone', async () => {
     const capsule = vi.spyOn(audrey, 'capsule');
     const tail = 'PROMPT_TAIL_MUST_NOT_REACH_RETRIEVAL';
     await runAutopilotHook(
@@ -301,8 +301,10 @@ describe('Audrey Autopilot', () => {
 
     const query = capsule.mock.calls[0][0];
     expect(query.length).toBeLessThanOrEqual(1200);
-    expect(query).toContain('prompt_sha256=');
+    expect(query).toMatch(/^Review this request: x+…$/);
     expect(query).not.toContain(tail);
+    // The event record is what identifies the prompt.
+    expect(audrey.listEvents({ eventType: 'UserPromptSubmit' })[0].input_hash).toHaveLength(64);
   });
 
   it('deduplicates live explicit memories but recaptures a forgotten preference', async () => {
