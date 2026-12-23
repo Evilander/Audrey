@@ -114,7 +114,8 @@ export function projectNamespace(cwd: string): string {
  * it into a different path.
  */
 export function absoluteDirectory(value: string, base = process.cwd()): string {
-  const path = value.replace(/^~(?=$|[\\/])/, () => homedir());
+  // join, not text replacement: on Windows the home directory uses backslashes.
+  const path = /^~(?=$|[\\/])/.test(value) ? join(homedir(), value.slice(1)) : value;
   return isAbsolute(path) || win32.isAbsolute(path) ? path : resolve(base, path);
 }
 
