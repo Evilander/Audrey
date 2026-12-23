@@ -10,9 +10,16 @@
  */
 
 import { statSync } from 'node:fs';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { absolutePath, expandBraces, NOWHERE, readSmallFile, UNKNOWN } from './action-path.js';
+import {
+  absolutePath,
+  expandBraces,
+  NOWHERE,
+  readSmallFile,
+  UNKNOWN,
+  userName,
+} from './action-path.js';
 import { checkoutRoot } from './project.js';
 import {
   shellCommandSegments,
@@ -29,6 +36,8 @@ export interface CommandWord {
   filled?: boolean;
   /** What the shell fills in here may be several words. */
   open?: boolean;
+  /** What it fills in is not just a variable this command never set, which holds a name. */
+  strange?: boolean;
 }
 
 export type Variables = Map<string, string[]>;
@@ -41,17 +50,27 @@ export interface ReadCommand {
   /** Text it is given on its input. */
   stdin: string[];
   piped: boolean;
+  /** The operators between the command before and this one. */
+  separators: string[];
   /** Directories it may run in: more than one after a `cd` that may fail. */
   directories: string[];
   variables: Variables;
-  budget: { left: number };
+  budget: Budget;
+}
+
+/** What reading one action may still cost, shared by everything nested in it. */
+export interface Budget {
+  /** How many more commands may be read. */
+  left: number;
+  /** When to give up, on the clock of `performance.now`. */
+  until: number;
 }
 
 export interface ReaderStart {
   directories?: string[];
   variables?: Variables;
-  /** How many more commands may be read inside this one, shared by all of them. */
-  budget?: { left: number };
+  budget?: Budget;
+  definesNames?: boolean;
 }
 
 // Past these a command is not read at all. A hook has seconds to answer, and
@@ -59,6 +78,7 @@ export interface ReaderStart {
 const MAX_COMMANDS = 2000;
 const MAX_WORDS = 10_000;
 const MAX_NESTED_READS = 500;
+const MAX_READING_MS = 3000;
 const MAX_VARIANTS = 16;
 const MAX_DIRECTORIES = 4;
 const ASSIGNMENT = /^([A-Za-z_]\w*)(?:\[[^\]]*\])?(\+?)=([^]*)$/;
@@ -69,8 +89,15 @@ const EXPANSION =
 // A `$` in front of one of these is only a dollar sign.
 const PLAIN_DOLLAR = /^(?:$|[\s/.,:)"'|%^+=\]])/;
 
+export const newBudget = (): Budget => ({
+  left: MAX_NESTED_READS,
+  until: performance.now() + MAX_READING_MS,
+});
+
+const isSpent = ({ left, until }: Budget): boolean => left < 0 || performance.now() > until;
+
 /** The branch checked out at a directory, from its HEAD. */
-function currentBranch(directory: string): string | undefined {
+export function currentBranch(directory: string): string | undefined {
   try {
     const root = checkoutRoot(directory);
     const git = join(root, '.git');
@@ -87,12 +114,20 @@ function currentBranch(directory: string): string | undefined {
 const PRINTS_NAME =
   /^\s*(?:npm (?:bin|root|prefix)(?: -g)?|brew --prefix(?: [\w@.-]+)?|go env \w+|xcode-select -p|uname(?: -\w)?)\s*$/;
 
+// These print settings for the shell that evaluates them, and no command that a
+// rule could be about.
+const PRINTS_SETUP =
+  /^\s*(?:(?:\/opt\/homebrew\/bin\/|\/usr\/local\/bin\/|\/home\/linuxbrew\/\.linuxbrew\/bin\/)?brew shellenv|ssh-agent(?: -s)?|(?:fnm|opam|luarocks) (?:env|path)|(?:pyenv|rbenv|nodenv|jenv|goenv|starship|zoxide|atuin) init|direnv (?:hook|export)|mise (?:activate|env)|rtx activate|dircolors)(?: [\w= -]+)?\s*$/;
+
 /** What a substitution prints, for the few commands whose output is known beforehand. */
 function outputOf(body: string, shell: Shell): string {
+  // Unless the command has given one of those names to something else.
+  if (PRINTS_SETUP.test(body) && !shell.definesNames) return ':';
   const commands = readCommand(body, {
     directories: shell.directories,
     variables: shell.variables,
     budget: shell.budget,
+    definesNames: shell.definesNames,
   });
   const [command] = commands ?? [];
   if (!command || commands!.length > 1 || command.targets.length > 0 || command.inputs.length > 0)
@@ -112,7 +147,7 @@ function outputOf(body: string, shell: Shell): string {
     case 'mktemp':
       return join(tmpdir(), 'mktemp');
     case 'whoami':
-      return userInfo().username;
+      return userName() ?? UNKNOWN;
     case 'date':
       return (args.find(arg => arg.startsWith('+'))?.slice(1) ?? '0').replace(/%-?\w/g, '0');
     case 'git':
@@ -131,17 +166,21 @@ function outputOf(body: string, shell: Shell): string {
 }
 
 class Shell {
+  /** The command defines a function or an alias, or says where to look for programs. */
+  readonly definesNames: boolean;
   directories: string[];
   variables: Variables;
-  readonly budget: { left: number };
+  readonly budget: Budget;
   private previous = UNKNOWN;
   private readonly outer: Array<{ directories: string[]; previous: string }> = [];
 
   constructor({
     directories = [NOWHERE],
     variables = new Map(),
-    budget = { left: MAX_NESTED_READS },
+    budget = newBudget(),
+    definesNames = false,
   }: ReaderStart) {
+    this.definesNames = definesNames;
     this.budget = budget;
     this.directories = directories;
     this.variables = new Map(variables);
@@ -171,7 +210,7 @@ class Shell {
         return ['sh'];
       case 'USER':
       case 'LOGNAME':
-        return [userInfo().username];
+        return [userName() ?? UNKNOWN];
       default:
         return [UNKNOWN];
     }
@@ -190,6 +229,8 @@ class Shell {
   private expand(word: ShellWord): CommandWord[][] {
     const { quoted } = word;
     const texts = word.expands ? expandBraces(word.text) : [word.text];
+    if (word.expands && texts[0] === UNKNOWN)
+      return [[{ text: UNKNOWN, filled: true, open: true }]];
     if (!word.live) return [texts.map(text => ({ text: showSigns(text), quoted }))];
     let variants: CommandWord[][] = [[]];
     const splitsAt = word.expands ? this.fieldSeparators() : [/\s+/];
@@ -204,6 +245,7 @@ class Shell {
               quoted,
               filled: true,
               ...(splits && open ? { open } : {}),
+              ...(open ? { strange: open } : {}),
             }),
           ),
         );
@@ -384,10 +426,12 @@ export function readCommand(command: string, start: ReaderStart = {}): ReadComma
   const segments = shellCommandSegments(command);
   if (!segments || segments.length > MAX_COMMANDS) return undefined;
   if (segments.reduce((sum, { words }) => sum + words.length, 0) > MAX_WORDS) return undefined;
-  const shell = new Shell(start);
+  const definesNames =
+    start.definesNames || /\(\s*\)|\b(?:function|alias|hash)\b|\bPATH\+?=/.test(command);
+  const shell = new Shell({ ...start, definesNames });
   // A long text read over and over costs as much as many short ones.
   shell.budget.left -= 1 + Math.floor(segments.length / 10);
-  if (shell.budget.left < 0) return undefined;
+  if (isSpent(shell.budget)) return undefined;
   const patterns = casePatterns(segments);
   const conditions = conditionParts(segments);
   const commands: ReadCommand[] = [];
@@ -400,6 +444,7 @@ export function readCommand(command: string, start: ReaderStart = {}): ReadComma
       else if (operator === ')' && !(place === 0 && closesPattern)) shell.leave();
     }
     if (patterns.has(index) || conditions.has(index)) continue;
+    if (isSpent(shell.budget)) return undefined;
 
     const variants = shell.expandAll(segment.words);
     // `files=(a b)` reaches us as an assignment and then words in parentheses.
@@ -424,6 +469,7 @@ export function readCommand(command: string, start: ReaderStart = {}): ReadComma
         inputs: shell.texts(segment.inputs),
         stdin: segment.stdin.map(text => shell.texts([{ ...text, expands: false }]).join('\n')),
         piped: segment.piped,
+        separators: segment.separators,
         directories: shell.directories,
         variables: new Map(shell.variables),
         budget: shell.budget,

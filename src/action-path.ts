@@ -8,8 +8,16 @@
  * name it matches, and an unknown part may be anything.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type Dirent,
+  type Stats,
+} from 'node:fs';
 import { homedir, userInfo } from 'node:os';
+import { basename, dirname } from 'node:path';
 
 /** Whether something applies, when the action may not say enough to tell. */
 export type Match = 'no' | 'maybe' | 'yes';
@@ -46,16 +54,70 @@ export function bestMatch<T>(items: Iterable<T>, match: (item: T) => Match): Mat
   return best;
 }
 
-/** `a{b,c}` -> ab, ac. A range such as `{1..9}` is left for the shell to know. */
+interface BraceList {
+  start: number;
+  end: number;
+  items: string[];
+}
+
+/** The first `{a,b}` that stands in no other. */
+function outermostList(text: string): BraceList | undefined {
+  const open: Array<{ start: number; commas: number[] }> = [];
+  let found: BraceList | undefined;
+  for (let at = 0; at < text.length; at++) {
+    const sign = text[at];
+    if (sign === '{') open.push({ start: at, commas: [] });
+    else if (sign === ',') open.at(-1)?.commas.push(at);
+    else if (sign === '}') {
+      const list = open.pop();
+      // `${X,,}` is a variable.
+      if (!list || list.commas.length === 0 || text[list.start - 1] === '$') continue;
+      const cuts = [list.start, ...list.commas, at];
+      const items = cuts.slice(1).map((cut, index) => text.slice(cuts[index]! + 1, cut));
+      found = { start: list.start, end: at + 1, items };
+      // One that is still open may turn out not to be a list.
+      if (open.length === 0) return found;
+    }
+  }
+  return found;
+}
+
+/**
+ * `a{b,c}` -> ab, ac. A range such as `{1..9}` is left for the shell to know,
+ * and so is a word that comes to more than `limit` of them: every level of
+ * nesting could double the work.
+ */
 export function expandBraces(text: string, limit = 32): string[] {
-  const list = /\{([^{}]*,[^{}]*)\}/.exec(text);
-  if (!list) return [text.replace(/\{[^{}\s]+\.\.[^{}\s]+\}/g, UNKNOWN)];
-  const [before, after] = [text.slice(0, list.index), text.slice(list.index + list[0].length)];
-  return list[1]!
-    .split(',')
-    .slice(0, limit)
-    .flatMap(item => expandBraces(`${before}${item}${after}`, limit))
-    .slice(0, limit);
+  const words: string[] = [];
+  const open = [text];
+  for (let steps = 0; open.length > 0; steps++) {
+    if (steps > 2 * limit || words.length + open.length > limit) return [UNKNOWN];
+    const next = open.shift()!;
+    const list = outermostList(next);
+    if (!list) words.push(next.replace(/\{[^{}\s]+\.\.[^{}\s]+\}/g, UNKNOWN));
+    else {
+      const [before, after] = [next.slice(0, list.start), next.slice(list.end)];
+      open.unshift(...list.items.slice(0, limit + 1).map(item => `${before}${item}${after}`));
+    }
+  }
+  return words;
+}
+
+/** Nothing for a user the system has no entry for, as in some containers. */
+export function userName(): string | undefined {
+  try {
+    return userInfo().username;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Where `~user` leads. `~+` is the directory the shell is in. */
+function homeOf(user = ''): string {
+  if (user === '' || user === basename(homedir()) || user === userName()) return homedir();
+  if (user === '+') return '.';
+  if (user === 'root') return process.platform === 'darwin' ? '/var/root' : '/root';
+  return `${dirname(homedir())}/${user}`;
 }
 
 /** `~`, `$HOME` and `~me` are the home directory; `~someone` is not. */
@@ -63,13 +125,15 @@ const spelledOut = (path: string): string =>
   path
     .normalize('NFC')
     .replace(/^file:\/\//i, '')
-    .replace(/^(?:~([^\\/]*)|\$HOME|\$\{HOME\})(?=[\\/]|$)/, (home, user?: string) =>
-      user && user !== userInfo().username ? home : homedir(),
-    )
+    .replace(/^(?:~([^\\/]*)|\$HOME|\$\{HOME\})(?=[\\/]|$)/, (_, user?: string) => homeOf(user))
     .replace(/[\\/]+/g, '/')
     .replace(/^[A-Z]:(?=\/|$)/, drive => drive.toLowerCase());
 
 const isAbsolute = (path: string): boolean => /^(?:\/|[a-z]:(?:\/|$)|\uE002)/.test(path);
+
+// macOS shows its data volume under two names, and no link leads from one to
+// the other.
+const OTHER_NAME = process.platform === 'darwin' ? /^\/System\/Volumes\/Data(?=\/|$)/i : undefined;
 
 /** Resolves a path against `directory`, following `.` and `..` as text. */
 export function absolutePath(path: string, directory = NOWHERE): string {
@@ -80,7 +144,9 @@ export function absolutePath(path: string, directory = NOWHERE): string {
     if (part === '..') parts.pop();
     else if (part && part !== '.') parts.push(part);
   }
-  return /^(?:[a-z]:|\uE002)/.test(full) ? parts.join('/') : `/${parts.join('/')}`;
+  if (/^(?:[a-z]:|\uE002)/.test(full)) return parts.join('/');
+  const absolute = `/${parts.join('/')}`;
+  return OTHER_NAME ? absolute.replace(OTHER_NAME, '') || '/' : absolute;
 }
 
 const realPaths = new Map<string, string>();
@@ -140,7 +206,7 @@ function patternParts(pattern: string): PatternPart[] {
  * retries them one by one, and a dozen stars take minutes. A glob the shell
  * expands leaves out names that start with a dot, so `action` does as well.
  */
-function patternsOverlap(rule: string, action: string): boolean {
+function patternsOverlap(rule: string, action: string, takesHidden = false): boolean {
   const [a, b] = [patternParts(rule), patternParts(action)];
   const width = b.length + 1;
   const seen = new Uint8Array((a.length + 1) * width);
@@ -161,7 +227,7 @@ function patternsOverlap(rule: string, action: string): boolean {
     if (right && (right.any || right.run)) visit(i, j + 1);
     if (!left || !right) continue;
     const startsName = i === 0 || a[i - 1]!.text.endsWith('/');
-    const hidden = left.text === '.' && startsName && (right.run || right.one);
+    const hidden = !takesHidden && left.text === '.' && startsName && (right.run || right.one);
     const both =
       (takes(left, right.text) && !right.any && !right.run) ||
       (takes(right, left.text) && !left.any && !left.run && !hidden);
@@ -195,6 +261,8 @@ export interface PathContext {
   directories: string[];
   /** The checkout it runs in, which a rule's relative path starts from. */
   root: string;
+  /** Names the action leaves out of what it goes through. */
+  except?: string[];
 }
 
 // `/`, `~`, `.` and `*` name one place. Read as a prefix or a glob, a rule
@@ -215,60 +283,196 @@ function insideRoot(path: string, root: string): string | undefined {
 }
 
 const GLOB = /\*+|\?|\[[^\]/]+\]/g;
+const isGlob = (path: string): boolean => path.search(GLOB) !== -1;
+
+/** The folder a glob starts from. */
+function globFolder(form: string): string {
+  const parts = form.split('/');
+  return parts.slice(0, parts.findIndex(isGlob)).join('/') || '/';
+}
+
+const MAX_ENTRIES = 4000;
+const MAX_LISTED = 12_000;
+// Nobody writes a rule about what is in these, and they hold most of the files.
+const NOT_WORTH_A_LOOK = new Set(['node_modules', '.git']);
+
+function statOf(path: string): Stats | undefined {
+  try {
+    return statSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+const listings = new Map<string, Dirent[]>();
+let listed = 0;
+
+/** What is in a folder. Undefined once an action has led to more than there is time to read. */
+function entriesOf(folder: string): Dirent[] | undefined {
+  const known = listings.get(folder);
+  if (known || listed > MAX_LISTED) return known;
+  if (listings.size === 0) {
+    setImmediate(() => {
+      listings.clear();
+      listed = 0;
+    });
+  }
+  let entries: Dirent[] = [];
+  try {
+    entries = readdirSync(folder, { withFileTypes: true });
+  } catch {
+    // Nothing can be found in a folder that cannot be read.
+  }
+  listed += entries.length + 1;
+  listings.set(folder, entries);
+  return entries;
+}
+
+/**
+ * Looks for something at or below a path, nearest first. "maybe" when there is
+ * more than it can go through in the time a hook has.
+ */
+export function look(start: string, isIt: (path: string, isFolder: boolean) => boolean): Match {
+  const found = statOf(start);
+  if (!found) return 'no';
+  if (isIt(start, found.isDirectory())) return 'yes';
+  const folders = found.isDirectory() ? [start] : [];
+  let seen = 0;
+  for (let next = 0; next < folders.length; next++) {
+    const folder = folders[next]!;
+    const entries = entriesOf(folder);
+    if (!entries) return 'maybe';
+    for (const entry of entries) {
+      seen += 1;
+      if (seen > MAX_ENTRIES) return 'maybe';
+      const path = `${folder === '/' ? '' : folder}/${entry.name}`;
+      if (isIt(path, entry.isDirectory())) return 'yes';
+      if (entry.isDirectory() && !NOT_WORTH_A_LOOK.has(entry.name)) folders.push(path);
+    }
+  }
+  return 'no';
+}
+
+/** Whether a name or path with wildcards, as `--exclude` or `find` take them, fits a path. */
+export function fitsFilter(filter: string, path: string): boolean {
+  const pattern = filter.replace(/^(?:\.?\/)+/, '').replace(/\/$/, '');
+  // The dot of a hidden file is a character like any other here.
+  return [`**/${pattern}`, `**/${pattern}/**`].some(form => patternsOverlap(path, form, true));
+}
+
+interface NamedPlaces {
+  places: string[];
+  /** Everything below the folder was seen. */
+  complete: boolean;
+}
+
+const namedPlaces = new Map<string, NamedPlaces>();
+
+/** Everything below a folder that a rule names, without what lies inside of that. */
+function placesBelow(
+  folder: string,
+  wanted: string,
+  holds: (path: string) => boolean,
+): NamedPlaces {
+  const key = `${folder}\n${wanted}`;
+  const known = namedPlaces.get(key);
+  if (known) return known;
+  if (namedPlaces.size === 0) setImmediate(() => namedPlaces.clear());
+  const places: string[] = [];
+  const seen = look(folder, path => {
+    if (holds(path) && !places.some(place => path.startsWith(`${place}/`))) places.push(path);
+    return places.length > MAX_PLACES;
+  });
+  const found = { places, complete: seen === 'no' };
+  namedPlaces.set(key, found);
+  return found;
+}
+
+const MAX_PLACES = 200;
 
 /**
  * Whether a glob takes in something a rule names, by looking at what is there:
- * `build/*` would match a `dist` in build, and there rarely is one.
+ * `build/*` would match a `dist` in build, and there rarely is one. `places`
+ * are where the rule's file or folder would be.
  */
-function globReaches(form: string, wanted: string, holds: (path: string) => boolean): Match {
-  if (form.startsWith(NOWHERE)) return holds(form) ? 'maybe' : 'no';
-  const parts = form.split('/');
-  const first = parts.findIndex(part => part.search(GLOB) !== -1);
-  const folder = parts.slice(0, first).join('/') || '/';
-  if (first < parts.length - 1 || parts[first]!.startsWith('**')) {
-    return !wanted.includes('*') && existsSync(`${folder}/${wanted}`) && holds(form) ? 'yes' : 'no';
+function globReaches(
+  form: string,
+  wanted: string,
+  places: string[],
+  holds: (path: string) => boolean,
+  except: string[] = [],
+): Match {
+  if (!holds(form)) return 'no';
+  if (form.startsWith(NOWHERE)) return 'maybe';
+  const folder = globFolder(form);
+  const takesIn = (path: string): boolean =>
+    patternsOverlap(path, form) && !except.some(filter => fitsFilter(filter, path));
+  const inPlaces = bestMatch(new Set(places), place => look(place, takesIn));
+  if (inPlaces === 'yes') return inPlaces;
+  const below = placesBelow(folder, wanted, holds);
+  const inside = bestMatch(below.places, place => look(place, takesIn));
+  if (inside === 'yes' || below.complete) return eitherMatch(inPlaces, inside);
+  // Too much to go through. What is known then is what the glob can be called.
+  const canName = places.some(place => patternsOverlap(basename(place), basename(form)));
+  return canName ? 'maybe' : eitherMatch(inPlaces, inside);
+}
+
+const identities = new Map<string, string | undefined>();
+
+/** What a path leads to on disk, whatever it is called: a hard link has the same. */
+function identityOf(path: string): string | undefined {
+  if (!identities.has(path)) {
+    if (identities.size === 0) setImmediate(() => identities.clear());
+    const found = statOf(path);
+    identities.set(path, found?.isFile() ? `${found.dev}:${found.ino}` : undefined);
   }
-  try {
-    const found = readdirSync(folder).some(
-      name => patternsOverlap(name, parts[first]!) && holds(`${folder}/${name}`),
-    );
-    return found ? 'yes' : 'no';
-  } catch {
-    return 'no';
-  }
+  return identities.get(path);
+}
+
+function isSameFile(place: string, path: string): boolean {
+  const identity = identityOf(place);
+  return identity !== undefined && identityOf(path) === identity;
+}
+
+// The user wrote the rule, so its braces are not there to waste time.
+const MAX_RULE_FORMS = 256;
+
+/** Whether a file or folder of this name could be the one a rule names. */
+export function mayName(pattern: string, name: string): boolean {
+  if (!pattern.endsWith(KIND_OF_FILE)) return patternsOverlap(basename(pattern), name);
+  const kind = pattern.slice(0, -KIND_OF_FILE.length);
+  return [`*${kind}`, `${kind}.*`].some(names => patternsOverlap(names, name));
 }
 
 /** Whether an action's path is the one a rule names, or lies inside it. */
 export function pathMatches(pattern: string, path: string, context: PathContext): Match {
   if (pattern.endsWith(KIND_OF_FILE)) {
     // `.env files` are .env and .env.local; `.sql files` are named *.sql.
-    const kind = pattern.slice(0, -KIND_OF_FILE.length);
     return everyForm(path, context, form =>
-      testPath(form.split('/').pop()!, name =>
-        [`*${kind}`, `${kind}.*`].some(names => patternsOverlap(names, name)),
-      ),
+      testPath(form.split('/').pop()!, name => mayName(pattern, name)),
     );
   }
   if (namesPlace(pattern)) return samePlace(pattern, path, context);
-  return bestMatch(expandBraces(pattern), one => {
+  return bestMatch(expandBraces(pattern, MAX_RULE_FORMS), one => {
     const spelled = spelledOut(one);
     const wanted = placeOf(spelled.replace(/\/$/, ''));
-    const holds = (rule: string) => (form: string) =>
+    const holds = (rule: string, form: string): boolean =>
       patternsOverlap(rule, form) || (!wanted.includes('*') && patternsOverlap(`${rule}/**`, form));
-    if (isAbsolute(spelled) || /^\.{1,2}\//.test(spelled)) {
-      const rule = absolutePath(wanted, context.root);
-      return bestMatch(new Set([rule, realPath(rule)]), form =>
-        everyForm(path, context, candidate => testPath(candidate, holds(form))),
-      );
-    }
+    const isFixed = isAbsolute(spelled) || /^\.{1,2}\//.test(spelled);
+    const place = absolutePath(wanted, context.root);
+    const forms = [...new Set([place, realPath(place)])];
     const roots = new Set([context.root, realPath(context.root)]);
     const names = (form: string): boolean => {
+      if (isFixed) return forms.some(rule => holds(rule, form));
       const inside = [...roots].map(root => insideRoot(form, root)).find(Boolean);
-      return holds(`**/${wanted}`)(inside ?? form.replace(/^\//, ''));
+      return holds(`**/${wanted}`, inside ?? form.replace(/^\//, ''));
     };
     return everyForm(path, context, form => {
       const named = testPath(form.replace(GLOB, SOMETHING), names);
-      return named === 'no' && form.search(GLOB) !== -1 ? globReaches(form, wanted, names) : named;
+      if (named !== 'no') return named;
+      if (!isGlob(form)) return forms.some(rule => isSameFile(rule, form)) ? 'yes' : 'no';
+      const places = [...forms, ...(isFixed ? [] : [absolutePath(wanted, globFolder(form))])];
+      return globReaches(form, one, wanted.includes('*') ? [] : places, names, context.except);
     });
   });
 }

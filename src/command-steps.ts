@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { absolutePath, NOWHERE, readSmallFile, UNKNOWN } from './action-path.js';
 import {
   readCommand,
+  type Budget,
   type CommandWord,
   type ReadCommand,
   type ReaderStart,
@@ -380,7 +381,7 @@ interface Site {
   settled: boolean;
   /** Virtual environments this action created before it. */
   environments: string[];
-  budget?: { left: number };
+  budget?: Budget;
   /** Reads a command inside this one. */
   read(command: string, start?: StepsStart): Step[];
 }

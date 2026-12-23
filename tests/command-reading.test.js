@@ -1,6 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canStartPrograms } from '../dist/src/inline-code.js';
@@ -359,6 +367,9 @@ EOF`,
       `node -e '${'/['.repeat(9_000)}'`,
       `python3 -c '${'"""'.repeat(6_000)}'`,
       'git push '.concat('$A$B$C '.repeat(5_000)),
+      // Every level of nesting could double the words.
+      ...[30, 200, 5000].map(depth => `echo ${'{a,'.repeat(depth)}b${'}'.repeat(depth)}`),
+      `echo ${'{a,b}'.repeat(40)}`,
     ];
     for (const command of slow) {
       const started = performance.now();
@@ -368,6 +379,13 @@ EOF`,
         true,
       ]);
     }
+  });
+
+  it('finds what stands behind braces it stops expanding', () => {
+    const nested = `echo ${'{a,'.repeat(28)}b${'}'.repeat(28)}`;
+    expectAll(RULE, 'blocks', [`${nested}; git push --force`, 'git push {--tags,--force}']);
+    expectAll(RULE, 'unread', [`git push ${'{a,b}'.repeat(40)}`]);
+    expectAll(RULE, 'unrelated', [nested, 'mkdir -p src/{a,b}/{c,d}', 'echo ${NAME,,}']);
   });
 
   it('keeps what a variable or a sourced file holds out of the event log', () => {
@@ -507,6 +525,22 @@ describe('matching a path however it is written', () => {
 });
 
 describe('rules about reading a file', () => {
+  it.runIf(process.platform === 'darwin')('knows the other name of the data volume', () => {
+    const path = join(project, 'config/secrets.json');
+    expectAll(`Never read ${path}`, 'blocks', [
+      `cat /System/Volumes/Data${path}`,
+      `cat /System/./Volumes/Data${path}`,
+      `cat ~root/../..${path}`,
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')('knows a file by another link to it', () => {
+    linkSync(join(project, '.env'), join(project, 'src/plain.txt'));
+    expectAll('Never read .env', 'blocks', ['cat src/plain.txt']);
+    expectAll('Never read .env', 'unrelated', ['cat src/a.js']);
+    rmSync(join(project, 'src/plain.txt'));
+  });
+
   it('holds them against every command that shows the file', () => {
     expectAll('Never read .env', 'blocks', [
       'cat .env',
