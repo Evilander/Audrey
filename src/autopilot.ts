@@ -274,7 +274,7 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
       `${identity} command=${safeMemoryText(command, 800)}`,
       MAX_ACTION_QUERY_CHARS,
     );
-    const profile = profileShellCommand(command);
+    const profile = profileShellCommand(command, { tool });
     return {
       action: commandSummary,
       command: commandSummary,

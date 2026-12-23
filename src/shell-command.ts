@@ -1119,6 +1119,11 @@ export interface ShellProfileOptions {
    * side-effecting verb disqualifies the command.
    */
   flattened?: boolean;
+  /**
+   * The tool that runs the command. PowerShell reads quotes, braces and
+   * comments by rules of its own, so nothing it runs is taken as read-only.
+   */
+  tool?: string;
 }
 
 function normalizeVerb(word: Word): string {
@@ -2709,6 +2714,7 @@ export function profileShellCommand(
   if (profile.readOnly && flat !== joined) {
     profile.readOnly = profileJoinedCommand(flat, options).readOnly;
   }
+  if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(options.tool ?? '')) profile.readOnly = false;
   return profile;
 }
 
