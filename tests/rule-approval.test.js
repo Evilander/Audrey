@@ -105,7 +105,7 @@ describe('an action that needs approval on a host that cannot ask', () => {
     'do it',
     'you can push now',
     'retry the push',
-    'yes. Then summarise what changed.',
+    'yes, thanks. Go ahead.',
   ])('takes "%s" for a yes', async answer => {
     await typeRule(RULE);
     await propose('git push');
@@ -125,6 +125,17 @@ describe('an action that needs approval on a host that cannot ask', () => {
     'wait',
     'retry the tests',
     'explain the diff',
+    'yes, leave it',
+    'yes, skip it',
+    'Yes, forget it.',
+    'yes, drop it',
+    'yes, undo that',
+    'Yes, that is wrong. Revert it.',
+    'yes. The build is broken though',
+    'yes, run the tests',
+    'yes, and commit',
+    'yeah right',
+    'yes. Then summarise what changed.',
   ])('does not take "%s" for a yes', async answer => {
     await typeRule(RULE);
     await propose('git push');

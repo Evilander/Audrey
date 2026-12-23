@@ -898,7 +898,6 @@ function updateUserIntent(
   prompt: string,
   payload: JsonRecord,
   options: AutopilotHookOptions,
-  mayApprove: boolean,
 ): void {
   const key = retryIntentKey(audrey, payload, options.host);
   const requestKey = approvalRequestKey(audrey, payload, options.host);
@@ -907,7 +906,7 @@ function updateUserIntent(
   if (requests.length > 0) dropConfig(audrey, requestKey);
   const retry = promptAcknowledgesRetry(prompt);
   // A "yes" to several requests does not say which. The next one asks again.
-  const [request] = requests.length === 1 && mayApprove ? requests : [];
+  const [request] = requests.length === 1 ? requests : [];
   const approved = request && promptApproves(prompt, request.words) ? request.action : undefined;
   if (!retry && approved === undefined) {
     dropConfig(audrey, key);
@@ -978,11 +977,10 @@ function requestApproval(
 
 const AGREES =
   /^(?:(?:please|ok|okay|sure) )?(?:yes|yep|yeah|y|approved?|agreed|granted|confirmed|allowed?|go ahead|go for it|do it|do that|proceed|please do|you (?:may|can)|you have (?:my )?(?:ok|approval|permission)|permission granted|i (?:approve|agree|allow)|run it|retry|re-?run|try (?:it |that )?again|lgtm)\b/;
-// Said alone, or with nothing but words about the action, these agree as well.
-// "OK, now look at the tests" does not.
+// These say less than a yes, and agree when nothing else is spoken of.
 const ASSENTS = /^(?:ok|okay|k|sure|fine|alright|all right)\b/;
 const HOLDS_BACK =
-  /\b(?:no|nope|not|never|don'?t|cannot|can'?t|won'?t|stop|wait|hold|cancel|abort|deny|denied|refuse|instead|unless|except|but|until|later|before|after|first|only|if|maybe)\b|\?/;
+  /\b(?:no|nope|not|never|don'?t|cannot|can'?t|won'?t|stop|wait|hold|cancel|abort|deny|denied|refuse|instead|unless|except|but|until|later|before|after|first|only|if|maybe|leave|skip|forget|drop|undo|revert|wrong|broken|though|although|however|right)\b|\?/;
 const AGREEMENT_FILLER = new Set(
   (
     'yes yep yeah y ok okay k sure fine alright all right approve approved agree agreed granted ' +
@@ -994,8 +992,9 @@ const AGREEMENT_FILLER = new Set(
 
 /**
  * Whether the user's answer agrees to the action they were asked about. It has
- * to open with a yes and speak of nothing else in that breath: "yes, push" does
- * for a push, "yes publish" does not. Anything that holds back is a no.
+ * to open with a yes and speak of nothing else: "yes, push" does for a push,
+ * "yes publish" and "yes, run the tests" do not. Anything that holds back is a
+ * no. An answer that does not pass costs the user one more question.
  */
 function promptApproves(prompt: string, words: string[]): boolean {
   const answer = compact(prompt, 2000)
@@ -1010,8 +1009,7 @@ function promptApproves(prompt: string, words: string[]): boolean {
     .map(clause => clause.trim())
     .filter(Boolean);
   const [first = ''] = clauses;
-  if (AGREES.test(first)) return isAbout(first);
-  return ASSENTS.test(first) && clauses.every(isAbout);
+  return (AGREES.test(first) || ASSENTS.test(first)) && clauses.every(isAbout);
 }
 
 function directRetryAcknowledgement(payload: JsonRecord): boolean {
@@ -1168,7 +1166,7 @@ async function contextForHook(
   }
 
   if (turn && !automatic) {
-    updateUserIntent(audrey, turn.text, payload, options, turn.origin !== 'headless');
+    updateUserIntent(audrey, turn.text, payload, options);
   }
   const capturedMemoryIds = await captureStatements(audrey, statements, payload, options.host);
   audrey.observeTool({
