@@ -68,10 +68,10 @@ const env = {
   AUDREY_LLM_PROVIDER: 'mock',
 };
 
-function run(label, args, { cwd = root, input, statuses = [0] } = {}) {
+function run(label, args, { cwd = root, input, statuses = [0], extraEnv = {} } = {}) {
   const result = spawnSync(process.execPath, [cli, ...args], {
     cwd,
-    env,
+    env: { ...env, ...extraEnv },
     encoding: 'utf8',
     timeout: 60_000,
     input,
@@ -87,9 +87,11 @@ function run(label, args, { cwd = root, input, statuses = [0] } = {}) {
 
 const project = join(tempRoot, 'project');
 
-function hook(event, payload, cwd = project) {
+// Packets are off unless a setting turns them on, so a check that reads one asks for them.
+function hook(event, payload, cwd = project, packetMode = 'always') {
   const output = run(`hook ${event}`, ['hook', '--host', 'claude-code', '--event', event], {
     cwd,
+    extraEnv: packetMode ? { AUDREY_PACKET_MODE: packetMode } : {},
     input: JSON.stringify({ hook_event_name: event, session_id: `smoke-${cwd}`, cwd, ...payload }),
   });
   return JSON.parse(output).hookSpecificOutput?.additionalContext ?? '';
@@ -157,6 +159,9 @@ async function checkProjectMemory() {
 
   if (!hook('UserPromptSubmit', { prompt: content }).includes('smoke-marker')) {
     fail('a memory saved over MCP was not injected in its own project');
+  }
+  if (hook('UserPromptSubmit', { prompt: content }, project, null) !== '') {
+    fail('the prompt hook added context although no setting asked for packets');
   }
   if (hook('UserPromptSubmit', { prompt: content }, other).includes('smoke-marker')) {
     fail('a memory saved over MCP was injected in another project');
