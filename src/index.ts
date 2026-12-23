@@ -59,6 +59,7 @@ export type {
   PreflightSeverity,
   PreflightWarning,
   PreflightWarningType,
+  UnenforceableRule,
 } from './preflight.js';
 export { buildReflexReport, buildReflexReportFromPreflight } from './reflexes.js';
 export type {

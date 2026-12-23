@@ -63,7 +63,7 @@ describe('Memory Preflight', () => {
     expect(result.recommended_actions.length).toBeGreaterThan(0);
   });
 
-  it('keeps user-verified risks at high severity even when tagged tool-failure', async () => {
+  it('cautions about a user-verified risk even when it is tagged tool-failure', async () => {
     await audrey.encode({
       content: 'Deploying without draining the queue corrupts in-flight jobs',
       source: 'told-by-user',
@@ -78,11 +78,13 @@ describe('Memory Preflight', () => {
     });
 
     // The user's warning does not parse as an Autopilot failure record, so it
-    // must not be tool-matched away or downgraded to medium.
+    // must not be tool-matched away. It says what can go wrong, not what is
+    // forbidden, and names nothing that would lift a block.
     const risk = result.warnings.find(w => w.type === 'risk');
     expect(risk).toBeDefined();
-    expect(risk.severity).toBe('high');
+    expect(risk.severity).toBe('medium');
     expect(risk.message).toContain('draining the queue');
+    expect(result.decision).toBe('caution');
   });
 
   it('does not let an unverified risk-tagged memory hard-block a strict session', async () => {
@@ -424,120 +426,55 @@ describe('Memory Preflight', () => {
     expect(result.recent_failures[0].last_error_summary).toMatch(/spawn EPERM/i);
   });
 
-  it('skips the tagged must-follow recall sweep when no must-follow tag exists anywhere', async () => {
-    const originalRecall = audrey.recall.bind(audrey);
+  it('finds every rule without a second recall, however the store ranks them', async () => {
     const recallCalls = [];
+    const originalRecall = audrey.recall.bind(audrey);
     audrey.recall = (...args) => {
       recallCalls.push(args);
       return originalRecall(...args);
     };
-
-    try {
-      await audrey.preflight('run a routine command', {
-        tool: 'Bash',
-        includeCapsule: false,
-      });
-    } finally {
-      audrey.recall = originalRecall;
+    const ids = [];
+    for (const content of [
+      'Must-follow: never publish release artifacts.',
+      'Must-follow: never delete the audit log directory.',
+    ]) {
+      ids.push(
+        await audrey.encode({
+          content,
+          source: 'direct-observation',
+          tags: ['must-follow', 'release'],
+          salience: 1,
+          context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
+        }),
+      );
     }
 
-    const taggedCalls = recallCalls.filter(([, options]) => options?.tags?.includes('must-follow'));
-    expect(taggedCalls).toHaveLength(0);
-  });
-
-  it('still runs the tagged sweep once a must-follow memory exists anywhere', async () => {
-    // Mock embeddings hash text with no semantic signal, so with enough
-    // low-salience noise the real target only ranks into the capsule's own
-    // top-K by chance — same setup as the "buried under noise" test above.
-    // This keeps must_follow empty and forces reliance on the tagged sweep.
-    for (let i = 0; i < 200; i++) {
-      await audrey.encode({
-        content: `Irrelevant background memory ${i}: preference note with no release safety value.`,
-        source: 'direct-observation',
-        tags: ['noise'],
-        salience: 0.05,
-      });
-    }
-    await audrey.encode({
-      content: 'Must-follow: never publish without a signed receipt.',
-      source: 'direct-observation',
-      tags: ['must-follow', 'release'],
-      salience: 1,
+    // The capsule has room for one of the two.
+    const result = await audrey.preflight('publish release artifacts and delete the audit log', {
+      tool: 'Bash',
+      limit: 1,
     });
 
-    const originalRecall = audrey.recall.bind(audrey);
-    const recallCalls = [];
-    audrey.recall = (...args) => {
-      recallCalls.push(args);
-      return originalRecall(...args);
-    };
-
-    try {
-      await audrey.preflight('run a routine command', {
-        tool: 'Bash',
-        includeCapsule: false,
-      });
-    } finally {
-      audrey.recall = originalRecall;
-    }
-
-    const taggedCalls = recallCalls.filter(([, options]) => options?.tags?.includes('must-follow'));
-    expect(taggedCalls.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it('runs the sweep even when the capsule already surfaced a must-follow rule', async () => {
-    // One rule the capsule's own recall ranks easily, and a second buried
-    // under noise so it can only reach the report through the tagged sweep.
-    // Pre-fix, one capsule hit suppressed the sweep entirely and the second
-    // rule vanished.
-    const visibleId = await audrey.encode({
-      content: 'Must-follow: verify the release checksum before publishing artifacts.',
-      source: 'direct-observation',
-      tags: ['must-follow', 'release'],
-      salience: 1,
-      context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
-    });
-    for (let i = 0; i < 200; i++) {
-      await audrey.encode({
-        content: `Irrelevant background memory ${i}: preference note with no release safety value.`,
-        source: 'direct-observation',
-        tags: ['noise'],
-        salience: 0.05,
-      });
-    }
-    const buriedId = await audrey.encode({
-      content: 'Must-follow: never delete the audit log directory.',
-      source: 'direct-observation',
-      tags: ['must-follow', 'delete'],
-      salience: 1,
-      context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
-    });
-
-    const originalRecall = audrey.recall.bind(audrey);
-    const recallCalls = [];
-    audrey.recall = (...args) => {
-      recallCalls.push(args);
-      return originalRecall(...args);
-    };
-
-    let result;
-    try {
-      result = await audrey.preflight('verify the release checksum before publishing artifacts', {
-        tool: 'Bash',
-      });
-    } finally {
-      audrey.recall = originalRecall;
-    }
-
-    const taggedCalls = recallCalls.filter(([, options]) => options?.tags?.includes('must-follow'));
-    expect(taggedCalls.length).toBeGreaterThanOrEqual(1);
-
+    expect(recallCalls).toHaveLength(1);
+    expect(result.capsule.sections.must_follow).toHaveLength(1);
     const mustFollowIds = result.warnings
       .filter(w => w.type === 'must_follow')
       .map(w => w.evidence_id);
-    expect(mustFollowIds).toContain(visibleId);
-    expect(mustFollowIds).toContain(buriedId);
-    // Deduped: a rule the capsule already surfaced is not warned twice.
-    expect(mustFollowIds.filter(id => id === visibleId)).toHaveLength(1);
+    expect(mustFollowIds.sort()).toEqual(ids.sort());
+  });
+
+  it('says so when the rules cannot be read', async () => {
+    audrey.db.exec('DROP TABLE memory_anchors');
+    await audrey.encode({
+      content: 'Never publish release artifacts.',
+      source: 'direct-observation',
+      tags: ['must-follow'],
+      context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
+    });
+    const result = await audrey.preflight('format the docs', { tool: 'Bash', strict: true });
+    expect(result.decision).toBe('block');
+    expect(
+      result.warnings.some(w => /could not check the must-follow rules/i.test(w.message)),
+    ).toBe(true);
   });
 });

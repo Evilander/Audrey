@@ -4,7 +4,8 @@
  */
 
 import Database from './sqlite.js';
-import { namespaceMatcher } from './project.js';
+import { namespaceMatcher, projectNamespace } from './project.js';
+import { EDIT_TOOLS, mcpReadingVerb } from './tool-names.js';
 import { generateId } from './ulid.js';
 import { requireAgent } from './utils.js';
 import { createHash } from 'node:crypto';
@@ -329,6 +330,15 @@ const READ_ONLY_FAILURE = `(
        ELSE 0 END
 )`;
 
+// Either flag marks a command the shell classifier recognised as read-only:
+// Autopilot's own, or the one a receipt carries for an action checked directly.
+const LOOKS_ONLY = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN COALESCE(json_extract(metadata, '$.read_only'), 0) = 1
+            OR COALESCE(json_extract(metadata, '$.guard_looks_only'), 0) = 1
+       ELSE 0 END
+)`;
+
 export function exactActionHistory(
   db: Database,
   options: ExactActionHistoryOptions,
@@ -353,6 +363,227 @@ export function exactActionHistory(
       actorAgent,
       ...(options.since ? { since: options.since } : {}),
     }) as MemoryEvent[];
+}
+
+export interface ProjectChange {
+  id: string;
+  tool: string;
+}
+
+export interface ProjectChangeOptions {
+  /** The latest failure of the action that is being proposed again. */
+  failure: MemoryEvent;
+  /** When the first of its unresolved failures was recorded. */
+  failingSince: string;
+  actionKey: string;
+  tool: string;
+  cwd?: string;
+}
+
+// Host tools that only look. The installed hooks never report them, but a
+// custom integration can.
+const LOOKING_TOOLS = new Set([
+  'read',
+  'notebookread',
+  'grep',
+  'glob',
+  'ls',
+  'webfetch',
+  'websearch',
+  'toolsearch',
+  'todowrite',
+]);
+
+function mcpServer(tool: string): string | undefined {
+  return tool.startsWith('mcp__') ? tool.split('__')[1] : undefined;
+}
+
+/**
+ * Whether a recorded tool call could have changed what the failed action will
+ * do next time. The log says which tool ran and how it ended, not what it
+ * touched, so anything that cannot be ruled out counts: a block has to rest on
+ * nothing having changed. An edit or MCP call that failed did nothing. A shell
+ * command that failed may still have done its work, because its exit status is
+ * only the last command's. An MCP tool whose name says it reads is ruled out,
+ * except on the failed action's own server, whose state any call may move.
+ */
+function couldChangeResult(tool: string, failed: boolean, failedTool: string): boolean {
+  const name = tool.toLowerCase();
+  const server = mcpServer(name);
+  if (server !== undefined) {
+    if (failed) return false;
+    return server === mcpServer(failedTool.toLowerCase()) || !mcpReadingVerb(tool);
+  }
+  if (EDIT_TOOLS.has(name)) return !failed;
+  return !LOOKING_TOOLS.has(name);
+}
+
+const EDITED_PROJECTS = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN json_extract(metadata, '$.edited_projects') END
+)`;
+
+/**
+ * Whether recorded work belongs to the project at `cwd`: by the files it
+ * edited where they were noted, and by where the agent stood otherwise.
+ */
+function projectFilter(
+  cwd: string | undefined,
+): (row: { cwd: string | null; edited: string | null }) => boolean {
+  if (!cwd) return () => true;
+  const namespace = projectNamespace(cwd);
+  const inProject = namespaceMatcher(cwd);
+  return ({ cwd: stood, edited }) =>
+    edited === null
+      ? stood !== null && inProject(stood)
+      : (JSON.parse(edited) as unknown[]).includes(namespace);
+}
+
+/**
+ * The latest recorded change in the failed action's project since that action
+ * last started: a file edit or a command that is not known to be read-only.
+ * Counting from the start, not from the failure, keeps an edit made while a
+ * long command ran. A command that keeps failing alongside this one is not a
+ * change, or two broken commands could be retried in turn forever. One range
+ * scan over created_at, and only Guard's exact-repeat path calls it, so an
+ * ordinary action never pays for it.
+ */
+export function latestProjectChange(
+  db: Database,
+  options: ProjectChangeOptions,
+): ProjectChange | undefined {
+  const started = options.failure.receipt_id
+    ? (db
+        .prepare('SELECT id, created_at FROM memory_events WHERE id = ?')
+        .get(options.failure.receipt_id) as Pick<MemoryEvent, 'id' | 'created_at'> | undefined)
+    : undefined;
+  const since = started ?? options.failure;
+  const rows = db
+    .prepare(
+      `
+      SELECT tool_name AS tool, cwd, ${EDITED_PROJECTS} AS edited, outcome = 'failed' AS failed,
+             CASE WHEN outcome = 'failed' THEN action_key END AS failed_key,
+             MAX(id) AS latest_change
+      FROM memory_events
+      WHERE created_at >= @since
+        AND (created_at > @since OR id > @sinceId)
+        AND event_type IN ('PostToolUse', 'PostToolUseFailure')
+        AND tool_name IS NOT NULL
+        AND COALESCE(outcome, 'unknown') NOT IN ('blocked', 'skipped')
+        AND (action_key IS NULL OR action_key <> @actionKey)
+        AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
+        AND NOT ${LOOKS_ONLY}
+      GROUP BY tool_name, cwd, edited, failed, failed_key
+      ORDER BY latest_change DESC
+    `,
+    )
+    .all({
+      since: since.created_at,
+      sinceId: since.id,
+      actionKey: options.actionKey,
+    }) as Array<{
+    tool: string;
+    cwd: string | null;
+    edited: string | null;
+    failed: number | null;
+    failed_key: string | null;
+    latest_change: string;
+  }>;
+  const countFailures = db.prepare(
+    `SELECT COUNT(*) AS failures FROM memory_events
+     WHERE action_key = ? AND outcome = 'failed' AND created_at >= ?`,
+  );
+  const keepsFailing = (key: string | null): boolean =>
+    key !== null &&
+    (countFailures.get(key, options.failingSince) as { failures: number }).failures > 1;
+  const inProject = projectFilter(options.cwd);
+  const change = rows.find(
+    row =>
+      couldChangeResult(row.tool, row.failed === 1, options.tool) &&
+      inProject(row) &&
+      !keepsFailing(row.failed_key),
+  );
+  return change ? { id: change.latest_change, tool: change.tool } : undefined;
+}
+
+const MAX_RECORDED_COMMANDS = 1000;
+const COMMAND_OPERATIONS = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN json_extract(metadata, '$.command_operations') END
+)`;
+
+/** When a file of this project was last edited, as the id of the event. */
+function latestEdit(db: Database, options: { since: string; cwd?: string }): string | undefined {
+  const rows = db
+    .prepare(
+      `
+      SELECT cwd, ${EDITED_PROJECTS} AS edited, MAX(id) AS latest
+      FROM memory_events
+      WHERE created_at >= @since
+        AND event_type = 'PostToolUse'
+        AND COALESCE(outcome, 'unknown') IN ('succeeded', 'unknown')
+        AND LOWER(tool_name) IN (SELECT value FROM json_each(@editTools))
+        AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
+      GROUP BY cwd, edited
+      ORDER BY latest DESC
+    `,
+    )
+    .all({ since: options.since, editTools: JSON.stringify([...EDIT_TOOLS]) }) as Array<{
+    cwd: string | null;
+    edited: string | null;
+    latest: string;
+  }>;
+  return rows.find(projectFilter(options.cwd))?.latest;
+}
+
+/**
+ * The commands each shell action in this project ran, newest first. Guard
+ * notes them on the outcome; one that failed did not do what a rule asks for.
+ * COALESCE keeps the planner off the outcome index, which matches most of the
+ * table, and on the created_at range. The project's directories are found
+ * first so that work elsewhere cannot use up the limit.
+ */
+export function recordedCommands(
+  db: Database,
+  options: { since: string; cwd?: string; sinceLastEdit?: boolean },
+): string[][] {
+  const edit = options.sinceLastEdit ? latestEdit(db, options) : undefined;
+  const directories = options.cwd
+    ? (
+        db
+          .prepare(
+            `SELECT DISTINCT cwd FROM memory_events
+             WHERE created_at >= ? AND event_type = 'PostToolUse' AND cwd IS NOT NULL`,
+          )
+          .all(options.since) as Array<{ cwd: string }>
+      )
+        .map(row => row.cwd)
+        .filter(namespaceMatcher(options.cwd))
+    : [];
+  const rows = db
+    .prepare(
+      `
+      SELECT ${COMMAND_OPERATIONS} AS commands
+      FROM memory_events
+      WHERE created_at >= @since
+        AND id > @edit
+        AND event_type = 'PostToolUse'
+        AND COALESCE(outcome, 'unknown') IN ('succeeded', 'unknown')
+        AND ${options.cwd ? 'cwd IN (SELECT value FROM json_each(@directories))' : 'cwd IS NULL'}
+        AND ${COMMAND_OPERATIONS} IS NOT NULL
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${MAX_RECORDED_COMMANDS}
+    `,
+    )
+    .all({
+      since: options.since,
+      edit: edit ?? '',
+      directories: JSON.stringify(directories),
+    }) as Array<{ commands: string }>;
+  return rows
+    .map(row => JSON.parse(row.commands) as unknown)
+    .filter((commands): commands is string[] => Array.isArray(commands))
+    .map(commands => commands.filter(command => typeof command === 'string'));
 }
 
 export function listEvents(db: Database, query: EventQuery = {}): MemoryEvent[] {

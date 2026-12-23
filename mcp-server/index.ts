@@ -59,6 +59,7 @@ import {
   resolveDataDir,
   resolveEmbeddingProvider,
   resolveLLMProvider,
+  DEFAULT_AGENT,
   resolveConfiguredAgent,
 } from './config.js';
 import {
@@ -72,6 +73,7 @@ import {
   type HookScope,
   type HostHookApplyResult,
 } from './hooks.js';
+import { rulesCommand } from './rules-cli.js';
 import {
   initializeEmbeddingProvider,
   isAdminToolsEnabled,
@@ -4639,6 +4641,30 @@ async function promoteCli(): Promise<void> {
   }
 }
 
+async function rulesCli(): Promise<void> {
+  const dataDir = resolveDataDir(process.env);
+  if (!existsSync(dataDir)) {
+    console.log('[audrey] No data yet - fresh start.');
+    return;
+  }
+  // Rules are read by tag, so no embedding model has to load.
+  const dimensions = readStoredDimensions(dataDir) ?? 8;
+  const audrey = new Audrey({
+    dataDir,
+    agent: process.env['AUDREY_AGENT'] || DEFAULT_AGENT,
+    embedding: { provider: 'mock', dimensions },
+  });
+  try {
+    const output = rulesCommand(audrey, process.argv.slice(3), {
+      cwd: process.cwd(),
+      canRemove: process.stdin.isTTY === true || isAdminToolsEnabled(process.env),
+    });
+    process.stdout.write(`${output}\n`);
+  } finally {
+    await audrey.closeAsync();
+  }
+}
+
 function canonicalEntryPath(path: string): string {
   const resolved = resolve(path);
   try {
@@ -4673,6 +4699,7 @@ const KNOWN_SUBCOMMANDS = [
   'hook',
   'promote',
   'impact',
+  'rules',
 ] as const;
 
 async function chatgptAuthCli(): Promise<void> {
@@ -4747,6 +4774,7 @@ Commands:
   guard-after                   Record a guarded action outcome (--receipt, --outcome, --override-reason)
   impact                        Show closed-loop feedback metrics (--window N, --limit N, --json)
   promote                       Promote rules from observed traces (--dry-run to preview)
+  rules                         List the must-follow rules in this project (rules remove <id> to drop one)
 
   (no command)                  Start the MCP stdio server (used by MCP hosts)
 
@@ -4890,6 +4918,11 @@ if (isDirectRun) {
     promoteCli().catch(err => {
       console.error('[audrey] promote failed:', err);
       process.exit(1);
+    });
+  } else if (subcommand === 'rules') {
+    rulesCli().catch(err => {
+      console.error(`[audrey] rules: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
     });
   } else {
     // Unknown subcommand or no subcommand. The MCP server reads stdio from the host

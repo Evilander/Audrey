@@ -408,7 +408,7 @@ describe('Audrey Autopilot', () => {
     mkdirSync(join(PROJECT_A, 'src'), { recursive: true });
     writeFileSync(target, 'export const enabled = false;');
     const policyId = await audrey.encode({
-      content: 'Never modify uniquely-named-auth-gate.ts without a signed approval receipt.',
+      content: 'Never modify uniquely-named-auth-gate.ts by hand.',
       source: 'direct-observation',
       tags: ['must-follow', 'security'],
       context: { cwd: PROJECT_A, [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },

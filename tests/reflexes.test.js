@@ -47,7 +47,7 @@ describe('Memory Reflexes', () => {
 
   it('can include the underlying preflight report for explainability', async () => {
     await audrey.encode({
-      content: 'Never deploy Audrey without checking the package tarball first.',
+      content: 'Never deploy Audrey by hand.',
       source: 'direct-observation',
       tags: ['must-follow', 'release'],
       context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
@@ -66,7 +66,7 @@ describe('Memory Reflexes', () => {
 
   it('builds reflexes from an existing preflight without running preflight again', async () => {
     await audrey.encode({
-      content: 'Never deploy Audrey without checking the package tarball first.',
+      content: 'Never deploy Audrey by hand.',
       source: 'direct-observation',
       tags: ['must-follow', 'release'],
       context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
