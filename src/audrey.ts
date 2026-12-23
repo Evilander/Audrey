@@ -112,8 +112,8 @@ import {
   type GroundingReport,
   type VerifyAnchorsOptions,
 } from './grounding.js';
-import { absoluteDirectory, checkoutRoot } from './project.js';
-import { placeCallerMemory } from './project-memory.js';
+import { absoluteDirectory, checkoutRoot, projectNamespace } from './project.js';
+import { memoryIdBelongsToProject, placeCallerMemory } from './project-memory.js';
 
 export type ValidateErrorCode =
   'PREFLIGHT_NOT_FOUND' | 'PREFLIGHT_WRONG_TYPE' | 'LINEAGE_REJECTED' | 'ACTION_KEY_MISMATCH';
@@ -141,6 +141,7 @@ interface StatusRow {
 }
 
 interface AffectRow {
+  id: string;
   affect: string;
 }
 
@@ -966,30 +967,45 @@ export class Audrey extends EventEmitter {
     identityLimit = 5,
     scope = 'agent',
     agent = this.agent,
+    projectNamespace: project,
+    includePrivate = true,
   }: GreetingOptions = {}): Promise<GreetingResult> {
     const memoryScope = resolveMemoryScope(scope, 'agent');
     const memoryAgent = requireAgent(agent, this.agent);
+    const publicClause = includePrivate ? '' : 'AND "private" = 0';
+    // A project's rows are picked out here rather than in SQL, so the limit
+    // has to wait until the others are gone.
+    const sqlLimit = (limit: number): number => (project ? -1 : limit);
+    const inProject = <Row extends { id: string }>(rows: Row[], limit: number): Row[] => {
+      if (!project) return rows;
+      const kept: Row[] = [];
+      for (const row of rows) {
+        if (kept.length >= limit) break;
+        if (memoryIdBelongsToProject(this, row.id, project, new Set(), memoryAgent)) kept.push(row);
+      }
+      return kept;
+    };
     const agentClause = memoryScope === 'agent' ? 'AND agent = ?' : '';
     const agentParam = memoryScope === 'agent' ? [memoryAgent] : [];
-    const recent = this.db
+    const recentRows = this.db
       .prepare(
         `SELECT id, content, source, tags, salience, created_at FROM episodes WHERE "private" = 0 AND superseded_by IS NULL ${agentClause} ORDER BY created_at DESC LIMIT ?`,
       )
-      .all(...agentParam, recentLimit) as GreetingEpisodeRow[];
+      .all(...agentParam, sqlLimit(recentLimit)) as GreetingEpisodeRow[];
 
-    const principles = this.db
+    const principleRows = this.db
       .prepare(
-        `SELECT id, content, salience, created_at FROM semantics WHERE state = ? ${agentClause} ORDER BY salience DESC LIMIT ?`,
+        `SELECT id, content, salience, created_at FROM semantics WHERE state = ? ${publicClause} ${agentClause} ORDER BY salience DESC LIMIT ?`,
       )
-      .all('active', ...agentParam, principleLimit) as GreetingPrincipleRow[];
+      .all('active', ...agentParam, sqlLimit(principleLimit)) as GreetingPrincipleRow[];
 
-    const identity = this.db
+    const identityRows = this.db
       .prepare(
         `SELECT id, content, tags, salience, created_at FROM episodes WHERE "private" = 1 AND superseded_by IS NULL ${agentClause} ORDER BY created_at DESC LIMIT ?`,
       )
-      .all(...agentParam, identityLimit) as GreetingIdentityRow[];
+      .all(...agentParam, sqlLimit(identityLimit)) as GreetingIdentityRow[];
 
-    const unresolved = this.db
+    const unresolvedRows = this.db
       .prepare(
         `SELECT id, content, tags, salience, created_at
          FROM episodes
@@ -1000,19 +1016,20 @@ export class Audrey extends EventEmitter {
          )
            AND salience > 0.3
            AND superseded_by IS NULL
+           ${publicClause}
            ${agentClause}
          ORDER BY created_at DESC
-         LIMIT 10`,
+         LIMIT ?`,
       )
-      .all(...agentParam) as GreetingUnresolvedRow[];
+      .all(...agentParam, sqlLimit(10)) as GreetingUnresolvedRow[];
 
     const rawAffectRows = this.db
       .prepare(
-        `SELECT affect FROM episodes WHERE affect IS NOT NULL AND affect != '{}' AND superseded_by IS NULL ${agentClause} ORDER BY created_at DESC LIMIT 20`,
+        `SELECT id, affect FROM episodes WHERE affect IS NOT NULL AND affect != '{}' AND superseded_by IS NULL ${agentClause} ORDER BY created_at DESC LIMIT ?`,
       )
-      .all(...agentParam) as AffectRow[];
+      .all(...agentParam, sqlLimit(20)) as AffectRow[];
 
-    const affectParsed = rawAffectRows
+    const affectParsed = inProject(rawAffectRows, 20)
       .map(r => {
         try {
           return JSON.parse(r.affect) as Affect;
@@ -1035,15 +1052,23 @@ export class Audrey extends EventEmitter {
       };
     }
 
-    const result: GreetingResult = { recent, principles, mood, unresolved, identity };
+    const result: GreetingResult = {
+      recent: inProject(recentRows, recentLimit),
+      principles: inProject(principleRows, principleLimit),
+      mood,
+      unresolved: inProject(unresolvedRows, 10),
+      identity: includePrivate ? inProject(identityRows, identityLimit) : [],
+    };
 
     if (context) {
-      result.contextual = await this.recall(context, {
-        limit: 5,
-        includePrivate: true,
+      const contextual = await this.recall(context, {
+        // Matches from other projects are dropped below, so look further.
+        limit: project ? 20 : 5,
+        includePrivate,
         scope: memoryScope,
         agent: memoryAgent,
       });
+      result.contextual = inProject(contextual, 5);
     }
 
     return result;
@@ -1394,16 +1419,24 @@ export class Audrey extends EventEmitter {
       );
     }
 
-    const candidates = findPromotionCandidates(this.db, {
+    const dryRun = options.dryRun ?? !options.yes;
+    const projectDir = pathResolve(options.projectDir ?? process.cwd());
+
+    // A rule file instructs every later session in the project it is written
+    // to, so by default only that project's own memories may become one.
+    const ranked = findPromotionCandidates(this.db, {
       minConfidence: options.minConfidence,
       minEvidence: options.minEvidence,
-      limit: options.limit,
+      limit: Infinity,
       target,
       agent: this.agent,
     });
+    const namespace = projectNamespace(projectDir);
+    const eligible = options.allProjects
+      ? ranked
+      : ranked.filter(({ memory_id }) => memoryIdBelongsToProject(this, memory_id, namespace));
+    const candidates = eligible.slice(0, options.limit ?? 20);
 
-    const dryRun = options.dryRun ?? !options.yes;
-    const projectDir = pathResolve(options.projectDir ?? process.cwd());
     // Guard against malicious project_dir from MCP/HTTP callers writing
     // .claude/rules/*.md to arbitrary locations — those files are read by
     // Claude Code on the next session, making this a persistent
@@ -1598,6 +1631,7 @@ export class Audrey extends EventEmitter {
         ...c,
         rendered_path: resolvedPaths[i]!,
       })),
+      other_projects: ranked.length - eligible.length,
       applied,
     };
     this.emit('promote', result);
@@ -1613,6 +1647,8 @@ export interface PromoteOptions {
   dryRun?: boolean;
   yes?: boolean;
   projectDir?: string;
+  /** Also take memories from other projects, or with no recorded project. */
+  allProjects?: boolean;
 }
 
 export interface PromotionCandidateWithPath extends PromotionCandidate {
@@ -1634,6 +1670,8 @@ export interface PromoteResult {
   project_dir: string;
   promoted_at: string;
   candidates: PromotionCandidateWithPath[];
+  /** Candidates left out because not all of their evidence is from this project. */
+  other_projects: number;
   applied: PromotionWriteResult[];
 }
 

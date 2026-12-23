@@ -39,7 +39,12 @@ import {
 } from '../src/autopilot.js';
 import { stripReservedTrustKeys, TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from '../src/trust.js';
 import { placeCallerMemory, type CallerMemoryOptions } from '../src/project-memory.js';
-import { absoluteDirectory, checkoutRoot, requestDirectory } from '../src/project.js';
+import {
+  absoluteDirectory,
+  checkoutRoot,
+  projectNamespace,
+  requestDirectory,
+} from '../src/project.js';
 import type {
   Affect,
   AudreyConfig,
@@ -452,7 +457,8 @@ async function impact(): Promise<void> {
 
 async function greeting(): Promise<void> {
   const dataDir = resolveDataDir(process.env);
-  const contextArg = process.argv[3] || undefined;
+  const contextArg = process.argv.slice(3).find(arg => arg && !arg.startsWith('--'));
+  const allProjects = cliHasFlag('--all-projects');
 
   if (!existsSync(dataDir)) {
     console.log('[audrey] No data yet - fresh start.');
@@ -484,6 +490,8 @@ async function greeting(): Promise<void> {
     }
     const result = await audrey.greeting({
       context: canUseResolvedEmbedding ? contextArg : undefined,
+      projectNamespace: allProjects ? undefined : projectNamespace(process.cwd()),
+      includePrivate: cliHasFlag('--private'),
     });
     const health = audrey.memoryStatus();
 
@@ -523,7 +531,7 @@ async function greeting(): Promise<void> {
     if (result.principles?.length > 0) {
       lines.push('Learned principles:');
       for (const p of result.principles) {
-        lines.push(`  - ${p.content}`);
+        lines.push(`  - ${terminalText(p.content)}`);
       }
       lines.push('');
     }
@@ -532,7 +540,7 @@ async function greeting(): Promise<void> {
     if (result.identity?.length > 0) {
       lines.push('Identity:');
       for (const m of result.identity) {
-        lines.push(`  - ${m.content}`);
+        lines.push(`  - ${terminalText(m.content)}`);
       }
       lines.push('');
     }
@@ -542,7 +550,7 @@ async function greeting(): Promise<void> {
       lines.push('Recent memories:');
       for (const r of result.recent) {
         const age = timeSince(r.created_at);
-        lines.push(`  - [${age}] ${r.content.slice(0, 200)}`);
+        lines.push(`  - [${age}] ${terminalText(r.content, 200)}`);
       }
       lines.push('');
     }
@@ -551,7 +559,7 @@ async function greeting(): Promise<void> {
     if (result.unresolved?.length > 0) {
       lines.push('Unresolved threads:');
       for (const u of result.unresolved) {
-        lines.push(`  - ${u.content.slice(0, 150)}`);
+        lines.push(`  - ${terminalText(u.content, 150)}`);
       }
       lines.push('');
     }
@@ -560,9 +568,13 @@ async function greeting(): Promise<void> {
     if ((result.contextual?.length ?? 0) > 0) {
       lines.push(`Context-relevant memories (query: "${contextArg}"):`);
       for (const c of result.contextual!) {
-        lines.push(`  - [${c.type}] ${c.content.slice(0, 200)}`);
+        lines.push(`  - [${c.type}] ${terminalText(c.content, 200)}`);
       }
       lines.push('');
+    }
+
+    if (!allProjects && result.recent.length === 0 && result.principles.length === 0) {
+      lines.push('No memories to show for this project. --all-projects shows the rest.');
     }
 
     console.log(lines.join('\n'));
@@ -3958,8 +3970,23 @@ async function main(): Promise<void> {
         .describe(
           'Absolute path to the project root where .claude/rules/ should be created. Defaults to process.cwd().',
         ),
+      all_projects: z
+        .boolean()
+        .optional()
+        .describe(
+          'Also take memories from other projects, or with no recorded project. Defaults to false.',
+        ),
     },
-    async ({ target, min_confidence, min_evidence, limit, dry_run, yes, project_dir }) => {
+    async ({
+      target,
+      min_confidence,
+      min_evidence,
+      limit,
+      dry_run,
+      yes,
+      project_dir,
+      all_projects,
+    }) => {
       try {
         requireAdminTools();
         const result = await audrey.promote({
@@ -3970,6 +3997,7 @@ async function main(): Promise<void> {
           dryRun: dry_run,
           yes,
           projectDir: project_dir,
+          allProjects: all_projects,
         });
         return toolResult(result);
       } catch (err) {
@@ -4645,6 +4673,7 @@ async function guardCli(): Promise<void> {
       tool: hookTool ?? args.tool,
       sessionId: args.sessionId ?? hookSessionId,
       cwd,
+      projectNamespace: projectNamespace(cwd),
       files:
         args.files.length > 0
           ? args.files
@@ -4794,6 +4823,7 @@ function parsePromoteArgs(argv: string[]): {
   dryRun?: boolean;
   yes?: boolean;
   projectDir?: string;
+  allProjects?: boolean;
   json?: boolean;
 } {
   const out: Record<string, unknown> = {};
@@ -4807,6 +4837,7 @@ function parsePromoteArgs(argv: string[]): {
     else if (token === '--dry-run') out.dryRun = true;
     else if (token === '--yes' || token === '-y') out.yes = true;
     else if (token === '--project-dir') out.projectDir = next();
+    else if (token === '--all-projects') out.allProjects = true;
     else if (token === '--json') out.json = true;
   }
   return out;
@@ -4829,6 +4860,7 @@ async function promoteCli(): Promise<void> {
       dryRun: args.dryRun ?? !args.yes,
       yes: args.yes,
       projectDir: args.projectDir,
+      allProjects: args.allProjects,
     });
 
     if (args.json) {
@@ -4843,8 +4875,13 @@ async function promoteCli(): Promise<void> {
       : `[audrey] promote - wrote ${appliedLabel} to ${result.project_dir}`;
     console.log(header);
     for (const line of agentLines(identity, '  ')) console.log(line);
+    if (result.other_projects > 0) {
+      const more = `${result.other_projects} more candidate${result.other_projects === 1 ? '' : 's'}`;
+      console.log(`  ${more} drew on other projects or on none; --all-projects includes them.`);
+    }
     if (result.candidates.length === 0) {
-      console.log('  (no candidates met the confidence/evidence thresholds)');
+      const source = result.other_projects > 0 ? ' from this project' : '';
+      console.log(`  (no candidates${source} met the confidence/evidence thresholds)`);
       return;
     }
     for (const c of result.candidates) {
@@ -4971,13 +5008,13 @@ Commands:
   dream                         Run consolidation + decay sweep
   ground                        Re-check stored claims against the current project
   reembed                       Recompute vectors after dimension/provider change
-  greeting                      Emit session-start briefing (used by host hooks)
+  greeting [context]            Print this project's recent memories (--all-projects, --private)
   reflect                       End-of-session memory capture from stdin transcript
   observe-tool                  Record a tool-trace event (--event, --tool, --outcome)
   guard                         Check memory before an action (--json, --tool, --strict, --acknowledge-prior-failure)
   guard-after                   Record a guarded action outcome (--receipt, --outcome, --override-reason)
   impact                        Show closed-loop feedback metrics (--window N, --limit N, --json)
-  promote                       Promote rules from observed traces (--dry-run to preview)
+  promote                       Write this project's memories as rules (--dry-run, --yes, --all-projects)
 
   mcp, or no command            Start the MCP stdio server (used by MCP hosts)
 

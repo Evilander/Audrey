@@ -61,7 +61,7 @@ export const TOOL_DESCRIPTIONS = {
   memory_reflexes:
     'The memory_preflight check as short trigger-and-response rules marked guide, warn or block, for when you want instructions rather than a report. Gives no receipt. Logs an event only if record_event is true and tool is given.',
   memory_promote:
-    "Write well-supported consolidated memories as Claude Code rules (.claude/rules/*.md). Lists candidates only, unless dry_run is false, or yes is true and dry_run unset. project_dir must be inside the server's working directory or AUDREY_PROMOTE_ROOTS. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
+    "Write this project's well-supported consolidated memories as Claude Code rules (.claude/rules/*.md). all_projects adds those from elsewhere. Lists candidates only, unless dry_run is false, or yes is true and dry_run unset. project_dir must be inside the server's working directory or AUDREY_PROMOTE_ROOTS. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
 } as const;
 
 export const memoryEncodeToolSchema = {

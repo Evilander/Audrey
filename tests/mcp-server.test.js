@@ -614,7 +614,7 @@ describe('CLI surface', () => {
       content: 'Never publish the strict CLI release without signed approval.',
       source: 'direct-observation',
       tags: ['must-follow', 'release'],
-      context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
+      context: { cwd: process.cwd(), [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
     });
     await store.closeAsync();
 

@@ -218,6 +218,8 @@ type RouteBody = {
   yes?: boolean;
   project_dir?: string;
   projectDir?: string;
+  all_projects?: boolean;
+  allProjects?: boolean;
 };
 
 type DreamRequestBody = {
@@ -873,6 +875,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
         dryRun: body.dry_run ?? body.dryRun,
         yes: body.yes,
         projectDir: body.project_dir ?? body.projectDir,
+        allProjects: body.all_projects ?? body.allProjects,
       };
       const result = await audrey.promote(options);
       return c.json(result);

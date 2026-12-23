@@ -8,7 +8,9 @@ import {
   claudeRuleHasProvenance,
 } from '../dist/src/rules-compiler.js';
 import { runAutopilotHook } from '../dist/src/autopilot.js';
+import { createApp } from '../dist/src/routes.js';
 import { PROMOTION_LEDGER_PREFIX } from '../dist/src/events.js';
+import { projectNamespace } from '../dist/src/project.js';
 import {
   existsSync,
   rmSync,
@@ -24,9 +26,30 @@ import { homedir } from 'node:os';
 const TEST_DIR = './test-promote-data';
 const PROJECT_DIR = './test-promote-project';
 
+// The episode a consolidated memory was built from decides its project.
+function seedEvidence(audrey, id, context = { projectNamespace: projectNamespace(PROJECT_DIR) }) {
+  audrey.db
+    .prepare(
+      `INSERT INTO episodes (id, content, source, agent, source_reliability, context, created_at)
+       VALUES (?, 'evidence', 'direct-observation', ?, 0.9, ?, ?)`,
+    )
+    .run(`${id}-evidence`, audrey.agent, JSON.stringify(context), new Date().toISOString());
+  return JSON.stringify([`${id}-evidence`]);
+}
+
 function seedProcedural(
   audrey,
-  { id, content, successes = 3, failures = 0, retrieval = 2, usage = 0, createdAt, triggers = [] },
+  {
+    id,
+    content,
+    successes = 3,
+    failures = 0,
+    retrieval = 2,
+    usage = 0,
+    createdAt,
+    triggers = [],
+    context,
+  },
 ) {
   const created = createdAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   audrey.db
@@ -38,7 +61,7 @@ function seedProcedural(
       created_at, last_reinforced_at, retrieval_count, interference_count,
       salience, usage_count, last_used_at
     ) VALUES (
-      @id, @content, @agent, 'active', @triggers, '[]',
+      @id, @content, @agent, 'active', @triggers, @evidenceIds,
       @successes, @failures, 'mock', '1',
       @created, @created, @retrieval, 0,
       0.7, @usage, NULL
@@ -50,6 +73,7 @@ function seedProcedural(
       content,
       agent: audrey.agent,
       triggers: JSON.stringify(triggers),
+      evidenceIds: seedEvidence(audrey, id, context),
       successes,
       failures,
       created,
@@ -559,6 +583,37 @@ describe('promote — FS write + idempotency', () => {
       /existing|overwrite|provenance/i,
     );
     expect(readFileSync(destination, 'utf8')).toBe('Manual project guidance\n');
+  });
+
+  it('takes candidates from the target project before applying the limit', async () => {
+    const elsewhere = { projectNamespace: projectNamespace(homedir()) };
+    const seeds = [
+      { id: 'proc-elsewhere', successes: 9, context: elsewhere },
+      { id: 'proc-unscoped', successes: 8, context: {} },
+      { id: 'proc-global', successes: 7, context: { autopilotScope: 'global' } },
+      { id: 'proc-here', successes: 4 },
+    ];
+    for (const seed of seeds) seedProcedural(audrey, { content: `Rule from ${seed.id}.`, ...seed });
+    const ids = result => result.candidates.map(candidate => candidate.memory_id);
+
+    const scoped = await audrey.promote({ limit: 2, projectDir: PROJECT_DIR });
+    expect(ids(scoped)).toEqual(['proc-global', 'proc-here']);
+    expect(scoped.other_projects).toBe(2);
+    const all = await audrey.promote({ allProjects: true, projectDir: PROJECT_DIR });
+    expect(ids(all)).toEqual(['proc-elsewhere', 'proc-unscoped', 'proc-global', 'proc-here']);
+    expect(all.other_projects).toBe(0);
+
+    const app = createApp(audrey, { adminToolsEnabled: true });
+    const overHttp = async body => {
+      const response = await app.request('/v1/promote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_dir: PROJECT_DIR, ...body }),
+      });
+      return ids(await response.json());
+    };
+    expect(await overHttp({})).toEqual(ids(scoped));
+    expect(await overHttp({ all_projects: true })).toEqual(ids(all));
   });
 
   it('unsupported target throws', async () => {

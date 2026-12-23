@@ -278,6 +278,10 @@ export interface GreetingOptions {
   identityLimit?: number;
   scope?: 'agent' | 'shared';
   agent?: string;
+  /** Keep only the agent's memories that belong to this project. */
+  projectNamespace?: string;
+  /** Set false to leave private memories out. Defaults to true. */
+  includePrivate?: boolean;
 }
 
 export interface GreetingResult {
