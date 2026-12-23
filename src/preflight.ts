@@ -292,6 +292,30 @@ function loadControlRules(
   });
 }
 
+export interface RuleInForce {
+  memory_id: string;
+  content: string;
+  agent: string;
+  /** False when the rule names nothing Guard can check an action against. */
+  enforced: boolean;
+}
+
+/** The must-follow rules that apply in the project at `cwd`, whichever agent holds them. */
+export function rulesInForce(audrey: Audrey, cwd: string): RuleInForce[] {
+  const agents = audrey.db
+    .prepare(`SELECT DISTINCT agent FROM episodes WHERE tags LIKE '%"must-follow"%' ORDER BY agent`)
+    .all() as Array<{ agent: string }>;
+  const scope = { projectNamespace: projectNamespace(cwd), cwd, shared: false };
+  return agents.flatMap(({ agent }) =>
+    loadControlRules(audrey, [], { ...scope, agent }).map(({ id, content }) => ({
+      memory_id: id,
+      content,
+      agent,
+      enforced: compileRule(content).constraints.length > 0,
+    })),
+  );
+}
+
 function recommendationFromWarning(warning: PreflightWarning): string {
   if (warning.recommended_action) return warning.recommended_action;
   switch (warning.type) {
