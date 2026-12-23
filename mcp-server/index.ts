@@ -4373,7 +4373,7 @@ function formatPreToolUseHookOutput(
       },
     };
   }
-  if (decision === 'warn') {
+  if (decision === 'warn' && guardCautionsEnabled()) {
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
