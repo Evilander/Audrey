@@ -274,3 +274,36 @@ describe('passwords on a command line', () => {
     'mysql_upgrade && mkdir -pv build',
   ])('are not seen in %s', expectUntouched);
 });
+
+describe('two numbers joined by a colon', () => {
+  it.each([
+    ['curl -u 1000:482913 https://x.example', '482913'],
+    ['curl -u "1000:482913" https://x.example', '482913'],
+    ['curl --user 1000:4829 https://x.example', ':4829'],
+    ['docker ps && curl -u 1000:482913 https://x.example', '482913'],
+    ['docker run --rm curlimages/curl -u 1000:482913 https://x.example', '482913'],
+    ['docker run --entrypoint curl curlimages/curl -u 1000:482913 https://x.example', '482913'],
+    ['mysql -uroot -p1234:5678 app', '1234:5678'],
+    ['docker exec db mysql -uroot -p1234:5678 app', '1234:5678'],
+    ['docker run --rm mysql:8 mysql -h db -p1234:5678 app', '1234:5678'],
+    ['docker run --rm mysql -uroot -p1234:5678 app', '1234:5678'],
+    ['redis-cli -a 1234:5678 ping', '1234:5678'],
+    ['mongosh -u root -p 1234:5678', '1234:5678'],
+    ['docker login -u bob -p 1234:5678 ghcr.io', '1234:5678'],
+    ['sshpass -p 1234:5678 ssh host', '1234:5678'],
+  ])('are a password in %s', (line, secret) => {
+    expect(redact(line).text).not.toContain(secret);
+  });
+
+  it.each([
+    'docker run -p 27017:27017 mongo:7',
+    'docker run -d mongo -p 27017:27017',
+    'docker run -d mongo -p 127.0.0.1:27017:27017/tcp',
+    'podman run --rm --name mysql -p3306:3306 mysql:8',
+    'docker run -d -v db:/var/lib/mysql -p 3306:3306 mysql:8',
+    'docker create --name mysql -u 999:999 -p3306:3306 mysql:8',
+    'docker run -u 1000:1000 curlimages/curl https://x.example',
+    'docker run --entrypoint curl -u 1000:1000 curlimages/curl https://x.example',
+    'chown 1000:1000 data',
+  ])('are a port or a user in %s', expectUntouched);
+});

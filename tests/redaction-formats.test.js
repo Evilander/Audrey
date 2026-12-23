@@ -258,7 +258,6 @@ describe('text that is not secret', () => {
     'docker run --name mysql -p3306:3306 mysql:8',
     'docker run --network host mongo -p 27017:27017',
     'docker run --name curl -u 1000:1000 node:24',
-    'to try it, run mongo -p 27017:27017',
     'docker exec mongo mkdir -p data/db',
     'docker exec -u root mongo mkdir -p data/db',
     'brew services start mongodb-community && mkdir -p data/db',

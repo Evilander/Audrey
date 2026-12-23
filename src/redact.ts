@@ -111,6 +111,12 @@ const COMMAND_START = String.raw`(?:^|[\n|;&("'\x60]|[$#%>]\s)\s*(?:sudo\s+|xarg
 // it are a client's. A line of prose can start with "find" too.
 const RUNS_AFTER_ALL = String.raw`(?<!\b(?:and|by|exec|is|or|ran|run|running|then|try|use|using|via|was|with)\s+)(?!\S+\s+-(?:[uhDP]|-user|-host|-port))`;
 
+// A published port or a numeric uid:gid, which docker takes under the same
+// letters as the programs below take a password. It is docker's own only among
+// docker's options, or right after the image, where people misplace a port.
+const NUMBER_PAIR = String.raw`(?:[\d.]+:)?\d+:\d+(?:\/[a-z]+)?(?!\S)`;
+const DOCKER_RUN = String.raw`\b(?:docker|podman|nerdctl)(?:\.exe)?\s(?:[^\n|;&"']{0,100}\s)?(?:run|create)\s+${CONTAINER_OPTIONS}`;
+
 // Where the name of a program is an argument instead: the container in
 // `docker run --name mongo -p 8081`. Anywhere else a program is taken to run,
 // since a wrapper this list does not know would otherwise hide a password.
@@ -119,6 +125,8 @@ const NAMES_ARGUMENT = [
   String.raw`\s--?i?name(?:\s+|=)\S*`,
   String.raw`${CONTAINER_COMMAND}(?:run|create|exec)\s+${CONTAINER_OPTIONS}${CONTAINER_VALUE}(?:\s+|=)\S*`,
   String.raw`${CONTAINER_COMMAND}exec\s+${CONTAINER_OPTIONS}`,
+  String.raw`${DOCKER_RUN}[^\s"']*(?=\S+\s+-p\s*${NUMBER_PAIR})`,
+  String.raw`${DOCKER_RUN}--entrypoint(?:\s+|=)\S*(?=\S+\s+(?:-[pu]\s*|--(?:publish|user)[\s=])${NUMBER_PAIR})`,
   // The host ssh connects to.
   String.raw`\bssh\s+${SSH_OPTIONS}`,
   // An operand of a command that runs no other program.
@@ -310,16 +318,6 @@ function redactArgument(match: string, prefix: string, argument: string): string
   const { open, value, close } = unquote(argument);
   if (isPasswordPlaceholder(value, open !== "'") || OPTION_PROSE.test(value)) return match;
   return `${prefix}${open}[REDACTED:command_credential]${close}`;
-}
-
-// A published port or a numeric uid:gid, which docker takes under the same
-// letters as the programs below take a password.
-const NUMBER_PAIR = /^(?:[\d.]+:)?\d+:\d+(?:\/[a-z]+)?$/;
-
-function redactProgramArgument(match: string, prefix: string, argument: string): string {
-  return NUMBER_PAIR.test(unquote(argument).value)
-    ? match
-    : redactArgument(match, prefix, argument);
 }
 
 // A quote inside a URL that ends it: whitespace comes next, or the punctuation
@@ -580,7 +578,7 @@ const RULES: RedactionRule[] = [
       String.raw`((?:\bsshpass(?:\.exe)?(?:[\s"',]+-(?:v|P\s*\S+)){0,4}[\s"',]+-p(?:${OPTION_GAP})?|(?:${programOption('redis-cli', '-a')}|\b(?:docker|podman)(?:\.exe)?\\?["']?(?:\s+-[\w-]+(?:[ =][^\s-]\S*)?){0,4}\s+login\b${SAME_COMMAND}\s-p|${programOption('mongo(?:sh|dump|restore|export|import|stat|top|files)?', '-p')})${OPTION_GAP}(?!--[a-z])))${ARGUMENT}`,
       'g',
     ),
-    replacement: redactProgramArgument,
+    replacement: redactArgument,
   },
   {
     // MySQL clients take the password attached: -pSECRET. A bare -p prompts.
@@ -589,7 +587,7 @@ const RULES: RedactionRule[] = [
       String.raw`(${programOption(String.raw`mysql\w*|mariadb(?:-\w+)?`, '-p')})${ARGUMENT}`,
       'g',
     ),
-    replacement: redactProgramArgument,
+    replacement: redactArgument,
   },
   {
     // -u can end a group of short options that take no value, as in -sSu.
@@ -602,13 +600,7 @@ const RULES: RedactionRule[] = [
       const { open, value, close } = unquote(argument);
       const colon = value.indexOf(':');
       const password = value.slice(colon + 1);
-      if (
-        colon === -1 ||
-        NUMBER_PAIR.test(value) ||
-        isPasswordPlaceholder(password, open !== "'")
-      ) {
-        return match;
-      }
+      if (colon === -1 || isPasswordPlaceholder(password, open !== "'")) return match;
       return `${prefix}${open}${value.slice(0, colon)}:[REDACTED:command_credential]${close}`;
     },
   },
