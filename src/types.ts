@@ -612,6 +612,21 @@ export interface ForgetResult {
   cascadedProcedures?: number;
 }
 
+/** One entry in the deletion log. It never holds any of the deleted text. */
+export interface MemoryDeletion {
+  id: string;
+  memory_id: string;
+  memory_type: MemoryType;
+  agent: string;
+  /** 'forget' hides a memory and keeps its row; 'purge' deletes it. */
+  kind: 'forget' | 'purge';
+  /** The episode whose deletion took this derived memory with it, if any. */
+  cause_id: string | null;
+  /** Events whose copy of the memory's text was removed. */
+  events_cleared: number;
+  deleted_at: string;
+}
+
 export interface PurgeResult {
   episodes: number;
   semantics: number;

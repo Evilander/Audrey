@@ -16,6 +16,7 @@ import type {
   HalfLives,
   IntrospectResult,
   LLMProvider,
+  MemoryDeletion,
   MemoryStatusResult,
   PublicRetrievalMode,
   PurgeResult,
@@ -44,6 +45,7 @@ import {
   forgetMemory,
   forgetByQuery as forgetByQueryFn,
   purgeMemories,
+  deletionLog,
   retireReadOnlyProbeFailures,
 } from './forget.js';
 import { applyFeedback, type MemoryValidateInput, type MemoryValidateResult } from './feedback.js';
@@ -1261,6 +1263,12 @@ export class Audrey extends EventEmitter {
     });
     if (result) this.emit('forget', result);
     return result;
+  }
+
+  deletionLog(
+    options: { memoryId?: string; agent?: string; limit?: number } = {},
+  ): MemoryDeletion[] {
+    return deletionLog(this.db, options);
   }
 
   purge(): PurgeResult {

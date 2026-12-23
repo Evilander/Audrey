@@ -11,7 +11,7 @@ import {
   constants,
 } from 'node:fs';
 import { checkoutRoot } from './project.js';
-import { createFTSTables, backfillFTS } from './fts.js';
+import { createFTSTables, backfillFTS, hasFTSTables } from './fts.js';
 import { requireAgent } from './utils.js';
 
 const SCHEMA = `
@@ -954,6 +954,31 @@ const MIGRATIONS: { version: number; up(db: Database): void }[] = [
             );
         `);
       }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_deletions (
+          id TEXT PRIMARY KEY,
+          memory_id TEXT NOT NULL,
+          memory_type TEXT NOT NULL CHECK(memory_type IN ('episodic','semantic','procedural')),
+          agent TEXT NOT NULL DEFAULT 'default',
+          kind TEXT NOT NULL CHECK(kind IN ('forget','purge')),
+          cause_id TEXT,
+          events_cleared INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_deletions_memory ON memory_deletions(memory_id);
+        CREATE INDEX IF NOT EXISTS idx_memory_deletions_deleted ON memory_deletions(deleted_at);
+      `);
+
+      // By default FTS5 records a delete as a marker and leaves the deleted
+      // terms in the index until a later merge happens to drop them.
+      if (!hasFTSTables(db)) {
+        createFTSTables(db);
+        backfillFTS(db);
+      }
+      for (const table of ['fts_episodes', 'fts_semantics', 'fts_procedures']) {
+        db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('secure-delete', 1)`);
+      }
     },
   },
 ];
@@ -1080,6 +1105,10 @@ export function createDatabase(
       db.pragma('cache_size = -65536');
       db.pragma('mmap_size = 268435456');
       db.pragma('temp_store = MEMORY');
+      // Zeroes text as rows move or go away, on pages already being written.
+      // Without it a page split leaves a stale copy that a later purge of the
+      // row cannot find. Purges also clear freed pages: see src/forget.ts.
+      db.pragma('secure_delete = FAST');
     }
     sqliteVec.load(db);
     const initialize = db.transaction(() => {

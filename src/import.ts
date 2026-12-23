@@ -251,9 +251,21 @@ const exportedMemoryEventSchema = z.object({
   created_at: isoLikeStringSchema,
 });
 
+const memoryDeletionSchema = z.object({
+  id: idSchema,
+  memory_id: idSchema,
+  memory_type: z.enum(['episodic', 'semantic', 'procedural']),
+  agent: z.string().min(1).max(128),
+  kind: z.enum(['forget', 'purge']),
+  cause_id: optionalIdSchema,
+  events_cleared: countSchema,
+  deleted_at: isoLikeStringSchema,
+});
+
 export const importSnapshotSchema = z.object({
   formatVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   memoryAnchors: z.array(memoryAnchorSchema).optional(),
+  memoryDeletions: z.array(memoryDeletionSchema).optional(),
   version: z.string().min(1).max(64),
   exportedAt: isoLikeStringSchema.optional(),
   episodes: z.array(exportedEpisodeSchema),
@@ -441,6 +453,7 @@ export async function importMemories(
   const consolidationMetrics = snapshot.consolidationMetrics || [];
   const memoryEvents = snapshot.memoryEvents || [];
   const memoryAnchors = snapshot.memoryAnchors || [];
+  const memoryDeletions = snapshot.memoryDeletions || [];
 
   const privateEvidence = new Set(
     episodes.filter(episode => episode.private === 1).map(episode => episode.id),
@@ -694,6 +707,24 @@ export async function importMemories(
         anchor.last_verified_at ?? null,
         anchor.last_checked_at ?? null,
         anchor.broken_at ?? null,
+      );
+    }
+
+    // The log names memories that are gone, so nothing here can be checked
+    // against a row. A record this store already holds wins over the snapshot.
+    const insertDeletion = db.prepare(`INSERT OR IGNORE INTO memory_deletions
+      (id, memory_id, memory_type, agent, kind, cause_id, events_cleared, deleted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const deletion of memoryDeletions) {
+      insertDeletion.run(
+        deletion.id,
+        deletion.memory_id,
+        deletion.memory_type,
+        deletion.agent,
+        deletion.kind,
+        deletion.cause_id ?? null,
+        deletion.events_cleared,
+        deletion.deleted_at,
       );
     }
 

@@ -209,6 +209,7 @@ function readSnapshot(db: Database): object {
     version: pkg.version,
     formatVersion: 2,
     memoryAnchors: db.prepare('SELECT * FROM memory_anchors').all(),
+    memoryDeletions: db.prepare('SELECT * FROM memory_deletions').all(),
     exportedAt: new Date().toISOString(),
     episodes,
     semantics,
