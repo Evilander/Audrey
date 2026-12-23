@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
@@ -531,6 +531,45 @@ describe('text of a deleted memory', () => {
       expect(await shown()).toEqual([]);
       await audrey.dream({ minClusterSize: 2, similarityThreshold: -1 });
       expect(await shown()).toEqual([]);
+    });
+
+    it('settling an old contradiction again does not bring it back', async () => {
+      const { derived } = await consolidate(['one', 'two', 'three'], VAULT);
+      const rival = await note('The vault has no code');
+      audrey.db
+        .prepare(
+          `INSERT INTO contradictions
+             (id, claim_a_id, claim_a_type, claim_b_id, claim_b_type, state, resolution, created_at)
+           VALUES ('c1', ?, 'semantic', ?, 'episodic', 'resolved', ?, ?)`,
+        )
+        .run(
+          derived.id,
+          rival,
+          JSON.stringify({ resolution: 'b_wins', explanation: `${VAULT} is out of date` }),
+          new Date().toISOString(),
+        );
+      audrey.db.prepare("UPDATE semantics SET state = 'superseded'").run();
+      const judge = vi.fn(async () => ({ resolution: 'a_wins', explanation: 'so it says' }));
+      audrey.llmProvider = { json: judge };
+
+      audrey.forget(derived.id);
+
+      await expect(audrey.resolveTruth('c1')).rejects.toThrow('not found');
+      expect(judge).not.toHaveBeenCalled();
+      expect(stateOf(derived.id)).toBe('superseded');
+      expect(placesHolding(audrey.db)).not.toContain('contradictions');
+    });
+
+    it('a check of the paths that memories name does not print it', async () => {
+      writeFileSync(join(PROJECT, 'marigold-7.txt'), 'x');
+      const id = await note('The code is in ./marigold-7.txt', { context: { cwd: PROJECT } });
+      await audrey.waitForIdle();
+      expect(placesHolding(audrey.db)).toContain('memory_anchors');
+
+      audrey.forget(id);
+      rmSync(join(PROJECT, 'marigold-7.txt'));
+
+      expect(audrey.ground().newlyBroken).toEqual([]);
     });
 
     it('the result names rule files that were written from it', async () => {

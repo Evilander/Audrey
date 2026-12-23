@@ -107,12 +107,23 @@ function purgeRows(db: Database, table: MemoryTable, ids: string[]): void {
   ).run(list, list, list);
 }
 
+/**
+ * Hides rows and takes them out of the search indexes, together with what
+ * could still show some of their text. The paths they name are printed when a
+ * later check finds one gone. A verdict about a hidden memory explains it, and
+ * settling the contradiction again would bring the losing side back.
+ */
 function hideRows(db: Database, table: MemoryTable, ids: string[]): void {
   if (ids.length === 0) return;
   const list = JSON.stringify(ids);
   const change = table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
   db.prepare(`UPDATE ${table} SET ${change} WHERE id IN ${LISTED_IDS}`).run(list);
   removeFromIndexes(db, table, ids);
+  db.prepare(`DELETE FROM memory_anchors WHERE memory_id IN ${LISTED_IDS}`).run(list);
+  db.prepare(
+    `UPDATE contradictions SET resolution = NULL
+     WHERE claim_a_id IN ${LISTED_IDS} OR claim_b_id IN ${LISTED_IDS}`,
+  ).run(list, list);
 }
 
 /**
