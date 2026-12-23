@@ -38,7 +38,14 @@ import {
   signaturesOverlap,
 } from './shell-command.js';
 import { requireAgent, resolveMemoryScope } from './utils.js';
-import { controlTrustFor, TRUST_CONTEXT_KEY, type ControlTrust } from './trust.js';
+import {
+  controlTrustFor,
+  isAutopilotFailureEpisode,
+  TRUST_CONTEXT_KEY,
+  type ControlTrust,
+} from './trust.js';
+
+export { isAutopilotFailureEpisode };
 
 export type CapsuleMode = 'balanced' | 'conservative' | 'aggressive';
 
@@ -373,18 +380,6 @@ function buildContradictionEntry(
     // Synthetic — not derived from a claimed source, so never must-follow eligible.
     trust: 'untrusted',
   };
-}
-
-/**
- * Whether a recalled memory is one of Autopilot's own failure records rather
- * than something a person or agent chose to remember. Shared with preflight
- * so both sides agree on what gets the tool-matched, medium-severity path.
- */
-export function isAutopilotFailureEpisode(
-  source: string | null | undefined,
-  tags: readonly string[],
-): boolean {
-  return source === 'tool-result' && tags.some(tag => tag.toLowerCase() === 'tool-failure');
 }
 
 function parseContextRecord(raw: string | null): Record<string, unknown> | undefined {

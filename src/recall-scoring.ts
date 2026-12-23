@@ -5,11 +5,11 @@ import type {
   ProceduralRow,
   RecallResult,
 } from './types.js';
-import { isAutopilotFailureEpisode } from './capsule.js';
 import { computeConfidence, DEFAULT_HALF_LIVES, salienceModifier } from './confidence.js';
 import { interferenceModifier } from './interference.js';
 import { contextMatchRatio, contextModifier } from './context.js';
 import { moodCongruenceModifier, affectSimilarity } from './affect.js';
+import { isAutopilotFailureEpisode } from './trust.js';
 import { daysBetween, safeJsonParse } from './utils.js';
 
 type ProceduralConfidenceRow = ProceduralRow & { source_type_diversity?: number };
