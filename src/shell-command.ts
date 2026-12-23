@@ -501,6 +501,7 @@ const FIND_WRITE_FLAGS = new Set([
   '-ok',
   '-okdir',
   '-delete',
+  '-rm',
   '-fprint',
   '-fprint0',
   '-fprintf',
@@ -589,8 +590,34 @@ const NPM_READ_ONLY = new Set([
   'whoami',
   'query',
   'sbom',
-  'diff',
 ]);
+// yarn and pnpm run a package.json script for a word that is not one of their
+// own commands, so each has only the commands it is known to define. yarn's
+// two major versions share very few.
+const PNPM_READ_ONLY = new Set([
+  'ls',
+  'list',
+  'll',
+  'la',
+  'view',
+  'info',
+  'show',
+  'v',
+  'outdated',
+  'why',
+  'ping',
+  'prefix',
+  'root',
+  'bin',
+  'search',
+  's',
+  'se',
+  'find',
+  '--version',
+  '-v',
+  'whoami',
+]);
+const YARN_READ_ONLY = new Set(['info', 'why', '--version', '-v']);
 
 const NPM_RUN_ALIASES = new Set(['run', 'run-script', 'rum', 'urn']);
 const NPM_TEST_ALIASES = new Set(['test', 't', 'tst']);
@@ -767,6 +794,8 @@ const INTERPRETER_EVAL_FLAGS = new Set([
 const VERSION_FLAGS = new Set(['--version', '-v', '-V', '-version', '--help', '-h']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'pwsh', 'powershell']);
 const SHELL_VERSION_FLAGS = new Set(['--version', '-Version', '--help']);
+const PYTHONS = new Set(['python', 'python3', 'py']);
+const PYTHON_VERSION_FLAGS = new Set(['--version', '-V', '--help', '-h']);
 
 // Verbs that a collapsed newline could hide inside another command's
 // argument list. Used only when the caller says the text was flattened.
@@ -1066,7 +1095,26 @@ interface VerbProfile {
   signature?: string;
 }
 
+// Not listed: `--registry` and `--userconfig`, which send the request (and
+// perhaps a token) somewhere else, `pnpm audit --fix` and
+// `yarn version --patch`, which edit package.json.
+const NPM_OPTIONS: OptionList = {
+  short: /^-(?:[aglprsv]+|\d+|[Fw].*)$/,
+  long: wordSet(`
+    --all --audit-level --color --depth --dev --filter --global --include --include-workspace-root
+    --json --link --location --loglevel --long --no-color --offline --omit --only
+    --package-lock-only --parseable --prefer-offline --prefix --prod --production --recursive
+    --sbom-format --sbom-type --searchlimit --silent --unicode --version --workspace --workspaces
+    --ws
+  `),
+};
+
 function npmProfile(verb: string, args: string[]): VerbProfile {
+  const profile = npmCommandProfile(verb, args);
+  return { ...profile, readOnly: profile.readOnly && allowsOptions(args, NPM_OPTIONS) };
+}
+
+function npmCommandProfile(verb: string, args: string[]): VerbProfile {
   const sub = args[0];
   // Bare `npm` prints usage; bare `yarn` and `pnpm` install.
   if (sub === undefined) return { readOnly: verb === 'npm', signature: verb };
@@ -1081,16 +1129,28 @@ function npmProfile(verb: string, args: string[]): VerbProfile {
       signature: `${verb} config`,
     };
   }
-  if (sub === 'audit') return { readOnly: !args.includes('fix'), signature: `${verb} audit` };
+  if (sub === 'audit') {
+    return { readOnly: verb !== 'yarn' && !args.includes('fix'), signature: `${verb} audit` };
+  }
   // A dry run still executes package lifecycle scripts.
   if (sub === 'pack') return { readOnly: false, signature: `${verb} pack` };
   if (sub === 'version') {
-    return { readOnly: positional(args).length === 1, signature: `${verb} version` };
+    // `yarn version` asks for the new version and writes it.
+    return {
+      readOnly: verb !== 'yarn' && positional(args).length === 1,
+      signature: `${verb} version`,
+    };
   }
   if (sub === 'dist-tag' || sub === 'owner') {
-    return { readOnly: args[1] === 'ls', signature: `${verb} ${sub}` };
+    return { readOnly: verb !== 'yarn' && args[1] === 'ls', signature: `${verb} ${sub}` };
   }
-  return { readOnly: NPM_READ_ONLY.has(sub), signature: `${verb} ${sub}` };
+  const commands =
+    verb === 'yarn' ? YARN_READ_ONLY : verb === 'pnpm' ? PNPM_READ_ONLY : NPM_READ_ONLY;
+  // A package can also be named by a URL, which npm fetches or clones.
+  const fetches =
+    ['view', 'info', 'show', 'v'].includes(sub) &&
+    args.some(arg => /:|^[^@-].*\/|\/.*\//.test(arg));
+  return { readOnly: commands.has(sub) && !fetches, signature: `${verb} ${sub}` };
 }
 
 function npxProfile(args: string[]): VerbProfile {
@@ -1116,8 +1176,13 @@ function npxProfile(args: string[]): VerbProfile {
 // x.js, and bun ignores `--check` altogether and runs the file.
 function interpreterProfile(verb: string, args: string[]): VerbProfile {
   if (args.length === 0) return { readOnly: false, signature: verb };
-  // For a shell, `-v` and `-h` are runtime options, not version queries.
-  const versionFlags = SHELLS.has(verb) ? SHELL_VERSION_FLAGS : VERSION_FLAGS;
+  // For a shell, `-v` and `-h` are runtime options, not version queries, and
+  // `python -v` runs the program on its standard input.
+  const versionFlags = SHELLS.has(verb)
+    ? SHELL_VERSION_FLAGS
+    : PYTHONS.has(verb)
+      ? PYTHON_VERSION_FLAGS
+      : VERSION_FLAGS;
   if (args.length === 1 && versionFlags.has(args[0] ?? '')) {
     return { readOnly: true, signature: verb };
   }
@@ -1133,6 +1198,11 @@ function interpreterProfile(verb: string, args: string[]): VerbProfile {
   if (moduleName) return { readOnly: false, signature: `${verb} -m ${moduleName.toLowerCase()}` };
   const script = positional(args)[0];
   return { readOnly: false, signature: script ? `${verb} ${scriptName(script)}` : verb };
+}
+
+// `registry.example.com/app` and `localhost:5000/app`, but not `library/node`.
+function namesRegistry(image: string): boolean {
+  return /^[^/]*[.:$][^/]*\/|^\$/.test(image);
 }
 
 function dockerProfile(args: string[]): VerbProfile {
@@ -1157,15 +1227,23 @@ function dockerProfile(args: string[]): VerbProfile {
       else return { readOnly: false, signature: 'docker compose' };
     }
     const nested = rest[0];
-    // `compose config -o <file>` writes the resolved manifest.
-    const writesOutput = usesShortFlag(rest, 'o') || usesLongOption(rest, '--output');
+    // `compose config -o <file>` writes the resolved manifest, and
+    // `buildx inspect --bootstrap` starts the builder.
+    const acts = usesShortFlag(rest, 'o') || usesLongOption(rest, '--output', '--bootstrap');
+    // A compose file can be a URL, and a manifest is read from its registry.
+    const reachesOut =
+      args.some(arg => /:\/\/|^[\w.-]+@|^github\.com\//.test(arg)) ||
+      (sub === 'manifest' && args.some(namesRegistry));
     return {
-      readOnly: nested !== undefined && DOCKER_GROUP_READ_ONLY.has(nested) && !writesOutput,
+      readOnly: nested !== undefined && DOCKER_GROUP_READ_ONLY.has(nested) && !acts && !reachesOut,
       signature: nested ? `docker ${sub} ${nested}` : `docker ${sub}`,
     };
   }
   if (sub === 'stats') return { readOnly: args.includes('--no-stream'), signature: 'docker stats' };
-  return { readOnly: DOCKER_READ_ONLY.has(sub), signature: `docker ${sub}` };
+  return {
+    readOnly: DOCKER_READ_ONLY.has(sub) && !(sub === 'search' && args.some(namesRegistry)),
+    signature: `docker ${sub}`,
+  };
 }
 
 // kubectl's global options choose the cluster and the credentials: another
@@ -1205,28 +1283,62 @@ function kubectlProfile(args: string[]): VerbProfile {
   return { readOnly: allowed && KUBECTL_READ_ONLY.has(sub), signature: `kubectl ${sub}` };
 }
 
+const GITHUB_URL = /^https:\/\/(?:www\.|gist\.)?github\.com\//;
+
+// Options of `gh repo view` whose value is not a repository.
+const GH_TEXT_OPTIONS = new Set(['-b', '--branch', '--json', '-q', '--jq', '-t', '--template']);
+
+const GH_API_OPTIONS: OptionList = {
+  short: /^-(?:i|[Hpqt].*)$/,
+  long: wordSet(`
+    --cache --header --include --jq --paginate --preview --silent --slurp --template --verbose
+  `),
+};
+
+// The values given to an option, however it is spelled: `-R x`, `-Rx`,
+// `--repo x` or `--repo=x`.
+function optionValues(args: string[], short: string, long: string): string[] {
+  return args.flatMap((arg, index) => {
+    if (arg === short || arg === long) return [args[index + 1] ?? ''];
+    if (arg.startsWith(`${long}=`)) return [arg.slice(long.length + 1)];
+    return arg.startsWith(short) ? [arg.slice(short.length)] : [];
+  });
+}
+
 function ghProfile(args: string[]): VerbProfile {
   const sub = args[0];
   if (!sub) return { readOnly: false, signature: 'gh' };
   if (sub === '--version' || sub === 'status') return { readOnly: true, signature: `gh ${sub}` };
-  // `--web` opens a browser; `--hostname` sends the token somewhere else.
-  const opensBrowser = usesShortFlag(args, 'w') || args.some(arg => arg.startsWith('--web'));
   if (sub === 'api') {
     // Only a plain GET with no request body: `-X`, `--method`, `-f`, `-F`,
-    // `--input` in any spelling, glued or clustered, means a write.
-    const readOnly = !args.some(
-      arg =>
-        /^-[^-]*[XfF]/.test(arg) ||
-        arg.startsWith('--method') ||
-        arg.startsWith('--field') ||
-        arg.startsWith('--raw-field') ||
-        arg.startsWith('--input') ||
-        arg.startsWith('--hostname'),
-    );
+    // `--input` in any spelling, glued or clustered, means a write. A header
+    // can override the method, and a full URL or `--hostname` goes elsewhere.
+    const readOnly =
+      allowsOptions(args, GH_API_OPTIONS) &&
+      !usesShortFlag(args, 'XfF') &&
+      !args.some(arg => arg.includes('://')) &&
+      optionValues(args, '-H', '--header').every(header =>
+        /^(?:accept|x-github-api-version)\s*:/i.test(header),
+      );
     return { readOnly, signature: 'gh api' };
   }
   const pair = `${sub} ${args[1] ?? ''}`.trim();
-  return { readOnly: !opensBrowser && GH_READ_ONLY.has(pair), signature: `gh ${pair}` };
+  // `--web` opens a browser; `--hostname` sends the token somewhere else.
+  const opensBrowser = usesShortFlag(args, 'w') || usesLongOption(args, '--web');
+  const otherHost =
+    usesLongOption(args, '--hostname') ||
+    (sub === 'auth' && usesShortFlag(args, 'h')) ||
+    args.some(arg => arg.includes('://') && !GITHUB_URL.test(arg)) ||
+    // `-R host/owner/repo`, and the same as `gh repo view`'s operand.
+    args.some(arg => /^-[^-R][^-]*R/.test(arg)) ||
+    ![
+      ...optionValues(args, '-R', '--repo'),
+      ...(pair === 'repo view' ? positional(withoutValues(args.slice(2), GH_TEXT_OPTIONS)) : []),
+    ].every(repo => GITHUB_URL.test(repo) || /^[\w.,-]+(?:\/[\w.-]+)?$/.test(repo));
+  return {
+    readOnly: !opensBrowser && !otherHost && GH_READ_ONLY.has(pair),
+    signature: `gh ${pair}`,
+  };
 }
 
 // Variables whose assignment cannot change what a later command does. The
@@ -1469,8 +1581,10 @@ function sedIsReadOnly(args: string[]): boolean {
     }
     if (arg.startsWith('-') && arg !== '-') {
       if (SED_FLAGS.has(arg) || /^-[nErzus]+$/.test(arg)) continue;
-      if (arg === '-l' || arg.startsWith('--line-length')) {
-        if (arg === '-l') i++;
+      if (arg.startsWith('--line-length')) continue;
+      // BSD's `-l` takes no value, and there the next word is the script.
+      if (arg === '-l' && /^\d+$/.test(args[i + 1] ?? '')) {
+        i++;
         continue;
       }
       return false;
@@ -1572,6 +1686,87 @@ const YQ_OPTIONS: OptionList = {
   `),
 };
 
+// `--pager` runs a command in both programs, and ack's `--output` is Perl.
+const CODE_SEARCH_OPTIONS: OptionList = {
+  short: /^-[ABCcHhilLnoQqRrSsuvw\d]+$/,
+  long: wordSet(`
+    --after --after-context --before --before-context --case-sensitive --color --column --context
+    --count --depth --files-with-matches --files-without-matches --fixed-strings --group --heading
+    --help --hidden --ignore --ignore-case --ignore-dir --literal --no-color --no-filename
+    --no-group --nocolor --nogroup --noheading --nonumbers --numbers --only-matching --smart-case
+    --stats --type --version --with-filename --word-regexp
+  `),
+};
+
+// `-K` closes sockets and `-D` dumps them to a file.
+const SS_OPTIONS: OptionList = {
+  short: /^-[0146ABEHMOSTVZabdefhilmnoprstuvwx]+$/,
+  long: wordSet(`
+    --all --dccp --extended --family --help --info --ipv4 --ipv6 --listening --memory --no-header
+    --numeric --oneline --options --packet --processes --query --raw --resolve --sctp --summary
+    --tcp --udp --unix --version --vsock
+  `),
+};
+
+// Go's flags take one dash or two. `-toolexec` runs a program, `-export` and
+// `-compiled` build, `-mod=mod` edits go.mod and `go doc -http` starts a
+// server.
+const GO_OPTIONS =
+  /^--?(?:C|all|c|changed|cmd|deps|e|f|find|json|m|mod=(?:readonly|vendor)|retracted|short|src|tags|test|u|v|versions)(?:=.*)?$/;
+
+// `--config` sets any configuration key, including the compiler to run.
+const CARGO_OPTIONS: OptionList = {
+  short: /^-(?:[Vdhqv]+|[Feip].*)$/,
+  long: wordSet(`
+    --all-features --charset --color --depth --duplicates --edges --exclude --features
+    --filter-platform --format --format-version --frozen --help --invert --limit --locked
+    --manifest-path --message-format --no-dedupe --no-default-features --no-deps --offline
+    --package --prefix --prune --quiet --target --verbose --version --workspace
+  `),
+};
+const CARGO_KEEPS_LOCKFILE = ['--locked', '--frozen', '--no-deps'];
+
+// `--python` runs pip under another program, `--log` writes a file and the
+// index options send the request to another host.
+const PIP_OPTIONS: OptionList = {
+  short: /^-(?:[Vehloquv]+|r.*)$/,
+  long: wordSet(`
+    --all --disable-pip-version-check --editable --exclude --exclude-editable --files --format
+    --help --include-editable --isolated --local --no-cache-dir --not-required --outdated --path
+    --pre --quiet --requirement --uptodate --user --verbose --version
+  `),
+};
+
+// Not listed: `--build`, `--init`, the options that name an output, and the
+// ones that write beside `--noEmit` (`--incremental`, `--generateTrace`).
+const TSC_OPTIONS: OptionList = {
+  short: /^-[hpvw]$/,
+  long: wordSet(`
+    --allowImportingTsExtensions --allowJs --allowSyntheticDefaultImports --checkJs --diagnostics
+    --esModuleInterop --exactOptionalPropertyTypes --explainFiles --extendedDiagnostics
+    --forceConsistentCasingInFileNames --isolatedModules --jsx --jsxImportSource --lib --listFiles
+    --listFilesOnly --module --moduleDetection --moduleResolution --noEmit --noErrorTruncation
+    --noFallthroughCasesInSwitch --noImplicitAny --noImplicitOverride --noImplicitReturns
+    --noPropertyAccessFromIndexSignature --noUncheckedIndexedAccess --noUnusedLocals
+    --noUnusedParameters --pretty --project --resolveJsonModule --showConfig --skipDefaultLibCheck
+    --skipLibCheck --strict --strictNullChecks --target --traceResolution --types --typeRoots
+    --verbatimModuleSyntax --watch
+  `),
+};
+
+function tscIsReadOnly(args: string[]): boolean {
+  if (args.length === 1 && VERSION_FLAGS.has(args[0]!)) return true;
+  // `--noEmit false` emits after all, and `@file` reads more options.
+  return (
+    args.includes('--noEmit') &&
+    allowsOptions(args, TSC_OPTIONS) &&
+    !args.some(
+      (arg, index) =>
+        /^[@$]/.test(arg) || (args[index - 1] === '--noEmit' && /^(?:false|null)$/i.test(arg)),
+    )
+  );
+}
+
 const AWK_VALUE_OPTIONS = new Set(['-F', '-v', '--field-separator', '--assign']);
 
 // Output, a pipe, system(), a gawk directive that loads source or a library,
@@ -1620,8 +1815,23 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'nawk':
       return { readOnly: awkIsReadOnly(args), signature: 'awk' };
     case 'rg':
-      // `--pre <command>` runs a preprocessor over every file.
-      return { readOnly: !args.some(arg => arg.startsWith('--pre')), signature: 'rg' };
+      // `--pre <command>` runs a preprocessor over every file, and
+      // `--hostname-bin <command>` runs one to name the host in links.
+      return { readOnly: !usesLongOption(args, '--pre', '--hostname-bin'), signature: 'rg' };
+    case 'ag':
+    case 'ack':
+      return { readOnly: allowsOptions(args, CODE_SEARCH_OPTIONS), signature: verb };
+    case 'grep':
+    case 'egrep':
+    case 'fgrep':
+      // GNU and BSD grep only read. ugrep, which some setups install under
+      // these names, can filter through a command and save its options.
+      return {
+        readOnly:
+          !usesLongOption(args, '--filter', '--pager', '--view', '--save-config', '--config') &&
+          !args.some(arg => arg.startsWith('---')),
+        signature: verb,
+      };
     case 'find':
       return { readOnly: !args.some(arg => FIND_WRITE_FLAGS.has(arg)), signature: 'find' };
     case 'sort':
@@ -1639,10 +1849,11 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
         signature: 'file',
       };
     case 'tree':
-      return { readOnly: !usesShortFlag(args, 'o'), signature: 'tree' };
+      // `-R` writes a 00Tree.html in each directory it stops at.
+      return { readOnly: !usesShortFlag(args, 'oR'), signature: 'tree' };
     case 'xxd':
-      // A second positional is an output file.
-      return { readOnly: positional(args).length <= 1, signature: 'xxd' };
+      // A second operand is an output file.
+      return { readOnly: operands(args).length <= 1, signature: 'xxd' };
     case 'less':
     case 'more':
       // A `+` command can run anything.
@@ -1714,7 +1925,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'let':
       return { readOnly: false, signature: undefined };
     case 'uniq':
-      return { readOnly: positional(args).length <= 1, signature: 'uniq' };
+      return { readOnly: operands(args).length <= 1, signature: 'uniq' };
     case 'yq':
       return {
         readOnly: allowsOptions(args, YQ_OPTIONS) && !usesShortFlag(args, 'i'),
@@ -1728,10 +1939,20 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
         signature: 'hostname',
       };
     case 'ss':
+      return { readOnly: allowsOptions(args, SS_OPTIONS), signature: 'ss' };
+    case 'lsof':
+      // `-Db` and `-Du` write lsof's device cache.
       return {
-        readOnly: !usesShortFlag(args, 'K') && !args.some(arg => arg === '--kill'),
-        signature: 'ss',
+        readOnly: !args.some(arg => /^-[CEHKMNOPRTUVXabhlnotvw]*D/.test(arg)),
+        signature: 'lsof',
       };
+    case 'netstat':
+      // BSD's `-z` resets the counters it prints.
+      return { readOnly: !usesShortFlag(args, 'z'), signature: 'netstat' };
+    case 'tasklist':
+    case 'systeminfo':
+      // `/S host /U user /P password` asks another machine.
+      return { readOnly: !args.some(arg => /^(?:-|\/\/?)[sup]$/i.test(arg)), signature: verb };
     case 'env':
       return { readOnly: args.every(isFlag), signature: 'env' };
     case 'git': {
@@ -1747,32 +1968,44 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'npx':
       return npxProfile(args);
     case 'tsc':
-      return {
-        readOnly:
-          args.some(arg => arg === '--noEmit' || VERSION_FLAGS.has(arg)) &&
-          !usesShortFlag(args, 'b') &&
-          !args.some(arg => arg.startsWith('--build')),
-        signature: 'tsc',
-      };
+      return { readOnly: tscIsReadOnly(args), signature: 'tsc' };
     case 'docker':
       return dockerProfile(args);
     case 'kubectl':
       return kubectlProfile(args);
     case 'gh':
       return ghProfile(args);
-    case 'cargo':
-      return subcommandProfile(verb, args, CARGO_READ_ONLY);
-    case 'go':
-      // `go env -w` writes the user's Go configuration.
-      if (args[0] === 'env' && usesShortFlag(args, 'wu')) {
-        return { readOnly: false, signature: 'go env' };
-      }
-      return subcommandProfile(verb, args, GO_READ_ONLY);
+    case 'cargo': {
+      const profile = subcommandProfile(verb, args, CARGO_READ_ONLY);
+      // Resolving dependencies downloads the index and writes Cargo.lock
+      // unless the command says to keep the one there is.
+      const resolves = args[0] === 'metadata' || args[0] === 'tree';
+      const readOnly =
+        profile.readOnly &&
+        allowsOptions(args, CARGO_OPTIONS) &&
+        (!resolves || args.some(arg => CARGO_KEEPS_LOCKFILE.includes(arg)));
+      return { ...profile, readOnly };
+    }
+    case 'go': {
+      const profile = subcommandProfile(verb, args, GO_READ_ONLY);
+      // `go env -w` and `-u` write the user's Go configuration.
+      const allowed = args[0] === 'env' ? /^--?(?:changed|json)$/ : GO_OPTIONS;
+      return {
+        ...profile,
+        readOnly: profile.readOnly && args.every(arg => !isFlag(arg) || allowed.test(arg)),
+      };
+    }
     case 'pip':
-    case 'pip3':
-      return subcommandProfile('pip', args, PIP_READ_ONLY);
-    case 'dotnet':
-      return subcommandProfile(verb, args, DOTNET_READ_ONLY);
+    case 'pip3': {
+      const profile = subcommandProfile('pip', args, PIP_READ_ONLY);
+      // `-f` lists files for `pip show` and names a download page elsewhere.
+      const checked = args[0] === 'show' ? args.filter(arg => arg !== '-f') : args;
+      return { ...profile, readOnly: profile.readOnly && allowsOptions(checked, PIP_OPTIONS) };
+    }
+    case 'dotnet': {
+      const profile = subcommandProfile(verb, args, DOTNET_READ_ONLY);
+      return { ...profile, readOnly: profile.readOnly && args.length === 1 };
+    }
     case 'java':
       return { readOnly: args.length === 1 && VERSION_FLAGS.has(args[0] ?? ''), signature: 'java' };
     case 'vitest':
@@ -1901,6 +2134,13 @@ const FLAG_SENSITIVE_VERBS = new Set([
   'mawk',
   'nawk',
   'tree',
+  'ag',
+  'ack',
+  'lsof',
+  'netstat',
+  'ss',
+  'systeminfo',
+  'tasklist',
   'file',
   'less',
   'more',
