@@ -1682,6 +1682,29 @@ export function profileShellCommand(
   return { readOnly, signatures: [...signatures].sort() };
 }
 
+export interface ShellWord {
+  text: string;
+  quoted: boolean;
+}
+
+export interface ShellCommandSegment {
+  /** The signature profileShellCommand reports for this part. */
+  signature?: string;
+  words: ShellWord[];
+}
+
+/**
+ * The simple commands of a compound one, in the order written. Redirect
+ * targets, heredoc bodies and command substitutions are left out.
+ */
+export function shellCommandSegments(command: string): ShellCommandSegment[] {
+  if (command.length > MAX_COMMAND_CHARS) return [];
+  return splitSegments(tokenize(command.replace(/\\\r?\n/g, ''))).segments.map(segment => ({
+    signature: profileSegment(segment, {}).signature,
+    words: segment.words.map(({ text, quoted }) => ({ text, quoted })),
+  }));
+}
+
 /**
  * Recovers the command from one of Autopilot's failure records, whose
  * content reads "Tool failure: Bash failed while attempting: input_chars=N

@@ -355,6 +355,45 @@ export function exactActionHistory(
     }) as MemoryEvent[];
 }
 
+const MAX_RECORDED_COMMANDS = 1000;
+const COMMAND_OPERATIONS = `(
+  CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+       THEN json_extract(metadata, '$.command_operations') END
+)`;
+
+/**
+ * The commands each shell action in this project ran, newest first. Guard
+ * notes them on the outcome; one that failed did not do what a rule asks for.
+ * COALESCE keeps the planner off the outcome index, which matches most of the
+ * table, and on the created_at range.
+ */
+export function recordedCommands(
+  db: Database,
+  options: { since: string; cwd?: string },
+): string[][] {
+  const rows = db
+    .prepare(
+      `
+      SELECT cwd, ${COMMAND_OPERATIONS} AS commands
+      FROM memory_events
+      WHERE created_at >= @since
+        AND event_type = 'PostToolUse'
+        AND COALESCE(outcome, 'unknown') IN ('succeeded', 'unknown')
+        AND cwd IS ${options.cwd ? 'NOT NULL' : 'NULL'}
+        AND ${COMMAND_OPERATIONS} IS NOT NULL
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${MAX_RECORDED_COMMANDS}
+    `,
+    )
+    .all({ since: options.since }) as Array<{ cwd: string | null; commands: string }>;
+  const inProject = options.cwd ? namespaceMatcher(options.cwd) : undefined;
+  return rows
+    .filter(row => !inProject || (row.cwd !== null && inProject(row.cwd)))
+    .map(row => JSON.parse(row.commands) as unknown)
+    .filter((commands): commands is string[] => Array.isArray(commands))
+    .map(commands => commands.filter(command => typeof command === 'string'));
+}
+
 export function listEvents(db: Database, query: EventQuery = {}): MemoryEvent[] {
   const conditions: string[] = [];
   const params: Record<string, unknown> = {};

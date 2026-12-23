@@ -7,10 +7,19 @@ import {
   type CapsuleMode,
   type MemoryCapsule,
 } from './capsule.js';
-import type { FailurePattern } from './events.js';
+import { recordedCommands, type FailurePattern } from './events.js';
+import { groundingForMemories } from './grounding.js';
+import { projectNamespace } from './project.js';
 import { redact } from './redact.js';
+import {
+  applyRule,
+  compileRule,
+  namesAction,
+  type CommandHistory,
+  type RuleAction,
+} from './rule-match.js';
 import { controlTrustFor, type ControlTrust } from './trust.js';
-import type { MemoryStatusResult, RecallOptions, RecallResult } from './types.js';
+import type { MemoryStatusResult, RecallOptions } from './types.js';
 import { requireAgent, resolveMemoryScope } from './utils.js';
 
 export type PreflightDecision = 'go' | 'caution' | 'block';
@@ -45,6 +54,8 @@ export interface PreflightOptions {
   agent?: string;
   /** Verb signatures of the proposed shell command; see AgentAction.signatures. */
   actionSignatures?: string[];
+  /** The shell command, when `action` is a description of it. */
+  command?: string;
 }
 
 export interface PreflightWarning {
@@ -54,6 +65,13 @@ export interface PreflightWarning {
   reason: string;
   evidence_id?: string;
   recommended_action?: string;
+}
+
+/** A must-follow rule Guard cannot tie to any action, so it is never enforced. */
+export interface UnenforceableRule {
+  memory_id: string;
+  content: string;
+  reason: string;
 }
 
 export interface MemoryPreflight {
@@ -68,6 +86,7 @@ export interface MemoryPreflight {
   risk_score: number;
   summary: string;
   warnings: PreflightWarning[];
+  unenforceable_rules?: UnenforceableRule[];
   recent_failures: FailurePattern[];
   status?: MemoryStatusResult;
   recommended_actions: string[];
@@ -75,6 +94,10 @@ export interface MemoryPreflight {
   preflight_event_id?: string;
   capsule?: MemoryCapsule;
 }
+
+// How far back a prerequisite may have run and still count: a build from last
+// week says nothing about today's deploy.
+const PREREQUISITE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const SEVERITY_SCORE: Record<PreflightSeverity, number> = {
   info: 0.1,
@@ -160,47 +183,113 @@ function addWarning(
   warnings.push(warning);
 }
 
-function warningFromTaggedRecall(
-  result: RecallResult,
-  trust: ControlTrust,
-  fallbackAction: string,
-): PreflightWarning {
-  return {
-    type: 'must_follow',
-    severity: trust === 'verified' ? 'high' : 'medium',
-    message: shorten(result.content),
-    reason: `Matched a must-follow memory through the tagged control-memory sweep. ${trustNote(trust)}`,
-    evidence_id: result.id,
-    recommended_action: fallbackAction,
-  };
+interface ControlRule {
+  id: string;
+  content: string;
+  trust: ControlTrust;
 }
 
-function loadEpisodeContext(audrey: Audrey, id: string): string | null {
-  const row = audrey.db.prepare('SELECT context FROM episodes WHERE id = ?').get(id) as
-    { context: string | null } | undefined;
-  return row?.context ?? null;
+/**
+ * Turns the rules in force into warnings for the ones this action breaks. A
+ * rule about something else says nothing here, however trusted it is.
+ */
+function applyControlRules(
+  rules: ControlRule[],
+  action: RuleAction,
+  history: CommandHistory,
+): { warnings: PreflightWarning[]; unenforceable: UnenforceableRule[] } {
+  const warnings: PreflightWarning[] = [];
+  const unenforceable: UnenforceableRule[] = [];
+  for (const rule of rules) {
+    const compiled = compileRule(rule.content);
+    if (compiled.constraints.length === 0) {
+      unenforceable.push({
+        memory_id: rule.id,
+        content: shorten(rule.content),
+        reason: 'The rule names no command, file or operation Guard can check an action against.',
+      });
+      continue;
+    }
+    const verdict = applyRule(compiled, action, history);
+    if (verdict.outcome !== 'blocks' && verdict.outcome !== 'reminds') continue;
+    warnings.push({
+      type: 'must_follow',
+      severity: verdict.outcome === 'blocks' && rule.trust === 'verified' ? 'high' : 'medium',
+      message: shorten(rule.content),
+      reason: `This must-follow rule applies to the action. ${trustNote(rule.trust)}`,
+      evidence_id: rule.id,
+      recommended_action: verdict.advice ?? 'Apply this must-follow rule before acting.',
+    });
+  }
+  return { warnings, unenforceable };
 }
 
-// Raw recall rows carry no context column (only episodes do), so an explicit
-// user-verified override recorded there is only visible for episodic matches.
-// Falling back to source+createdAt alone still fails closed: it can only
-// under-trust a legitimately verified memory, never fabricate trust.
-function controlTrustForResult(audrey: Audrey, result: RecallResult): ControlTrust {
-  const context = result.type === 'episodic' ? loadEpisodeContext(audrey, result.id) : null;
-  return controlTrustFor({ source: result.source, context, createdAt: result.createdAt });
+interface ControlRuleRow {
+  id: string;
+  content: string;
+  source: string;
+  context: string | null;
+  created_at: string;
 }
 
-// A cheap existence probe so the expensive tagged-recall sweep (embedding +
-// KNN + confidence scoring) only runs when it could possibly find something.
-// A false positive here just means the full sweep runs and finds nothing —
-// safe. A false negative would silently hide a real must-follow memory, so
-// this deliberately over-matches (unscoped, substring) rather than trying to
-// mirror the recall path's exact tag/scope semantics.
-function hasMustFollowTagCandidate(audrey: Audrey): boolean {
-  const row = audrey.db
-    .prepare(`SELECT 1 FROM episodes WHERE tags LIKE '%"must-follow"%' LIMIT 1`)
-    .get();
-  return Boolean(row);
+/** Whether the rule was recorded for a project other than the one at `cwd`. */
+function belongsToOtherProject(rawContext: string | null, cwd: string | undefined): boolean {
+  if (!cwd || !rawContext) return false;
+  try {
+    const context = JSON.parse(rawContext) as Record<string, unknown> | null;
+    return (
+      typeof context?.projectNamespace === 'string' &&
+      context.autopilotScope !== 'global' &&
+      context.projectNamespace !== projectNamespace(cwd)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Every trusted must-follow rule in force here. They are read by tag rather
+ * than recalled: recall ranks by similarity and then cuts off, so a rule about
+ * this very action can sit below the cutoff, and each routine action would pay
+ * for a second embedding and search. `capsuleIds` adds the rules the capsule
+ * accepted under one of its other control tags.
+ */
+function loadControlRules(
+  audrey: Audrey,
+  capsuleIds: string[],
+  options: Pick<PreflightOptions, 'projectNamespace' | 'cwd'> & { agent: string; shared: boolean },
+): ControlRule[] {
+  const rows = audrey.db
+    .prepare(
+      `SELECT id, content, source, context, created_at FROM episodes
+       WHERE (tags LIKE '%"must-follow"%' OR id IN (SELECT value FROM json_each(@capsuleIds)))
+         AND superseded_by IS NULL AND "private" = 0
+         ${options.shared ? '' : 'AND agent = @agent'}
+       ORDER BY created_at DESC, id DESC`,
+    )
+    .all({
+      capsuleIds: JSON.stringify(capsuleIds),
+      agent: options.agent,
+    }) as ControlRuleRow[];
+  if (rows.length === 0) return [];
+  const grounding = groundingForMemories(
+    audrey.db,
+    rows.map(row => row.id),
+  );
+  return rows.flatMap(row => {
+    // An untrusted tag is a claim, not a control directive, and a rule that
+    // names something which no longer exists cannot be followed.
+    const trust = controlTrustFor({
+      source: row.source,
+      context: row.context,
+      createdAt: row.created_at,
+    });
+    if (trust === 'untrusted' || grounding.get(row.id)?.state === 'broken') return [];
+    const inScope = options.projectNamespace
+      ? memoryIdBelongsToProject(audrey, row.id, options.projectNamespace, new Set(), options.agent)
+      : !belongsToOtherProject(row.context, options.cwd);
+    return inScope ? [{ id: row.id, content: row.content, trust }] : [];
+  });
 }
 
 function recommendationFromWarning(warning: PreflightWarning): string {
@@ -317,76 +406,52 @@ export async function buildPreflight(
     });
   }
 
-  // The capsule's own recall can rank a must-follow memory below its top-K
-  // cutoff even when one exists, so the must_follow section alone does not
-  // prove the set is complete — finding one rule says nothing about a
-  // second ranked below the cutoff, hence the fallback sweep below runs
-  // whenever tagged rules exist at all, deduped against what the capsule
-  // already surfaced. It is a full embed + KNN + confidence-scoring pass,
-  // so it must not run on every routine action (the common case is no
-  // tagged rules anywhere). hasMustFollowTagCandidate() gates it on a
-  // cheap existence check first.
-  const existingMustFollowIds = new Set(capsule.sections.must_follow.map(entry => entry.memory_id));
+  const ruleAction: RuleAction = {
+    tool: options.tool,
+    action: trimmedAction,
+    command: options.command,
+    signatures: options.actionSignatures,
+    files: options.files,
+    cwd: options.cwd,
+  };
+  let unenforceable: UnenforceableRule[] = [];
+  const judgedAsRule = new Set<string>();
   try {
-    if (hasMustFollowTagCandidate(audrey)) {
-      const taggedMustFollow = await audrey.recall(query, {
-        limit: 50,
-        minConfidence: 0.01,
-        tags: ['must-follow'],
-        scope,
+    const rules = loadControlRules(
+      audrey,
+      capsule.sections.must_follow.map(entry => entry.memory_id),
+      {
+        projectNamespace: options.projectNamespace,
+        cwd: options.cwd,
         agent,
+        shared: scope === 'shared',
+      },
+    );
+    let recorded: string[][] | undefined;
+    const applied = applyControlRules(rules, ruleAction, () => {
+      recorded ??= recordedCommands(audrey.db, {
+        since: new Date(Date.now() - PREREQUISITE_WINDOW_MS).toISOString(),
+        cwd: options.cwd,
       });
-      const trustedResults = taggedMustFollow
-        .filter(result => !existingMustFollowIds.has(result.id) && result.grounding !== 'broken')
-        .filter(
-          result =>
-            !options.projectNamespace ||
-            memoryIdBelongsToProject(audrey, result.id, options.projectNamespace, new Set(), agent),
-        )
-        .map(result => ({ result, trust: controlTrustForResult(audrey, result) }))
-        .filter(candidate => candidate.trust !== 'untrusted');
-      for (const { result, trust } of trustedResults.slice(0, 5)) {
-        addWarning(
-          warnings,
-          seen,
-          warningFromTaggedRecall(result, trust, 'Apply this must-follow rule before acting.'),
-        );
-      }
-    }
+      return recorded;
+    });
+    for (const warning of applied.warnings) addWarning(warnings, seen, warning);
+    unenforceable = applied.unenforceable;
+    for (const rule of rules) judgedAsRule.add(rule.id);
+    for (const rule of unenforceable) judgedAsRule.delete(rule.memory_id);
   } catch (err: unknown) {
-    // This sweep exists precisely because the capsule can rank a
-    // must-follow memory below its cutoff, so losing it silently means
-    // Guard misses the one control directive it was asked to enforce and
-    // says nothing. The capsule's own recall_errors do not cover this
-    // path: it has its own recall call and its own per-result context
-    // read, either of which can fail on their own.
+    // Losing the rules silently means Guard misses the one control
+    // directive it was asked to enforce and says nothing. The capsule's own
+    // recall_errors do not cover this read.
     addWarning(warnings, seen, {
       type: 'memory_health',
       severity: 'high',
-      message: 'Audrey could not complete the must-follow control sweep; rules may be missing.',
+      message: 'Audrey could not check the must-follow rules; some may be missing.',
       reason: shorten(err instanceof Error ? err.message : String(err), 220),
-      evidence_id: 'recall:must-follow-sweep',
+      evidence_id: 'recall:must-follow-rules',
       recommended_action:
         'Run audrey status and repair the degraded recall path before relying on Guard.',
     });
-  }
-
-  for (const entry of capsule.sections.must_follow) {
-    // 'untrusted' control tags are not a control directive at all — the
-    // capsule should already exclude them from this section, but Guard's
-    // own anti-poisoning check must not depend on that alone.
-    if (entry.trust === 'untrusted') continue;
-    addWarning(
-      warnings,
-      seen,
-      warningFromEntry(
-        'must_follow',
-        entry.trust === 'verified' ? 'high' : 'medium',
-        entry,
-        'Apply this must-follow rule before acting.',
-        entry.trust,
-      ),
-    );
   }
 
   // matchingFailures reuses the tool-failure patterns the capsule call above
@@ -396,18 +461,25 @@ export async function buildPreflight(
   // table that doubling it is material on every guarded tool call.
   const matchingFailures: FailurePattern[] = [];
   for (const entry of capsule.sections.risks) {
+    // A rule that also carries a risk tag has had its verdict. Judging it
+    // again as a risk would block an action whose prerequisite has been met.
+    if (judgedAsRule.has(entry.memory_id)) continue;
     const toolFailure = isToolFailureEntry(entry);
     if (toolFailure) {
       const failedTool = toolFromFailureEntry(entry);
       if (!matchesToolOrAction(action, options.tool, failedTool)) continue;
       if (entry.failure_pattern) matchingFailures.push(entry.failure_pattern);
     }
+    // Recall always returns something, so being recalled does not make a risk
+    // relevant. It can stop an action only when it names what the action does.
+    const canBlock =
+      !toolFailure && entry.trust === 'verified' && namesAction(entry.content, ruleAction);
     addWarning(
       warnings,
       seen,
       warningFromEntry(
         toolFailure ? 'recent_failure' : 'risk',
-        toolFailure ? 'medium' : 'high',
+        canBlock ? 'high' : 'medium',
         entry,
         'Mitigate this remembered risk before proceeding.',
       ),
@@ -505,6 +577,7 @@ export async function buildPreflight(
     risk_score: Number(riskScore.toFixed(2)),
     summary: buildSummary(decision, warnings),
     warnings,
+    ...(unenforceable.length > 0 ? { unenforceable_rules: unenforceable } : {}),
     recent_failures: matchingFailures,
     ...(status ? { status } : {}),
     recommended_actions: recommendedActions,

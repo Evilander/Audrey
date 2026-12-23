@@ -6,6 +6,7 @@ import type { MemoryValidateOutcome, MemoryValidateResult } from './feedback.js'
 import { buildPreflight, type MemoryPreflight, type PreflightOptions } from './preflight.js';
 import { buildReflexReportFromPreflight, type MemoryReflex } from './reflexes.js';
 import { redact, truncateRedactedText, type RedactionHit } from './redact.js';
+import { commandOperations } from './rule-match.js';
 import { requireAgent } from './utils.js';
 import {
   compileSuccessChecks,
@@ -40,6 +41,8 @@ export interface GuardDecision {
   recommended_actions: string[];
   evidence_ids: string[];
   recent_failures: MemoryPreflight['recent_failures'];
+  /** Rules in force that name nothing Guard can check an action against. */
+  unenforceable_rules?: MemoryPreflight['unenforceable_rules'];
   required_checks?: string[];
   status?: MemoryPreflight['status'];
   capsule?: MemoryPreflight['capsule'];
@@ -381,6 +384,14 @@ function exactActionState(
   };
 }
 
+// What later checks need to know about a command once only its hash is left.
+function commandFacts(action: AgentAction): Record<string, unknown> {
+  const operations = commandOperations(action);
+  return {
+    ...(operations.length > 0 ? { command_operations: operations } : {}),
+  };
+}
+
 interface GuardEvaluation {
   decision: GuardDecision;
   controller: ControllerGuardResult;
@@ -412,6 +423,7 @@ export class MemoryController {
       files: action.files,
       sessionId: action.sessionId,
       actionSignatures: action.signatures,
+      command: action.command,
       strict: true,
       includeCapsule: true,
       includeStatus: true,
@@ -610,6 +622,7 @@ export class MemoryController {
           preflight_evidence_ids: evidenceIds,
           prior_failure_acknowledged: acknowledgedPriorFailure,
           exact_repeat_failure_block: exactRepeatedFailure,
+          ...commandFacts(exactAction),
           ...(successChecks ? { guard_success_checks: successChecks } : {}),
         }),
         receiptId,
@@ -634,6 +647,9 @@ export class MemoryController {
       recommended_actions: finalRecommendedActions,
       evidence_ids: evidenceIds,
       recent_failures: preflight.recent_failures,
+      ...(preflight.unenforceable_rules
+        ? { unenforceable_rules: preflight.unenforceable_rules }
+        : {}),
       ...(successChecks ? { required_checks: successChecks.checks.map(check => check.id) } : {}),
       ...(preflight.status ? { status: preflight.status } : {}),
       ...(preflight.capsule ? { capsule: preflight.capsule } : {}),
@@ -675,6 +691,7 @@ export class MemoryController {
       retainDetails: outcome.retainDetails,
       metadata: {
         ...(outcome.metadata ?? {}),
+        ...commandFacts(outcome.action),
         audrey_guard_action_key: guardActionKey(outcome.action),
         // This legacy path has no receipt and cannot verify a declared goal.
         guard_contract_digest: null,
@@ -813,6 +830,7 @@ function recordActionOutcome(
         // their preflight), so a caller labelling a failure read-only would
         // only be hiding it from failure learning.
         read_only: receiptMetadata.read_only === true,
+        command_operations: receiptMetadata.command_operations,
       },
       retainDetails: input.retainDetails,
     },
