@@ -157,3 +157,28 @@ describe('what a shell puts in place of a password', () => {
     );
   });
 });
+
+describe('JSON that is only text', () => {
+  it.each([
+    raw`{\"password\":\"hunt\\\"er2x\"}`,
+    raw`{\"password\":\"hunt\\\\er2x\"}`,
+    raw`{\\\"password\\\":\\\"hunter2x\\\"}`,
+    // Cut off inside the value.
+    '{"access_token":"hunter2x',
+    raw`{\"access_token\":\"hunter2x`,
+    '{"access_token":"hunter2x\n...[truncated]',
+  ])('redacts %s', expectRedacted);
+
+  it('keeps the fields around a redacted one', () => {
+    expect(
+      redact(raw`{\"user\":\"bob\",\"password\":\"hunter\\\"2x\",\"port\":\"5432\"}`).text,
+    ).toBe(
+      raw`{\"user\":\"bob\",\"password\":\"[REDACTED:password_assignment]\",\"port\":\"5432\"}`,
+    );
+  });
+
+  it.each([
+    raw`{\"path\":\"C:\\\\Users\\\\casey\",\"name\":\"say \\\"hi\\\"\"}`,
+    '{"next_page_token":"abc","name":"cut off he',
+  ])('leaves %s', expectUntouched);
+});

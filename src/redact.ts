@@ -457,16 +457,20 @@ const RULES: RedactionRule[] = [
   },
   {
     // JSON that is only text here (a request body, a printed config) gets the
-    // decision redactJson makes for the same field once parsed. The second
-    // form is JSON inside a quoted string, where every quote is escaped.
+    // decision redactJson makes for the same field once parsed, also when the
+    // text was cut off inside the value.
     class: 'password_assignment',
-    pattern: /("([\w.-]+)"\s*:\s*")((?:[^"\\\n]|\\.)+)(")/g,
+    pattern: /("([\w.-]+)"\s*:\s*")((?:[^"\\\n]|\\.)+)("|(?=\\?(?:\n|$)))/g,
     replacement: redactJsonField,
   },
   {
+    // JSON inside a quoted string, where every quote is escaped. One with more
+    // backslashes than the quotes around the value is part of it.
     class: 'password_assignment',
-    pattern: /(\\"([\w.-]+)\\"\s*:\s*\\")([^"\\\n]+)(\\")/g,
-    replacement: redactJsonField,
+    pattern:
+      /((\\{1,3}")([\w.-]+)\2\s*:\s*\2)((?:[^"\\\n]|\\+(?!["\\])|(?!\2)\\+")+)(\2|(?=\\*(?:\n|$)))/g,
+    replacement: (match, open, _quote, key, value, close) =>
+      redactJsonField(match, open, key, value, close),
   },
   {
     class: 'password_assignment',
