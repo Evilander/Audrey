@@ -273,7 +273,6 @@ describe('text that is not secret', () => {
     'curl --user-agent build:7 https://x.example',
     'mysql -u root -p app',
     'export PGPASSWORD=$DB_PASSWORD',
-    'postgres://app:$DB_PASSWORD@db/app',
     'deploy --token <token>',
     'deploy --token "$(cat token.txt)"',
     'interface Login { password: string; token: string }',

@@ -65,8 +65,33 @@ function tokenPlaceholder(className: RedactionClass, match: string): string {
 const MARKER_SYMBOL = /[\uE000-\uF8FF]/g;
 const MARKER = /\[REDACTED:[a-z_]+(?::[A-Za-z0-9]{4})?\]/g;
 
-// One command-line argument or value: double-quoted, single-quoted, or bare.
-const ARGUMENT = String.raw`("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"'|;&]+)`;
+// What a command substitution holds: quotes, line breaks, and parentheses one
+// level deep.
+const QUOTED_TEXT = String.raw`"(?:[^"\\]|\\[\s\S])*"|'[^']*'`;
+const INNER_PARENS = String.raw`\((?:[^()"'\\]|\\[\s\S]|${QUOTED_TEXT})*\)`;
+const PARENS = String.raw`\((?:[^()"'\\]|\\[\s\S]|${QUOTED_TEXT}|${INNER_PARENS})*\)`;
+
+// A quoted value: in double quotes, in single quotes (which hold one of their
+// own as '\''), or in the \" of a command that is itself quoted.
+const QUOTED = [
+  String.raw`"(?:[^"\\\n$]|\\.|\$${PARENS}|\$(?!${PARENS}))*"`,
+  String.raw`'(?:[^'\n]|'(?:\\'|"'")')*'`,
+  String.raw`\\"(?:[^"\\\n]|\\(?![\\"])|\\\\(?!\\)|\\\\\\.)*\\"`,
+].join('|');
+
+/**
+ * A value without quotes, or with one that is never closed. It runs to
+ * whitespace or one of `stops`, through a quote with a word right after it. A
+ * substitution counts as one character, to the end of the line if it is cut off.
+ */
+function bareValue(stops: string): string {
+  return String.raw`(?:\$${PARENS}|\$\([^\n]*|\x60(?=[\w/$])[^\x60\n]+\x60|[^\s"'\\${stops}]|\\[^\s"']|\\?["'](?=\w))+`;
+}
+
+// One command-line argument.
+const ARGUMENT = String.raw`((?:${QUOTED})(?:(?=\w)${bareValue('|;&\\x60')})?|(?:\\?["'])?${bareValue('|;&\\x60')})`;
+// An assigned value of at least four characters.
+const ASSIGNED = String.raw`(?=(?:\\?["'])?[^\s"'&]{4}|"[^"\n]{4}|'[^'\n]{4}|\\"[^"\n]{4})((?:${QUOTED})(?:(?=\w)${bareValue('&')})?|(?:\\?["'])?${bareValue('&')})`;
 // The rest of one simple command, across backslash-newlines. A separator ends
 // it unless it is quoted, and so does "&" unless it joins two characters, as in
 // a URL or 2>&1. Bounded, since tool output can repeat a command name often
@@ -101,10 +126,12 @@ function program(names: string): string {
 // `{"password": password}` would be redacted.
 const SECRET_NAME = String.raw`(?:password|passwd|(?:\b|_)(?:pwd|secret|secret[_-]?access[_-]?key|api[_-]?key|auth[_-]?token|bearer[_-]?token))(?:["']\]?(?=\s*(?::=|=>|[:=])\s*["']))?`;
 
-/** Splits an ARGUMENT match into its quote character and what it encloses. */
-function unquote(argument: string): { quote: string; value: string } {
-  const quote = /^(["']).*\1$/s.test(argument) ? argument.charAt(0) : '';
-  return { quote, value: quote ? argument.slice(1, -1) : argument };
+/** Splits an ARGUMENT match into its quotes, if any, and what they enclose. */
+function unquote(argument: string): { open: string; value: string; close: string } {
+  const open = /^\\?["']/.exec(argument)?.[0] ?? '';
+  const inner = argument.slice(open.length);
+  const close = open && inner.endsWith(open) ? open : '';
+  return { open, value: inner.slice(0, inner.length - close.length), close };
 }
 
 /** Splits trailing characters in `stops` from the end of a value. */
@@ -115,15 +142,90 @@ function splitTrailing(value: string, stops: string): [string, string] {
 }
 
 /**
+ * Splits what closes the statement around a bare value from its end. A bracket
+ * the value opened belongs to it: getPassword().
+ */
+function splitClosing(value: string): [string, string] {
+  const count = (char: string) => value.split(char).length - 1;
+  const unopened = new Map([
+    [')', count(')') - count('(')],
+    ['}', count('}') - count('{')],
+    [']', count(']') - count('[')],
+    ['`', count('`') % 2],
+  ]);
+  let end = value.length;
+  while (end > 0) {
+    const last = value.charAt(end - 1);
+    const left = unopened.get(last) ?? 0;
+    if (left <= 0 && last !== ';' && last !== ',') break;
+    unopened.set(last, left - 1);
+    end--;
+  }
+  return [value.slice(0, end), value.slice(end)];
+}
+
+// Commands that print what a file or a secret store holds, or cut a part out of
+// what another one printed.
+const PRINTS = /^(?:cat|head|tail|grep|cut|tr|jq|yq|base64|pass|gopass)$/;
+const STORE = /^(?:op|bw|vault|aws|gcloud|az|gh|kubectl|security|doppler|secret-tool|openssl)$/;
+const STORE_READS =
+  /\s(?:(?:get|print|find|access)(?:-[\w-]+)?|read|show|lookup|auth token|rand)(?=\s|$)/;
+// An option that takes a secret itself, where a name or a path is not enough.
+const SECRET_OPTION = /^--?[\w-]*(?:password|passwd|passphrase|pass|pwd|token|key)(?:=|$)/i;
+
+/** A quoted word that names where a secret is: "$HOME/key", "op://a/b", '.token'. */
+function isQuotedReference(text: string): boolean {
+  return (
+    text.length < 4 ||
+    /^(?:\$\{?\w+\}?|~)(?:\/[\w./-]*)?$/.test(text) ||
+    /^op:\/\/[\w ./-]+$/.test(text) ||
+    /^(?:jsonpath=)?\{?(?:\.[\w-]+)+\}?$/.test(text) ||
+    /^\^?[A-Z][A-Z0-9_]+=?$/.test(text)
+  );
+}
+
+/**
+ * Whether a command substitution only reads a secret from somewhere, so its
+ * text holds none. One that does anything else, or that quotes a value, may
+ * spell the secret out: $(echo hunter2).
+ */
+function readsSecret(value: string): boolean {
+  const inner = /^(?:\$\(([\s\S]*?)\)?|\x60([\s\S]*)\x60)$/.exec(value);
+  const command = (inner?.[1] ?? inner?.[2] ?? '').trim();
+  if (command.includes('\n')) return false;
+  if (/^<\s*[\w./~$-]+$/.test(command)) return true;
+  return command.split(/\|\|?/).every((stage, index) => {
+    const [name = '', ...words] = stage.trim().match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+    if (index > 0 && name === 'true' && words.length === 0) return true;
+    if (!PRINTS.test(name) && !(STORE.test(name) && STORE_READS.test(stage))) return false;
+    return words.every((word, i) => {
+      const { open, value: text } = unquote(word);
+      if (open) return isQuotedReference(text);
+      if (
+        SECRET_OPTION.test(word) &&
+        !/^(?:-|\$)|^$/.test(word.split('=')[1] ?? words[i + 1] ?? '')
+      )
+        return false;
+      if (/^2>(?:\/dev\/null|&1)$/.test(word)) return true;
+      return (
+        /^(?:--?[\w-]+=)?[\w./:@~%+,*?^$[\]{}-]*=?$/.test(word) &&
+        !word.split(/[/:=@]/).some(looksOpaque)
+      );
+    });
+  });
+}
+
+/**
  * What stands where a secret would go without being one: a variable that
  * holds it, a documentation placeholder, a type annotation, the path of a
  * directory or key file, or a marker from a rule that ran earlier and knew
- * what kind of credential it was.
+ * what kind of credential it was. Only where a shell reads the value does $NAME
+ * say where it is. In a URL, in JSON or in single quotes it is the value.
  */
-function isPlaceholder(value: string): boolean {
+function isPlaceholder(value: string, expands: boolean): boolean {
   if (!value.replace(MARKER_SYMBOL, '')) return true;
-  if (/^\$(?:[A-Z_][A-Z0-9_]{2,}|\{[A-Z_][A-Z0-9_]{2,}\}|\([a-z][\w-]*(?:\s.*)?\)?)$/s.test(value))
-    return true;
+  if (/^\$(?:[A-Z_][A-Z0-9_]{2,}|\{[A-Z_][A-Z0-9_]{2,}\})$/.test(value)) return expands;
+  if (isSubstitution(value)) return readsSecret(value);
   if (/^<[a-z][a-z0-9 _-]*>$/i.test(value)) return true;
   if (/^(?:string|number|boolean|null|undefined|true|false|none|any|unknown|str)$/i.test(value)) {
     return true;
@@ -138,15 +240,15 @@ function isPlaceholder(value: string): boolean {
  * is as likely to be one as a variable, and /Kx9f2/Zz81q as a path. Only a
  * plainer variable or a path from a usual place counts.
  */
-function isPasswordPlaceholder(value: string): boolean {
-  if (/^\$.*\d{3}/.test(value)) return false;
+function isPasswordPlaceholder(value: string, expands: boolean): boolean {
+  if (/^\$\{?\w*\d{3}/.test(value)) return false;
   if (
     value.startsWith('/') &&
     !/^\/(?:app|data|etc|home|mnt|opt|private|root|run|srv|tmp|usr|var|Users|Volumes)\//.test(value)
   ) {
     return false;
   }
-  return isPlaceholder(value);
+  return isPlaceholder(value, expands);
 }
 
 /** One ordinary word or a hyphenated pair: "required", "case-sensitive", "UTF-8". */
@@ -169,15 +271,25 @@ function looksOpaque(value: string): boolean {
   );
 }
 
+function isSubstitution(value: string): boolean {
+  return /^(?:\$\(|\x60)/.test(value);
+}
+
+/** The same for a value that can be a substitution with a credential in it. */
+function holdsOpaque(value: string): boolean {
+  if (!isSubstitution(value)) return looksOpaque(value);
+  return value.split(/[^A-Za-z0-9._~+-]+/).some(looksOpaque);
+}
+
 // Words that follow an option's name in help text and error messages.
 const OPTION_PROSE =
   /^(?:a|an|and|are|argument|as|for|from|flag|if|in|instead|is|must|not|of|on|option|or|parameter|requires|the|to|value|via|was|when|with)$/i;
 
 /** Redacts the argument after `prefix`, keeping its quotes. */
 function redactArgument(match: string, prefix: string, argument: string): string {
-  const { quote, value } = unquote(argument);
-  if (isPasswordPlaceholder(value) || OPTION_PROSE.test(value)) return match;
-  return `${prefix}${quote}[REDACTED:command_credential]${quote}`;
+  const { open, value, close } = unquote(argument);
+  if (isPasswordPlaceholder(value, open !== "'") || OPTION_PROSE.test(value)) return match;
+  return `${prefix}${open}[REDACTED:command_credential]${close}`;
 }
 
 // A published port or a numeric uid:gid, which docker takes under the same
@@ -197,10 +309,10 @@ function redactProgramArgument(match: string, prefix: string, argument: string):
 const URL_END = String.raw`\\?["'\x60](?:[)}\]>;|&,:]+(?:\\?["'\x60]|[{[(])|[)}\]>;|&,:]*(?:$|\s|\\[nrt]))`;
 // One character of a URL password, a backslash with what it escapes, or a
 // command substitution, which can hold spaces.
-const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$\([^()\n]*\)|\$(?!\([^()\n]*\)))`;
+const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$${PARENS}|\$(?!${PARENS}))`;
 
 function redactUrlPassword(match: string, prefix: string, password: string): string {
-  return isPasswordPlaceholder(password) ? match : `${prefix}[REDACTED:url_credentials]@`;
+  return isPasswordPlaceholder(password, false) ? match : `${prefix}[REDACTED:url_credentials]@`;
 }
 
 const RULES: RedactionRule[] = [
@@ -368,24 +480,18 @@ const RULES: RedactionRule[] = [
     // Keep this after named credential formats so a caller writing
     // `api_key: <token>` gets a key-assignment redaction, not a generic one.
     class: 'password_assignment',
-    pattern: new RegExp(
-      String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|["']?[^\s"'&]{4,})`,
-      'gi',
-    ),
+    pattern: new RegExp(String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)${ASSIGNED}`, 'gi'),
     replacement: (match, prefix, argument) => {
       const standsForValue = /pass/i.test(prefix) ? isPasswordPlaceholder : isPlaceholder;
-      const { quote, value } = unquote(argument);
-      if (quote) {
-        return standsForValue(value)
-          ? match
-          : `${prefix}${quote}[REDACTED:password_assignment]${quote}`;
-      }
-      // What closes the statement around a bare value is not part of it,
-      // unless the value opened it: getPassword().
-      const [secret, close] = splitTrailing(value, /[({[]/.test(value) ? ';,' : ';,)}]');
-      const open = /^["']/.test(secret) ? secret.charAt(0) : '';
-      if (standsForValue(secret.slice(open.length))) return match;
-      return `${prefix}${open}[REDACTED:password_assignment]${close}`;
+      const { open, value, close } = unquote(argument);
+      const [secret, after] = close ? [value, close] : splitClosing(value);
+      // A shell assigns without spaces, and a header in a command has no quote
+      // after its colon. The rest are literals in code and config files.
+      const expands = open
+        ? open !== "'" && /[\w-]=$/.test(prefix)
+        : /[\w-](?:=|:\s*)$/.test(prefix);
+      if (standsForValue(secret, expands)) return match;
+      return `${prefix}${open}[REDACTED:password_assignment]${after}`;
     },
   },
   {
@@ -397,12 +503,15 @@ const RULES: RedactionRule[] = [
       'g',
     ),
     replacement: (match, prefix, argument) => {
-      const { quote, value } = unquote(argument);
+      const { open, value, close } = unquote(argument);
       const assigned = /PASS\s*=\s*$/.test(prefix);
-      if (isPlaceholder(value) || !(looksOpaque(value) || (assigned && value.length >= 4))) {
+      if (
+        isPlaceholder(value, open !== "'") ||
+        !(holdsOpaque(value) || (assigned && value.length >= 4))
+      ) {
         return match;
       }
-      return `${prefix}${quote}[REDACTED:password_assignment]${quote}`;
+      return `${prefix}${open}[REDACTED:password_assignment]${close}`;
     },
   },
   {
@@ -412,15 +521,15 @@ const RULES: RedactionRule[] = [
       'gi',
     ),
     replacement: (match, prefix, name, argument) => {
-      const { quote, value } = unquote(argument);
+      const { open, value, close } = unquote(argument);
       const [secret, stop] = splitTrailing(value, '.,:!?)');
       const isSecret = /^pin$/i.test(name)
         ? /^\d{4,8}$/.test(secret)
         : /^pass/i.test(name)
-          ? secret.length >= 4 && (quote !== '' || !isPlainWord(secret))
+          ? secret.length >= 4 && (close !== '' || !isPlainWord(secret))
           : looksOpaque(secret);
-      if (!isSecret || isPlaceholder(secret)) return match;
-      return `${prefix}${quote}[REDACTED:password_assignment]${stop}${quote}`;
+      if (!isSecret || isPlaceholder(secret, true)) return match;
+      return `${prefix}${open}[REDACTED:password_assignment]${stop}${close}`;
     },
   },
   {
@@ -439,7 +548,7 @@ const RULES: RedactionRule[] = [
       'gi',
     ),
     replacement: (match, prefix, argument) =>
-      looksOpaque(unquote(argument).value) ? redactArgument(match, prefix, argument) : match,
+      holdsOpaque(unquote(argument).value) ? redactArgument(match, prefix, argument) : match,
   },
   {
     class: 'command_credential',
@@ -464,15 +573,21 @@ const RULES: RedactionRule[] = [
     // that take no value, as in -sSu.
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`((?<![\w.-])curl(?:\.exe)?(?=\s)${SAME_COMMAND}\s(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU]\s*|--(?:proxy-)?user(?:\s+|=)))(?=["']?[^\s:]*:)${ARGUMENT}`,
+      String.raw`((?<![\w.-])curl(?:\.exe)?(?=\s)${SAME_COMMAND}\s(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU]\s*|--(?:proxy-)?user(?:\s+|=)))(?=(?:\\?["'])?[^\s:]*:)${ARGUMENT}`,
       'g',
     ),
     replacement: (match, prefix, argument) => {
-      const { quote, value } = unquote(argument);
+      const { open, value, close } = unquote(argument);
       const colon = value.indexOf(':');
       const password = value.slice(colon + 1);
-      if (colon === -1 || NUMBER_PAIR.test(value) || isPasswordPlaceholder(password)) return match;
-      return `${prefix}${quote}${value.slice(0, colon)}:[REDACTED:command_credential]${quote}`;
+      if (
+        colon === -1 ||
+        NUMBER_PAIR.test(value) ||
+        isPasswordPlaceholder(password, open !== "'")
+      ) {
+        return match;
+      }
+      return `${prefix}${open}${value.slice(0, colon)}:[REDACTED:command_credential]${close}`;
     },
   },
   {
@@ -874,7 +989,7 @@ function redactJsonField(
     /^[~^]?\d+(?:\.\d+){1,3}(?:-(?:alpha|beta|canary|dev|next|pre|rc)(?:\.?\d+)*)?$/.test(value);
   if (!isSensitiveKey(key) || CURSOR_KEY.test(key) || isLexerToken(key, value)) return match;
   const standsForValue = /pass/i.test(key) ? isPasswordPlaceholder : isPlaceholder;
-  if (version || standsForValue(value)) return match;
+  if (version || standsForValue(value, false)) return match;
   return `${open}[REDACTED:password_assignment]${close}`;
 }
 
