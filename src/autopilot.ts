@@ -309,42 +309,64 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
   };
 }
 
-function responseIndicatesFailure(response: unknown): boolean {
+// The hosts write this line themselves, first in the text they hand over:
+// Claude Code for a shell command that failed, Codex for every patch.
+const EXIT_CODE_HEADER = /^Exit code:? (\d+)\b/;
+
+/**
+ * How the host says the call ended, or undefined when it does not say. Only
+ * what the host itself wrote counts. "Exited with code 1" somewhere in the
+ * output is text the command printed, often about something else.
+ */
+function reportedOutcome(
+  payload: JsonRecord,
+  host?: AutopilotHost,
+): 'succeeded' | 'failed' | 'unknown' | undefined {
+  const tool = toolName(payload).toLowerCase();
+  const response = toolOutput(payload);
   const record = asRecord(response);
-  if (record.success === false || record.ok === false) return true;
-  const exitCode = number(record.exit_code) ?? number(record.exitCode) ?? number(record.code);
-  if (exitCode !== undefined && exitCode !== 0) return true;
-  const status = text(record.status)?.toLowerCase();
-  if (status && ['failed', 'failure', 'error', 'errored'].includes(status)) return true;
-  if (text(record.error)) return true;
-  if (typeof response === 'string') {
-    return /(?:process|command) exited (?:with (?:code|status) )?[1-9]\d*|exit code [1-9]\d*/i.test(
-      response,
-    );
+  if (tool.startsWith('mcp__')) {
+    // The rest of an MCP result is the server's data: a build it looked up can
+    // have failed without the call failing. The protocol reads a missing flag
+    // as success, and `content` is what makes this a result.
+    if (record.isError === true) return 'failed';
+    return Array.isArray(record.content) ? 'succeeded' : undefined;
   }
-  return false;
-}
-
-function responseIndicatesSuccess(response: unknown): boolean {
-  const record = asRecord(response);
-  if (record.success === true || record.ok === true) return true;
-  const exitCode = number(record.exit_code) ?? number(record.exitCode) ?? number(record.code);
-  if (exitCode === 0) return true;
+  if (typeof response === 'string') {
+    // Codex passes a shell command's output as it was printed, with no exit
+    // status, so a first line like this one would be the command's own.
+    if (host === 'codex' && tool !== 'apply_patch') return undefined;
+    const exitCode = response.match(EXIT_CODE_HEADER)?.[1];
+    if (exitCode === undefined) return undefined;
+    return Number(exitCode) === 0 ? 'succeeded' : 'failed';
+  }
+  if (record.success === false || record.ok === false) return 'failed';
+  const exitCode = number(record.exit_code) ?? number(record.exitCode);
+  if (exitCode !== undefined && exitCode !== 0) return 'failed';
   const status = text(record.status)?.toLowerCase();
-  if (status && ['succeeded', 'success', 'ok', 'completed'].includes(status)) return true;
-  return (
-    typeof response === 'string' &&
-    /(?:process|command) exited (?:with (?:code|status) )?0|exit code 0/i.test(response)
-  );
+  if (status && ['failed', 'failure', 'error', 'errored'].includes(status)) return 'failed';
+  if (text(record.error)) return 'failed';
+  // Still running: the hook ran when the command moved to the background.
+  if (text(record.backgroundTaskId)) return 'unknown';
+  if (record.success === true || record.ok === true || exitCode === 0) return 'succeeded';
+  if (status && ['succeeded', 'success', 'ok', 'completed'].includes(status)) return 'succeeded';
+  return undefined;
 }
 
+/**
+ * The outcome to record for a tool call. A failure is only ever recorded on
+ * evidence: it becomes a memory, and it can block the next identical action.
+ */
 export function inferAutopilotOutcome(
   payload: JsonRecord,
   event = eventName(payload),
   host?: AutopilotHost,
 ): 'succeeded' | 'failed' | 'blocked' | 'skipped' | 'unknown' {
-  if (event === 'PostToolUseFailure' || text(payload.error)) return 'failed';
-  if (responseIndicatesFailure(toolOutput(payload))) return 'failed';
+  // An aborted call was stopped from outside; the action itself did not fail.
+  if (event === 'PostToolUseFailure') return payload.is_interrupt === true ? 'unknown' : 'failed';
+  if (text(payload.error)) return 'failed';
+  const reported = reportedOutcome(payload, host);
+  if (reported === 'failed') return 'failed';
   const outcome = text(payload.outcome)?.toLowerCase();
   if (
     outcome === 'succeeded' ||
@@ -355,16 +377,31 @@ export function inferAutopilotOutcome(
   ) {
     return outcome;
   }
-  if (responseIndicatesSuccess(toolOutput(payload))) return 'succeeded';
+  if (reported) return reported;
   if (host === 'codex' && event === 'PostToolUse') return 'unknown';
   return event === 'PostToolUse' ? 'succeeded' : 'unknown';
+}
+
+/** The text blocks of an MCP result, which is where a failed call explains itself. */
+function mcpResultText(response: JsonRecord): string | undefined {
+  if (!Array.isArray(response.content)) return undefined;
+  return text(
+    response.content
+      .map(block => text(asRecord(block).text))
+      .filter(Boolean)
+      .join('\n'),
+  );
 }
 
 function errorSummary(payload: JsonRecord): string | undefined {
   const direct = text(payload.error) ?? text(payload.error_summary) ?? text(payload.stderr);
   if (direct) return safeMemoryText(direct, 1600);
   const response = asRecord(toolOutput(payload));
-  const nested = text(response.error) ?? text(response.stderr) ?? text(response.message);
+  const nested =
+    text(response.error) ??
+    text(response.stderr) ??
+    text(response.message) ??
+    mcpResultText(response);
   if (nested) return safeMemoryText(nested, 1600);
   if (typeof toolOutput(payload) === 'string')
     return safeMemoryText(toolOutput(payload) as string, 800);
