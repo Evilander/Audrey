@@ -17,7 +17,6 @@ function classifies(title, { looks, acts }) {
 classifies('where a quote, a comment or a heredoc ends', {
   looks: [
     "grep $'\\t' data.tsv",
-    "grep -c $'it\\'s' notes.txt",
     "cut -d $'\\t' -f 2 data.tsv",
     'ls # list \\ everything',
     'ls -la \\\n  src \\\n  tests',
@@ -32,6 +31,9 @@ classifies('where a quote, a comment or a heredoc ends', {
   acts: [
     "echo $'\\'' ; rm x #'",
     "echo a$'\\'' ; rm x #'",
+    "echo a$'\\' ; rm x #'",
+    'echo ${x:-a;rm y}',
+    'echo \\\\\nrm x',
     "echo $$'\\' ; rm x #'",
     'echo "${x#\'"\'}" ; rm y ; echo "\'"',
     'echo ${x- # } ; rm y',

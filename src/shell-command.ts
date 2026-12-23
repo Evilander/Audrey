@@ -16,7 +16,8 @@
  *     command is read-only only when every segment is positively recognised
  *     as such. Command substitution, a redirect to anything but /dev/null,
  *     `sudo`, `xargs`, `eval`, an unknown verb, a git subcommand outside the
- *     read-only list — any of these keeps today's behaviour.
+ *     read-only list, an option outside the list of a program that has
+ *     dangerous ones — any of these keeps today's behaviour.
  *   - What does it do? A verb signature ("git status", "npm run deploy",
  *     "node -e") lets a remembered failure be compared with a proposed
  *     action by what they run, not by embedding similarity of their text.
@@ -80,10 +81,14 @@ function plainParameterAt(command: string, at: number): string | undefined {
 
 // Whether the `$` at `at` starts anything but a plain parameter: a command
 // substitution, arithmetic, or zsh's `$~x`, which expands x as a pattern.
+// `$_` is the last argument of the command before, whatever that was.
 function expansionRuns(command: string, at: number): boolean {
   const next = command.charAt(at + 1);
-  return next === '{' ? plainParameterAt(command, at) === undefined : /[([~]/.test(next);
+  if (next === '{') return LAST_ARGUMENT.test(plainParameterAt(command, at) ?? '_');
+  return /[([~]/.test(next) || (next === '_' && !/\w/.test(command.charAt(at + 2)));
 }
+
+const LAST_ARGUMENT = /(?<!\w)_(?!\w)/;
 
 // The closing quote of a `$'...'` whose text starts at `from`. There, unlike
 // in '...', a backslash escapes the quote.
@@ -168,6 +173,7 @@ function tokenize(command: string): Token[] {
         wasQuoted = found = true;
         // What the escapes in `$'...'` spell is not decoded.
         if (ch === '$') wordExpands = true;
+        if (ch === '$' && text.includes("\\'")) tokens.push({ kind: 'subst' });
         continue;
       }
       if (ch === '"') {
@@ -243,6 +249,9 @@ function tokenize(command: string): Token[] {
 
     if (ch === '$' && next === "'") {
       const end = ansiQuoteEnd(command, i + 2);
+      // An escaped quote inside ends the word somewhere else in shells that
+      // have no `$'...'`.
+      if (command.slice(i + 2, end).includes("\\'")) tokens.push({ kind: 'subst' });
       append(`$${command.slice(i + 2, end)}`);
       i = Math.min(end + 1, command.length);
       quoted = expands = true;
@@ -252,6 +261,7 @@ function tokenize(command: string): Token[] {
     // `$$` is the process id, so a quote after it is an ordinary one.
     if (ch === '$' && next === '$') {
       append('$$');
+      expands = true;
       i += 2;
       continue;
     }
@@ -259,6 +269,7 @@ function tokenize(command: string): Token[] {
     // Taken whole: in `${x- # }` the `#` starts no comment.
     const parameter = ch === '$' && next === '{' ? plainParameterAt(command, i) : undefined;
     if (parameter && !/.\$[[~]/.test(parameter)) {
+      if (/[\s;&|<>]/.test(parameter)) tokens.push({ kind: 'subst' });
       append(parameter);
       i += parameter.length;
       expands = true;
@@ -374,6 +385,12 @@ function tokenize(command: string): Token[] {
       const target = readWord();
       if (target) tokens.push({ kind: 'word', word: target });
       continue;
+    }
+
+    // `name()` defines a function, which may take the name of a command that
+    // reads and be called by it further on. `((...))` is arithmetic.
+    if (ch === '(' && /^\((?:\(|\s*\))/.test(command.slice(i, i + 200))) {
+      tokens.push({ kind: 'subst' });
     }
 
     const separator = SEPARATOR_OPS.find(op => command.startsWith(op, i));
@@ -919,6 +936,8 @@ const INTERPRETER_EVAL_FLAGS = new Set([
 
 const VERSION_FLAGS = new Set(['--version', '-v', '-V', '-version', '--help', '-h']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'pwsh', 'powershell']);
+// Another flag may start the program on its standard input instead.
+const INTERPRETER_VERSION_FLAGS = new Set(['--version', '-v', '--help', '-h']);
 const SHELL_VERSION_FLAGS = new Set(['--version', '-Version', '--help']);
 const PYTHONS = new Set(['python', 'python3', 'py']);
 const PYTHON_VERSION_FLAGS = new Set(['--version', '-V', '--help', '-h']);
@@ -1290,7 +1309,7 @@ function npmCommandProfile(verb: string, args: string[]): VerbProfile {
 }
 
 function npxProfile(args: string[]): VerbProfile {
-  if (args.length === 1 && VERSION_FLAGS.has(args[0] ?? ''))
+  if (args.length === 1 && INTERPRETER_VERSION_FLAGS.has(args[0] ?? ''))
     return { readOnly: true, signature: 'npx' };
   const rest = [...args];
   for (;;) {
@@ -1318,7 +1337,7 @@ function interpreterProfile(verb: string, args: string[]): VerbProfile {
     ? SHELL_VERSION_FLAGS
     : PYTHONS.has(verb)
       ? PYTHON_VERSION_FLAGS
-      : VERSION_FLAGS;
+      : INTERPRETER_VERSION_FLAGS;
   if (args.length === 1 && versionFlags.has(args[0] ?? '')) {
     return { readOnly: true, signature: verb };
   }
@@ -1509,10 +1528,10 @@ const HARMLESS_VARIABLES = new Set([
   'PYTHONDONTWRITEBYTECODE',
 ]);
 
-// A subscript is arithmetic, which runs a `$(...)` inside it even when it was
-// quoted, so an assignment to an array element is never harmless.
+// Arithmetic runs a `$(...)` it finds in a subscript or in a variable, even
+// one that was quoted, so an array element or an unusual value is not harmless.
 function assignmentIsHarmless(text: string): boolean {
-  const name = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\+?=/)?.[1];
+  const name = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\+?=[\w.:@/+,%*;-]*$/)?.[1];
   return name !== undefined && HARMLESS_VARIABLES.has(name);
 }
 
@@ -1542,17 +1561,19 @@ function holdsSubstitution(text: string): boolean {
 function valueIsInert(text: string): boolean {
   return (
     !holdsSubstitution(text) &&
+    // Arithmetic on the variable would carry out the assignment.
+    !/^[A-Za-z_]\w*[^\w=]*=/.test(text) &&
     !/^[-+]|[{,]-|:\/\/|\/(?:dev|inet[46]?)\/(?:tcp|udp|raw)|^\$\\|^\$\{\w+[^\w}[]/.test(text)
   );
 }
 
-// `for x in words`, `select x in words`, `case word in pattern` and
-// `function name`, up to the first separator. A loop over the positional
-// parameters may put its body right after the name (`for f do rm "$f"`), and
-// so may a function (`function ls while rm x`).
+// `for x in words`, `select x in words` and `case word in pattern`, up to the
+// first separator. A loop over the positional parameters may put its body right
+// after the name (`for f do rm "$f"`). A function can take the name of a
+// command that reads.
 function headerIsReadOnly([keyword, name, next, ...rest]: Word[]): boolean {
   if (keyword!.text === 'case') return true;
-  if (keyword!.text === 'function') return next === undefined;
+  if (keyword!.text === 'function') return false;
   return (
     name !== undefined &&
     variableIsInert(name.text) &&
@@ -1592,11 +1613,12 @@ function declarationIsReadOnly(verb: string, args: string[]): boolean {
 }
 
 function conditionIsReadOnly(args: string[]): boolean {
-  if (args.some(holdsSubstitution)) return false;
-  // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included.
+  if (args.some(arg => holdsSubstitution(arg) || LAST_ARGUMENT.test(arg))) return false;
+  // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included, and a
+  // bare name stands for whatever that variable holds.
   return !(
     args.some(arg => /^-(?:eq|ne|lt|le|gt|ge)$/.test(arg)) &&
-    args.some(arg => /^[A-Za-z_]\w*\S*=/.test(arg))
+    args.some(arg => /^[A-Za-z_]\w*(?:$|\S*=)|(?:BA|Z)SH_/.test(arg))
   );
 }
 
@@ -1609,7 +1631,7 @@ const DATE_LONG_VALUE_OPTIONS = new Set(['--date', '--file', '--reference']);
 // `date 0101` sets the clock. A command that only prints has no operand but a
 // `+FORMAT`, unless BSD's `-j` says to parse the date and leave the clock.
 function dateIsReadOnly(args: string[]): boolean {
-  if (usesShortFlag(args, 's')) return false;
+  if (usesShortFlag(args, 's') || usesLongOption(args, '--set')) return false;
   let parsesOnly = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -1784,6 +1806,9 @@ function allowsOptions(args: string[], { short, long }: OptionList): boolean {
   });
 }
 
+// `"${x:---pager}"`, `"$unset--pager"` and `$'\x2d-pager'`.
+const HIDDEN_LONG_OPTION = /^\$(?:-|\{\w+:?[-+]-|\\(?:x2d|0?55|u0*2d))|^(?:\$\w+|\$\{\w+\})+--/i;
+
 // GNU and BSD grep only read. ugrep, which some setups install as grep, can
 // filter its input through a command and save its options to a file. A search
 // for such an option (`grep -- "--filter"`, `grep -e "--filter"`) is fine.
@@ -1797,7 +1822,7 @@ function grepIsReadOnly(args: string[]): boolean {
   const options = end === -1 ? words : words.slice(0, end);
   return (
     !usesLongOption(options, '--filter', '--pager', '--view', '--save-config', '--config') &&
-    !options.some(word => /^---./.test(word))
+    !options.some(word => /^---./.test(word) || HIDDEN_LONG_OPTION.test(word))
   );
 }
 
@@ -1939,7 +1964,7 @@ const AWK_UNSAFE =
 // `-o`, `-p` and `-d` write files.
 function awkIsReadOnly(args: string[]): boolean {
   if (args.length === 1 && args[0] === '--version') return true;
-  if (usesShortFlag(args, 'fE')) return false;
+  if (usesShortFlag(args, 'fE') || usesLongOption(args, '--file', '--exec')) return false;
   if (args.some(arg => AWK_UNSAFE.test(arg.replace(/\\\r?\n/g, '')))) return false;
   let program = 0;
   for (;;) {
@@ -2229,6 +2254,8 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
       return { readOnly, signature: 'command -v' };
     }
     if (verb === 'timeout') {
+      // An unquoted variable may hold the duration and a command after it.
+      if (words[1] && !/^[\d.]+[smhd]?$/.test(words[1].text)) readOnly = false;
       words.splice(0, 2);
       continue;
     }
@@ -2243,8 +2270,11 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
         for (;;) {
           const option = words[0];
           if (!option || option.quoted || !option.text.startsWith('-')) break;
-          if (WRAPPER_VALUE_OPTIONS.has(option.text)) words.splice(0, 2);
-          else if (
+          if (option.expands) readOnly = false;
+          if (WRAPPER_VALUE_OPTIONS.has(option.text)) {
+            if (words[1]?.expands) readOnly = false;
+            words.splice(0, 2);
+          } else if (
             WRAPPER_BARE_OPTIONS.has(option.text) ||
             /^--(?:chdir|unset|adjustment)=/.test(option.text) ||
             /^-\d+$/.test(option.text)
@@ -2393,7 +2423,19 @@ export function profileShellCommand(
   ) {
     return { readOnly: false, signatures: [] };
   }
-  const parsed = splitSegments(tokenize(joinContinuedLines(command)));
+  const joined = joinContinuedLines(command);
+  const profile = profileJoinedCommand(joined, options);
+  // Where a backslash ends a line in a comment or a heredoc, joining every
+  // line reads the command differently. It has to look read-only both ways.
+  const flat = command.replace(/\\\r?\n/g, '');
+  if (profile.readOnly && flat !== joined) {
+    profile.readOnly = profileJoinedCommand(flat, options).readOnly;
+  }
+  return profile;
+}
+
+function profileJoinedCommand(command: string, options: ShellProfileOptions): ShellCommandProfile {
+  const parsed = splitSegments(tokenize(command));
   let readOnly = !parsed.substitution && parsed.segments.length > 0;
   const signatures = new Set<string>();
   for (const segment of parsed.segments) {
