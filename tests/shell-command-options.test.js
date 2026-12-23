@@ -254,3 +254,35 @@ classifies('git subcommands that both list and change', {
     'git remote show https://example.com/x.git',
   ],
 });
+
+classifies('sed runs only a script whose end is certain', {
+  looks: [
+    "sed -n '/[0-9]/p' f",
+    "sed -n '/^[[:space:]]*#/p' f",
+    "sed -n '/[]x]/p;/[^]x]/p' f",
+    "sed -n '/\\[x/p' f",
+    "sed 's/[^a-z]//g' f",
+    "sed 's|[^/]*$||' f",
+    "sed 's#^[ \\t]*##' f",
+    "sed 's/[\\/]/-/g' f",
+    "sed 's/\\[//;s/[.]$//' f",
+    "sed -e 's/^/[/' -e 's/$/]/' f",
+    'sed --line-length=5 -n l f',
+    'sed -l 5 -n l f',
+  ],
+  acts: [
+    "sed -n '/[/p;s,]/w out,,' f",
+    "sed 's/[/x/;s,]/y/w out,,' f",
+    "sed 's/[]/x/;s,]/y/w out,,' f",
+    "sed 's/[^]/x/;s,]/y/w out,,' f",
+    "sed -n '/[]/p;s,]/w out,,' f",
+    "sed -n '/[^]/p;s,]/w out,,' f",
+    "sed 's/[\\]/x/;s,]/y/w out,,' f",
+    "sed 's/[a\\]/x/;s,]/y/w out,,' f",
+    "sed 's/[[:alpha:]/x/;s,]/y/w out,,' f",
+    "sed --line-length 5 'w out' f",
+    "sed --line-length 5 '1e touch marker' f",
+    'sed --line-length=x p f',
+    'sed --line-lengthy=5 p f',
+  ],
+});

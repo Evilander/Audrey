@@ -1737,7 +1737,17 @@ const SED_FLAGS = new Set([
   '--version',
   '--help',
 ]);
-const SED_ADDRESS = String.raw`(?:\d+|\$|\/(?:\\.|[^/\\])*\/)`;
+// Inside `[...]` sed takes the delimiter for an ordinary character, so the end
+// of a pattern is only certain when every bracket closes before it. A `]` that
+// comes first is an ordinary character too, and `\\]` ends the bracket for some
+// versions of sed and not for others.
+function sedBracket(delimiter: string): string {
+  const shared = String.raw`\[:\w+:\]|\\[^\]\\]|`;
+  const first = `(?:${shared}[^[\\\\${delimiter}])`;
+  return `\\[(?:\\^|(?!\\^))${first}(?:${shared}[^\\][\\\\${delimiter}])*\\]`;
+}
+const SED_BRACKET = new RegExp(sedBracket(''), 'y');
+const SED_ADDRESS = String.raw`(?:\d+|\$|\/(?:\\.|${sedBracket('/')}|[^/\\[])*\/)`;
 const SED_RANGE = `${SED_ADDRESS}(?:,(?:${SED_ADDRESS}|\\+\\d+|~\\d+))?`;
 // Braces group commands (`/x/{p;q}`); a `{` may follow the address and a
 // `}` may end a command. Inside a regex address they are ordinary text.
@@ -1758,7 +1768,12 @@ function sedScriptIsReadOnly(script: string): boolean {
     // Consume the pattern and the replacement, each closed by the delimiter.
     for (let closed = 0; closed < 2;) {
       if (body.length === 0) return false;
-      if (body.startsWith('\\')) body = body.slice(2);
+      if (closed === 0 && body.startsWith('[')) {
+        SED_BRACKET.lastIndex = 0;
+        const bracket = SED_BRACKET.exec(body)?.[0];
+        if (!bracket || bracket.replace(/\\./g, '').includes(delimiter)) return false;
+        body = body.slice(bracket.length);
+      } else if (body.startsWith('\\')) body = body.slice(2);
       else if (body.startsWith(delimiter)) {
         body = body.slice(1);
         closed++;
@@ -1789,7 +1804,8 @@ function sedIsReadOnly(args: string[]): boolean {
     }
     if (arg.startsWith('-') && arg !== '-') {
       if (SED_FLAGS.has(arg) || /^-[nErzus]+$/.test(arg)) continue;
-      if (arg.startsWith('--line-length')) continue;
+      // Without `=`, the next word is its value and not the script.
+      if (/^--line-length=\d+$/.test(arg)) continue;
       // BSD's `-l` takes no value, and there the next word is the script.
       if (arg === '-l' && /^\d+$/.test(args[i + 1] ?? '')) {
         i++;
