@@ -241,6 +241,14 @@ describe('passwords on a command line', () => {
     `Command '['mysql', '-uroot', '-phunter2x']' returned non-zero exit status 1.`,
     'spawn("mongosh", ["-u", "root", "-p", "hunter2x"])',
     'CMD ["redis-cli", "-a", "hunter2x"]',
+    // Quotes and escapes in and around the argument.
+    `mysql -uroot '-phunter2x' app`,
+    raw`mysql -uroot -phunter\ 2x app`,
+    `curl -u bob:"hunter 2x" https://x.example`,
+    `curl -u 'bob':'hunter2x' https://x.example`,
+    // A command that takes names, on the line before.
+    raw`{"command":"rm -f dump.sql\nredis-cli -a hunter2x ping"}`,
+    raw`{"command":"docker compose up -d\nmongosh -u root -p hunter2x"}`,
     // The first name is an argument and the second is the program.
     'docker run --name mysql mysql mysql -uroot -phunter2x',
     'docker run --entrypoint mysql mysql:8 -uroot -phunter2x',
@@ -333,6 +341,7 @@ describe('a field named token', () => {
     ['token: a1b2c3', 'a1b2c3'],
     ['$token = "hunter2"', 'hunter2'],
     ['self.token = "hunter2"', 'hunter2'],
+    [`'token' => 'hunter2',`, 'hunter2'],
     ['https://x.example/a?access_token=hunter2&page=2', 'hunter2'],
     ['X-Token: hunter2', 'hunter2'],
   ])('is redacted in %s', (line, secret) => {

@@ -43,6 +43,8 @@ interface RedactionRule {
   readonly class: RedactionClass;
   readonly pattern: RegExp;
   readonly replacement: (match: string, ...groups: string[]) => string;
+  /** The pattern ends where a value starts. What ends that beside whitespace. */
+  readonly stops?: string;
   /** Whether the text on both sides of a match shows that it is no secret. */
   readonly exempt?: (match: string, before: string, after: string) => boolean;
 }
@@ -67,33 +69,138 @@ function tokenPlaceholder(className: RedactionClass, match: string): string {
 const MARKER_SYMBOL = /[\uE000-\uF8FF]/g;
 const MARKER = /\[REDACTED:[a-z_]+(?::[A-Za-z0-9]{4})?\]/g;
 
-// What a command substitution holds: quotes, line breaks, and parentheses one
-// level deep.
-const QUOTED_TEXT = String.raw`"(?:[^"\\]|\\[\s\S])*"|'[^']*'`;
-const INNER_PARENS = String.raw`\((?:[^()"'\\]|\\[\s\S]|${QUOTED_TEXT})*\)`;
-const PARENS = String.raw`\((?:[^()"'\\]|\\[\s\S]|${QUOTED_TEXT}|${INNER_PARENS})*\)`;
-
-// A quoted value: in double quotes, in single quotes (which hold one of their
-// own as '\''), or in the \" of a command that is itself quoted.
-const QUOTED = [
-  String.raw`"(?:[^"\\\n$]|\\.|\$${PARENS}|\$(?!${PARENS}))*"`,
-  String.raw`'(?:[^'\n]|'(?:\\'|"'")')*'`,
-  String.raw`\\"(?:[^"\\\n]|\\(?![\\"])|\\\\(?!\\)|\\\\\\.)*\\"`,
-].join('|');
-
-/**
- * A value without quotes, or with one that is never closed. It runs to
- * whitespace or one of `stops`, through a quote with a word right after it. A
- * substitution counts as one character, to the end of the line if it is cut off.
- */
-function bareValue(stops: string): string {
-  return String.raw`(?:\$${PARENS}|\$\([^\n]*|\x60(?=[\w/$])[^\x60\n]+\x60|[^\s"'\\${stops}]|\\[^\s"']|\\?["'](?=\w))+`;
+/** The end of one string in JSON or code, `between`, and the start of the next. */
+function nextString(between: string): string {
+  return ['"', "'", '\\\\"', '\\x60'].map(quote => `${quote}${between}${quote}`).join('|');
 }
 
-// One command-line argument.
-const ARGUMENT = String.raw`((?:${QUOTED})(?:(?=\w)${bareValue('|;&\\x60')})?|(?:\\?["'])?${bareValue('|;&\\x60')})`;
-// An assigned value of at least four characters.
-const ASSIGNED = String.raw`(?=(?:\\?["'])?[^\s"'&]{4}|"[^"\n]{4}|'[^'\n]{4}|\\"[^"\n]{4})((?:${QUOTED})(?:(?=\w)${bareValue('&')})?|(?:\\?["'])?${bareValue('&')})`;
+// Where one command-line argument starts, and where an assigned value of at
+// least four characters does. endOfValue finds the rest of it. The quote after
+// -p in `sh -c "mysql -p"` ends the command and starts no argument.
+const ARGUMENT = String.raw`(?!\\?["'][)}\],:]*(?:\s|$)|${nextString('[)}\\],:]+')})(?=\\?["']\S|\x60[\w/$][^\x60\n]+\x60|[^\s"'|;&\x60\\]|\\[^\n"'])`;
+const ASSIGNED = String.raw`(?=(?:\\?["'])?[^\s"'&]{4}|"[^"\n]{4}|'[^'\n]{4}|\\"[^"\n]{4})`;
+// What ends each of them, beside whitespace.
+const ARGUMENT_STOPS = '|;&`';
+const ASSIGNED_STOPS = '&';
+
+// A longer command substitution counts as cut off.
+const MAX_SUBSTITUTION = 4000;
+
+/**
+ * The index after the bracket that closes the one at `start`, or -1. A quote
+ * that does not close either ends the search at every level, which keeps the
+ * time in proportion to the length.
+ */
+function endOfParens(text: string, start: number, limit: number): number {
+  let depth = 0;
+  for (let i = start; i < limit; i++) {
+    const char = text.charAt(i);
+    if (char === '\\') i++;
+    else if (char === '(') depth++;
+    else if (char === ')' && --depth === 0) return i + 1;
+    else if (char === '"' || char === "'") {
+      const end = endOfQuote(text, i, limit, 'substitution');
+      if (end === -1) return -1;
+      i = end - 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The index after the quote that closes the one at `start`, or -1. Double
+ * quotes hold escapes and substitutions, and single quotes hold one of their own
+ * as '\'' or '"'"'.
+ */
+function endOfQuote(
+  text: string,
+  start: number,
+  limit: number,
+  inside: 'line' | 'substitution' = 'line',
+): number {
+  const quote = text.charAt(start);
+  let isCutOff = false;
+  for (let i = start + 1; i < limit; i++) {
+    const char = text.charAt(i);
+    if (char === quote) {
+      const isHeld = quote === "'" && (text.startsWith(`'\\''`, i) || text.startsWith(`'"'"'`, i));
+      if (!isHeld) return i + 1;
+      i = text.indexOf("'", text.indexOf("'", i + 1) + 1);
+    } else if (char === '\n' && inside === 'line') {
+      return -1;
+    } else if (quote === '"' && char === '\\') {
+      i++;
+    } else if (quote === '"' && !isCutOff && text.startsWith('$(', i)) {
+      const end = endOfParens(text, i + 1, Math.min(limit, i + MAX_SUBSTITUTION));
+      if (end !== -1) i = end - 1;
+      else if (inside === 'substitution') return -1;
+      else isCutOff = true;
+    }
+  }
+  return -1;
+}
+
+/** The same for the \" of a command that is itself quoted. */
+function endOfEscapedQuote(text: string, start: number): number {
+  const closing = /(?<!\\)(\\+)"|\n/g;
+  closing.lastIndex = start + 1;
+  for (let found = closing.exec(text); found?.[1]; found = closing.exec(text)) {
+    if (found[1].length === 1) return closing.lastIndex;
+  }
+  return -1;
+}
+
+/**
+ * Where the value that starts at `start` ends: after its quotes, or at
+ * whitespace or one of `stops`. A quote with a word right after it goes on with
+ * the value, and what a substitution holds is part of it, to the end of the line
+ * if the substitution is cut off. This is no pattern, because a crafted text can
+ * make one scan the same part again and again.
+ */
+function endOfValue(text: string, start: number, stops: string): number {
+  const quote = /^\\?["']/.exec(text.slice(start, start + 2))?.[0] ?? '';
+  let end = -1;
+  if (quote.length === 1) end = endOfQuote(text, start, text.length);
+  else if (quote === '\\"') end = endOfEscapedQuote(text, start);
+  if (end !== -1 && !/^(?:\w|:["']\w)/.test(text.slice(end, end + 3))) return end;
+  let i = end === -1 ? start + quote.length : end;
+  while (i < text.length) {
+    const char = text.charAt(i);
+    const next = text.charAt(i + 1);
+    if (char === '$' && next === '(') {
+      end = endOfParens(text, i + 1, Math.min(text.length, i + MAX_SUBSTITUTION));
+      if (end === -1) return endOfLine(text, i);
+      i = end;
+    } else if (char === '`' && /[\w/$]/.test(next) && closesOnLine(text, i)) {
+      i = text.indexOf('`', i + 1) + 1;
+    } else if (/\s/.test(char) || stops.includes(char)) {
+      break;
+    } else if (char === '"' || char === "'") {
+      if (!/\w/.test(next)) break;
+      end = endOfQuote(text, i, text.length);
+      i = end === -1 ? i + 1 : end;
+    } else if (char === '\\') {
+      if (next === '' || next === '\n') break;
+      if ((next === '"' || next === "'") && !/\w/.test(text.charAt(i + 2))) break;
+      i += 2;
+    } else {
+      i++;
+    }
+  }
+  return i;
+}
+
+function endOfLine(text: string, start: number): number {
+  const end = text.indexOf('\n', start);
+  return end === -1 ? text.length : end;
+}
+
+/** Whether the backtick at `start` has another one after it on its line. */
+function closesOnLine(text: string, start: number): boolean {
+  const end = text.indexOf('`', start + 1);
+  return end !== -1 && !text.slice(start, end).includes('\n');
+}
+
 // The rest of one simple command, across backslash-newlines. A separator ends
 // it unless it is quoted, and so does "&" unless it joins two characters, as in
 // a URL or 2>&1. Bounded, since tool output can repeat a command name often
@@ -111,7 +218,7 @@ const SSH_OPTIONS = String.raw`(?:-[46AaCfGgKkMNnqsTtVvXxYy]+\s+|-[BbcDEeFIiJLlm
 const COMMAND_START = String.raw`(?:^|[\n|;&("'\x60]|[$#%>]\s)\s*(?:sudo\s+|xargs\s+)?(?:[\w.~-]*\/)*`;
 // The name is run after all: the word before it says so, or the options after
 // it are a client's. A line of prose can start with "find" too.
-const RUNS_AFTER_ALL = String.raw`(?<!\b(?:and|by|exec|is|or|ran|run|running|then|try|use|using|via|was|with)\s+)(?!\S+\s+-(?:[uhDP]|-user|-host|-port))`;
+const RUNS_AFTER_ALL = String.raw`(?<!\b(?:and|by|exec|is|or|ran|run|running|then|try|use|using|via|was|with)\s+)(?!\S{1,200}\s+-(?:[uhDP]|-user|-host|-port))`;
 
 // A published port or a numeric uid:gid, which docker takes under the same
 // letters as the programs below take a password. It is docker's own only among
@@ -121,20 +228,21 @@ const DOCKER_RUN = String.raw`\b(?:docker|podman|nerdctl)(?:\.exe)?\s(?:[^\n|;&"
 
 // Where the name of a program is an argument instead: the container in
 // `docker run --name mongo -p 8081`. Anywhere else a program is taken to run,
-// since a wrapper this list does not know would otherwise hide a password.
+// since a wrapper this list does not know would otherwise hide a password. The
+// text looked at around a name is bounded, since every name is looked at.
 const NAMES_ARGUMENT = [
   // The value of an option, or the container, that docker and kubectl take.
-  String.raw`\s--?i?name(?:\s+|=)\S*`,
-  String.raw`${CONTAINER_COMMAND}(?:run|create|exec)\s+${CONTAINER_OPTIONS}${CONTAINER_VALUE}(?:\s+|=)\S*`,
+  String.raw`\s--?i?name(?:\s+|=)\S{0,200}`,
+  String.raw`${CONTAINER_COMMAND}(?:run|create|exec)\s+${CONTAINER_OPTIONS}${CONTAINER_VALUE}(?:\s+|=)\S{0,200}`,
   String.raw`${CONTAINER_COMMAND}exec\s+${CONTAINER_OPTIONS}`,
-  String.raw`${DOCKER_RUN}[^\s"']*(?=\S+\s+-p\s*${NUMBER_PAIR})`,
-  String.raw`${DOCKER_RUN}--entrypoint(?:\s+|=)\S*(?=\S+\s+(?:-[pu]\s*|--(?:publish|user)[\s=])${NUMBER_PAIR})`,
+  String.raw`${DOCKER_RUN}[^\s"']{0,200}(?=\S{1,200}\s+-p\s*${NUMBER_PAIR})`,
+  String.raw`${DOCKER_RUN}--entrypoint(?:\s+|=)\S{0,200}(?=\S{1,200}\s+(?:-[pu]\s*|--(?:publish|user)[\s=])${NUMBER_PAIR})`,
   // The host ssh connects to.
   String.raw`\bssh\s+${SSH_OPTIONS}`,
   // An operand of a command that runs no other program.
-  String.raw`${COMMAND_START}(?:find|fd|ls|cp|mv|rm|mkdir|rmdir|touch|chown|chmod|tar|rsync|scp|grep|egrep|rg|ag|which|whereis|man|pgrep|pkill|killall|nmap|du|stat|git)\s(?:(?!-(?:exec|ok)(?:dir)?\s)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
+  String.raw`${COMMAND_START}(?:find|fd|ls|cp|mv|rm|mkdir|rmdir|touch|chown|chmod|tar|rsync|scp|grep|egrep|rg|ag|which|whereis|man|pgrep|pkill|killall|nmap|du|stat|git)\s(?:(?!-(?:exec|ok)(?:dir)?\s|\\n)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
   // A package, a service or a container that is managed, not run.
-  String.raw`${COMMAND_START}(?:docker|podman|docker-compose|kubectl|systemctl|service|brew|apt|apt-get|yum|dnf|apk|pacman|choco|winget|npm|pnpm|yarn|pip3?|uv|gem|helm)\s+(?:(?!(?:run|exec)\s)[^\s|;&"'\x60()]+\s+){0,8}(?:install|i|add|remove|rm|uninstall|upgrade|update|start|stop|restart|reload|status|enable|disable|up|down|logs|pull|push|build|inspect|describe|get|delete|scale|rollout|info|search)\s[^\n|;&"'\x60()]{0,200}${RUNS_AFTER_ALL}`,
+  String.raw`${COMMAND_START}(?:docker|podman|docker-compose|kubectl|systemctl|service|brew|apt|apt-get|yum|dnf|apk|pacman|choco|winget|npm|pnpm|yarn|pip3?|uv|gem|helm)\s+(?:(?!(?:run|exec)\s|\S{0,200}\\n)[^\s|;&"'\x60()]+\s+){0,8}(?:install|i|add|remove|rm|uninstall|upgrade|update|start|stop|restart|reload|status|enable|disable|up|down|logs|pull|push|build|inspect|describe|get|delete|scale|rollout|info|search)\s(?:(?!\\n)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
 ].join('|');
 
 /**
@@ -144,7 +252,7 @@ const NAMES_ARGUMENT = [
  */
 function programOption(names: string, option: string): string {
   const name = String.raw`(?:${names})(?:\.(?:exe|cmd|bat))?`;
-  return String.raw`(?:(?<![\w.@-])|(?<=\\[nrt]))(?=${name}\\?["'\x60]?[\s,])(?<!${NAMES_ARGUMENT})${name}(?=\W)${SAME_COMMAND}(?<=[\s"'])${option}`;
+  return String.raw`(?:(?<![\w.@-])|(?<=\\[nrt]))(?=${name}\\?["'\x60]?[\s,])(?<!${NAMES_ARGUMENT})${name}(?=\W)${SAME_COMMAND}(?<=[\s"'])["']?${option}`;
 }
 
 // What stands between an option and its value.
@@ -334,7 +442,7 @@ function redactArgument(match: string, prefix: string, argument: string): string
 // and the next value of the JSON or code around it. In compact JSON the next @
 // after "http://a.example" can be an email address in another field. Before
 // anything else the quote is part of the password.
-const URL_END = String.raw`\\?["'\x60](?:[)}\]>;|&,:]+(?:\\?["'\x60]|[{[(])|[)}\]>;|&,:]*(?:$|\s|\\[nrt]))`;
+const URL_END = String.raw`(?:${nextString('(?:[)}\\]]*[,:]|[)}\\]]+)')}|\\?["'\x60](?:[)}\]]*[,:][{[](?=\\?["'{[\]}\d])|[)}\]>;|&,:]*(?:$|\s|\\[nrt])))`;
 // One character of a URL password, a backslash with what it escapes, or a
 // command substitution, which can hold spaces and slashes. Both are bounded, or
 // a password could run through every URL after it.
@@ -425,8 +533,8 @@ const RULES: RedactionRule[] = [
     // the path. Digits up to a closing quote are a port. Some JSON encoders
     // escape the slashes.
     pattern: new RegExp(
-      String.raw`(?<=[a-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{1,5}\\?["'\x60][)}\]>;|&,:\s])((?:(?!${URL_END})${URL_PASSWORD_PART}){1,2000})@`,
-      'gi',
+      String.raw`(?<=[A-Za-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{2,5}\\?["'\x60][)}\];,\s])((?:(?!${URL_END})${URL_PASSWORD_PART}){1,2000})@`,
+      'g',
     ),
     replacement: redactUrlPassword,
   },
@@ -518,6 +626,7 @@ const RULES: RedactionRule[] = [
     // `api_key: <token>` gets a key-assignment redaction, not a generic one.
     class: 'password_assignment',
     pattern: new RegExp(String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)${ASSIGNED}`, 'gi'),
+    stops: ASSIGNED_STOPS,
     replacement: (match, prefix, argument) => {
       const standsForValue = /pass/i.test(prefix) ? isPasswordPlaceholder : isPlaceholder;
       const { open, value, close } = unquote(argument);
@@ -539,6 +648,7 @@ const RULES: RedactionRule[] = [
       String.raw`\b((?:[A-Z][A-Z0-9]*_)*(?:TOKEN|SECRET|PASS|PASSWORD|SSHPASS|(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER)_KEY)(?:\s*[=:]\s*|\s+))${ARGUMENT}`,
       'g',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: (match, prefix, argument) => {
       const { open, value, close } = unquote(argument);
       const assigned = /PASS\s*=\s*$/.test(prefix);
@@ -557,7 +667,7 @@ const RULES: RedactionRule[] = [
     // comes before the name is checked after it: that is several times faster.
     class: 'password_assignment',
     pattern:
-      /(token(?<=(?<![\w-])(?<!\b(?:max|min|per|unexpected|invalid)\s)-{0,2}(?:(?:x|access|refresh|auth|api|session|id|csrf|xsrf|bearer|bot|deploy|login|user)[_-]?){0,3}token)["']?\s*[:=]\s*(["']?))([\w~+/=@!#%^*-][\w.~+/=@!#%^*-]{3,})(?![\w.([])/gi,
+      /(token(?<=(?<![\w-])(?<!\b(?:max|min|per|unexpected|invalid)\s)-{0,2}(?:(?:x|access|refresh|auth|api|session|id|csrf|xsrf|bearer|bot|deploy|login|user)[_-]?){0,3}token)["']?\s*(?::=|=>(?=\s*["'])|[:=])\s*(["']?))([\w~+/=@!#%^*-][\w.~+/=@!#%^*-]{3,})(?![\w.([])/gi,
     replacement: (match, prefix, quote, value) =>
       /^\d+$/.test(value) || (/\d/.test(value) && /[a-z]/i.test(value) && !isCode(value, quote))
         ? `${prefix}[REDACTED:password_assignment]`
@@ -570,6 +680,7 @@ const RULES: RedactionRule[] = [
       String.raw`\b((password|passwd|passphrase|passcode|pin|secret|api[ _-]?key|access[ _-]?key|(?:access |auth )?token)\s+(?:(?:was\s+)?(?:set|changed|reset)\s+to|(?:is|was)(?:\s+now)?):?\s+)${ARGUMENT}`,
       'gi',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: (match, prefix, name, argument) => {
       const { open, value, close } = unquote(argument);
       const [secret, stop] = splitTrailing(value, '.,:!?)');
@@ -589,6 +700,7 @@ const RULES: RedactionRule[] = [
       String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:password|passwd|pass|passphrase)\s+)(?!-)${ARGUMENT}`,
       'gi',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: (match, prefix, argument) => redactArgument(match, prefix, argument),
   },
   {
@@ -597,6 +709,7 @@ const RULES: RedactionRule[] = [
       String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:token|secret|api-?key|access-key|secret-key)[ =]\s*)(?!-)${ARGUMENT}`,
       'gi',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: (match, prefix, argument) =>
       holdsOpaque(unquote(argument).value) ? redactArgument(match, prefix, argument) : match,
   },
@@ -606,6 +719,7 @@ const RULES: RedactionRule[] = [
       String.raw`((?:\bsshpass(?:\.exe)?(?:[\s"',]+-(?:v|P\s*\S+)){0,4}[\s"',]+-p(?:${OPTION_GAP})?|(?:${programOption('redis-cli', '-a')}|\b(?:docker|podman)(?:\.exe)?\\?["']?(?:\s+-[\w-]+(?:[ =][^\s-]\S*)?){0,4}\s+login\b${SAME_COMMAND}\s-p|${programOption('mongo(?:sh|dump|restore|export|import|stat|top|files)?', '-p')})${OPTION_GAP}(?!--[a-z])))${ARGUMENT}`,
       'g',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: redactArgument,
   },
   {
@@ -615,6 +729,7 @@ const RULES: RedactionRule[] = [
       String.raw`(${programOption(String.raw`mysql\w*|mariadb(?:-\w+)?`, '-p')})${ARGUMENT}`,
       'g',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: redactArgument,
   },
   {
@@ -624,6 +739,7 @@ const RULES: RedactionRule[] = [
       String.raw`(${programOption('curl', String.raw`(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU](?:${OPTION_GAP})?|--(?:proxy-)?user(?:${OPTION_GAP}|=))`)})(?=(?:\\?["'])?[^\s:]*:)${ARGUMENT}`,
       'g',
     ),
+    stops: ARGUMENT_STOPS,
     replacement: (match, prefix, argument) => {
       const { open, value, close } = unquote(argument);
       const colon = value.indexOf(':');
@@ -950,6 +1066,33 @@ class MarkerSymbols {
 // How far from a match a rule looks for what exempts it.
 const NEARBY = 200;
 
+/** Replaces what a rule matches, with the value after it for a rule that takes one. */
+function replaceMatches(
+  text: string,
+  { pattern, stops }: RedactionRule,
+  replace: (match: string, groups: string[], before: string, after: string) => string,
+): string {
+  let result = '';
+  let copied = 0;
+  pattern.lastIndex = 0;
+  for (let found = pattern.exec(text); found; found = pattern.exec(text)) {
+    const [name, ...groups] = found;
+    let end = found.index + name.length;
+    if (stops !== undefined) {
+      const start = end;
+      end = endOfValue(text, start, stops);
+      groups.push(text.slice(start, end));
+    }
+    const match = text.slice(found.index, end);
+    const before = text.slice(Math.max(0, found.index - NEARBY), found.index);
+    result += text.slice(copied, found.index);
+    result += replace(match, groups, before, text.slice(end, end + NEARBY));
+    copied = end;
+    pattern.lastIndex = end;
+  }
+  return copied === 0 ? text : result + text.slice(copied);
+}
+
 export function redact(input: string): RedactionResult {
   if (!input) {
     return { text: '', redactions: [], state: 'clean' };
@@ -960,15 +1103,9 @@ export function redact(input: string): RedactionResult {
   let text = markers.hide(input);
 
   for (const rule of RULES) {
-    const source = text;
-    text = source.replace(rule.pattern, (match: string, ...args: (string | number)[]) => {
-      // The groups come first, then the offset and the whole text.
-      const replaced = rule.replacement(match, ...(args.slice(0, -2) as string[]));
-      if (replaced === match) return match;
-      const start = Number(args.at(-2));
-      const end = start + match.length;
-      const before = source.slice(Math.max(0, start - NEARBY), start);
-      if (rule.exempt?.(match, before, source.slice(end, end + NEARBY))) return match;
+    text = replaceMatches(text, rule, (match, groups, before, after) => {
+      const replaced = rule.replacement(match, ...groups);
+      if (replaced === match || rule.exempt?.(match, before, after)) return match;
       counts.set(rule.class, (counts.get(rule.class) ?? 0) + 1);
       return markers.hide(replaced);
     });
