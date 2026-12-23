@@ -135,7 +135,11 @@ function personOrigin(
 ): PromptOrigin {
   if (host !== 'claude-code') return 'unproven';
   const entrypoint = env['CLAUDE_CODE_ENTRYPOINT'] ?? '';
-  if (source ? source === 'sdk' : HEADLESS_ENTRYPOINT.test(entrypoint)) return 'headless';
+  const isHeadless = HEADLESS_ENTRYPOINT.test(entrypoint);
+  if (source === 'sdk' || (source === '' && isHeadless)) return 'headless';
+  // The payload says one thing and the environment another. A terminal opened
+  // from inside a headless run looks like this, and so may something else.
+  if (isHeadless) return 'unproven';
   const mayBePasted =
     own.length > MAX_UNMARKED_CHARS || own.split('\n').length > MAX_UNMARKED_LINES;
   const interactive = source === 'user' || INTERACTIVE_ENTRYPOINTS.has(entrypoint);

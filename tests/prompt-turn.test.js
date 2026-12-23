@@ -84,9 +84,14 @@ describe('reading who wrote a prompt', () => {
     }
     expect(read(STATEMENT, { source: 'user' })).toMatchObject({ automatic: false, typed: true });
     expect(read(STATEMENT, { source: 'sdk' })).toMatchObject({ origin: 'headless', typed: false });
-    // A terminal opened from inside a headless run inherits its variable.
-    const inherited = { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' };
-    expect(read(STATEMENT, { source: 'user' }, 'claude-code', inherited).typed).toBe(true);
+    // The two disagree in a terminal opened from inside a headless run, and
+    // perhaps elsewhere. Then neither is proof.
+    for (const name of ['sdk-cli', 'claude-code-github-action']) {
+      const inherited = { CLAUDE_CODE_ENTRYPOINT: name };
+      expect(read(STATEMENT, { source: 'user' }, 'claude-code', inherited)).toEqual(
+        unproven(STATEMENT),
+      );
+    }
   });
 
   it('takes ordinary prompts of an interactive session as typed, and none from Codex', () => {
