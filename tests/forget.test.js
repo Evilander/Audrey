@@ -476,14 +476,19 @@ describe('purge cascade to derived memories', () => {
     expect(rerun.principlesExtracted).toBe(1);
   });
 
-  it('soft forget does not cascade to derived memories', async () => {
+  it('soft forget keeps a derived memory that quotes the text, but retires it', async () => {
     const { ids, semantic } = await consolidateSentinel();
 
     const result = forgetMemory(db, ids[0]);
 
     expect(result.purged).toBe(false);
     expect(result.cascadedSemantics).toBeUndefined();
-    expect(db.prepare('SELECT id FROM semantics WHERE id = ?').get(semantic.id)).toBeDefined();
+    expect(db.prepare('SELECT state FROM semantics WHERE id = ?').get(semantic.id).state).toBe(
+      'superseded',
+    );
+    expect(
+      db.prepare('SELECT id FROM vec_semantics WHERE id = ?').get(semantic.id),
+    ).toBeUndefined();
   });
 
   it('bulk purgeMemories cascades from soft-forgotten episodes to their derived rows', async () => {

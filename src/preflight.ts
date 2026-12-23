@@ -547,6 +547,18 @@ export async function buildPreflight(
   }
 
   for (const entry of capsule.sections.uncertain_or_disputed) {
+    // A lesson drawn from past failures informs, it does not caution: the
+    // failure records it came from are matched to the action above.
+    if (entry.derived_from) {
+      if (entry.memory_type === 'procedural') {
+        addWarning(
+          warnings,
+          seen,
+          warningFromEntry('procedure', 'info', entry, 'Check this against the current state.'),
+        );
+      }
+      continue;
+    }
     addWarning(
       warnings,
       seen,

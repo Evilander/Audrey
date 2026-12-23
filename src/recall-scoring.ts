@@ -5,7 +5,12 @@ import type {
   ProceduralRow,
   RecallResult,
 } from './types.js';
-import { computeConfidence, DEFAULT_HALF_LIVES, salienceModifier } from './confidence.js';
+import {
+  computeConfidence,
+  DEFAULT_HALF_LIVES,
+  salienceModifier,
+  sourceReliability,
+} from './confidence.js';
 import { interferenceModifier } from './interference.js';
 import { contextMatchRatio, contextModifier } from './context.js';
 import { moodCongruenceModifier, affectSimilarity } from './affect.js';
@@ -45,6 +50,22 @@ export function compareResults(a: RecallResult, b: RecallResult): number {
 
 function relevanceOf(similarity: number): number {
   return Math.max(0, Math.min(1, similarity));
+}
+
+/**
+ * Text drawn from failing commands is worth no more than the tool output it
+ * came from. Salience and retrieval would otherwise carry it to 1.00, above
+ * what the owner stated, for having been summarised and looked up often.
+ */
+function capDerivedConfidence(
+  confidence: number,
+  derivedFrom: string | null | undefined,
+  confidenceConfig: Partial<ConfidenceConfig>,
+): number {
+  const ceiling = derivedFrom
+    ? sourceReliability('tool-result', confidenceConfig.sourceReliability)
+    : 1;
+  return Math.max(0, Math.min(ceiling, confidence));
 }
 
 function computeEpisodicConfidence(
@@ -97,7 +118,7 @@ function computeSemanticConfidence(
     confidenceConfig.interferenceWeight,
   );
   confidence *= salienceModifier(sem.salience);
-  return Math.max(0, Math.min(1, confidence));
+  return capDerivedConfidence(confidence, sem.derived_from, confidenceConfig);
 }
 
 function computeProceduralConfidence(
@@ -128,7 +149,7 @@ function computeProceduralConfidence(
     confidenceConfig.interferenceWeight,
   );
   confidence *= salienceModifier(proc.salience);
-  return Math.max(0, Math.min(1, confidence));
+  return capDerivedConfidence(confidence, proc.derived_from, confidenceConfig);
 }
 
 function buildEpisodicEntry(
@@ -182,6 +203,7 @@ function buildSemanticEntry(
     agent: sem.agent ?? 'default',
     state: sem.state,
     createdAt: sem.created_at,
+    ...(sem.derived_from === 'tool-failure' ? { derivedFrom: sem.derived_from } : {}),
   };
   if (includeProvenance) {
     entry.provenance = {
@@ -211,6 +233,7 @@ function buildProceduralEntry(
     agent: proc.agent ?? 'default',
     state: proc.state,
     createdAt: proc.created_at,
+    ...(proc.derived_from === 'tool-failure' ? { derivedFrom: proc.derived_from } : {}),
   };
   if (includeProvenance) {
     entry.provenance = {

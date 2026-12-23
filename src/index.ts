@@ -40,7 +40,7 @@ export { exportMemories } from './export.js';
 export { importMemories } from './import.js';
 export { suggestConsolidationParams } from './adaptive.js';
 export { reembedAll } from './migrate.js';
-export { forgetMemory, forgetByQuery, purgeMemories } from './forget.js';
+export { forgetMemory, forgetByQuery, purgeMemories, deletionLog } from './forget.js';
 export { applyInterference, interferenceModifier } from './interference.js';
 export { contextMatchRatio, contextModifier } from './context.js';
 export {
@@ -138,6 +138,7 @@ export type {
   LLMCompletionResult,
   LLMConfig,
   LLMProvider,
+  MemoryDeletion,
   MemoryState,
   MemoryStatusResult,
   MemoryType,
