@@ -21,8 +21,12 @@ function windows(where, files = {}) {
       if (files[path] instanceof Error) throw files[path];
       return files[path];
     },
+    readStart: (path, length) => files[path].slice(0, length),
   };
 }
+
+// A Windows executable starts with these two letters.
+const EXE = 'MZ\x90\x00';
 
 const npmShims = name => [`${PREFIX}\\${name}`, `${PREFIX}\\${name}.cmd`];
 
@@ -30,7 +34,7 @@ describe('host CLI detection on Windows', () => {
   it('runs the native binary the Claude Code package declares', () => {
     const probe = windows(npmShims('claude'), {
       [`${CLAUDE}\\package.json`]: JSON.stringify({ bin: { claude: 'bin/claude.exe' } }),
-      [`${CLAUDE}\\bin\\claude.exe`]: '',
+      [`${CLAUDE}\\bin\\claude.exe`]: EXE,
     });
     expect(resolveCliInvocation('claude', probe)).toEqual({
       command: `${CLAUDE}\\bin\\claude.exe`,
@@ -61,9 +65,24 @@ describe('host CLI detection on Windows', () => {
     const native = 'C:\\Users\\dev\\.local\\bin\\claude.exe';
     const probe = windows([...npmShims('claude'), native], {
       [`${CLAUDE}\\package.json`]: JSON.stringify({ bin: { claude: 'bin/claude.exe' } }),
-      [`${CLAUDE}\\bin\\claude.exe`]: '',
+      [`${CLAUDE}\\bin\\claude.exe`]: EXE,
     });
     expect(resolveCliInvocation('claude', probe)).toEqual({ command: native, argsPrefix: [] });
+  });
+
+  // npm can skip install scripts, and until Claude Code's has run its .exe is
+  // a text file that says so. The package ships a script for that case.
+  it('runs the wrapper script while the declared executable is a placeholder', () => {
+    const files = {
+      [`${CLAUDE}\\package.json`]: JSON.stringify({ bin: { claude: 'bin/claude.exe' } }),
+      [`${CLAUDE}\\bin\\claude.exe`]: 'echo "Error: claude native binary not installed." >&2',
+    };
+    expect(resolveCliInvocation('claude', windows(npmShims('claude'), files))).toBeNull();
+    files[`${CLAUDE}\\cli-wrapper.cjs`] = '';
+    expect(resolveCliInvocation('claude', windows(npmShims('claude'), files))).toEqual({
+      command: NODE,
+      argsPrefix: [`${CLAUDE}\\cli-wrapper.cjs`],
+    });
   });
 
   it.each([

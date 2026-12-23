@@ -4,10 +4,13 @@ import { homedir, platform, tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 } from 'node:path';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -777,6 +780,18 @@ export interface CliProbe {
   where: (command: string) => string;
   exists: (path: string) => boolean;
   readText: (path: string) => string;
+  /** The first bytes of a file, without reading a whole executable. */
+  readStart: (path: string, length: number) => string;
+}
+
+function readStart(path: string, length: number): string {
+  const file = openSync(path, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    return buffer.toString('latin1', 0, readSync(file, buffer, 0, length, 0));
+  } finally {
+    closeSync(file);
+  }
 }
 
 const CLI_PROBE: CliProbe = {
@@ -789,16 +804,32 @@ const CLI_PROBE: CliProbe = {
     }),
   exists: existsSync,
   readText: path => readFileSync(path, 'utf8'),
+  readStart,
 };
 
 /** The npm package behind each host CLI, and script names it has shipped without a usable bin. */
 const CLI_PACKAGES: Record<'claude' | 'codex', { path: string[]; scripts: string[] }> = {
-  claude: { path: ['@anthropic-ai', 'claude-code'], scripts: ['cli.js', 'index.js'] },
+  claude: {
+    path: ['@anthropic-ai', 'claude-code'],
+    scripts: ['cli-wrapper.cjs', 'cli.js', 'index.js'],
+  },
   codex: { path: ['@openai', 'codex'], scripts: ['bin/codex.js'] },
 };
 
 function isNativeExecutable(path: string): boolean {
   return ['.exe', '.com'].includes(win32.extname(path).toLowerCase());
+}
+
+/**
+ * Claude Code publishes a text file as its .exe and swaps the binary in from
+ * an install script, which npm may have skipped. Windows cannot run the text.
+ */
+function isWindowsBinary(path: string, probe: CliProbe): boolean {
+  try {
+    return probe.readStart(path, 2) === 'MZ';
+  } catch {
+    return false;
+  }
 }
 
 function declaredBin(manifestPath: string, command: string, probe: CliProbe): string | undefined {
@@ -844,9 +875,10 @@ export function resolveCliInvocation(
     for (const relative of [...(bin ? [bin] : []), ...scripts]) {
       const entrypoint = win32.join(packageDir, relative);
       if (!probe.exists(entrypoint)) continue;
-      return isNativeExecutable(entrypoint)
-        ? { command: entrypoint, argsPrefix: [] }
-        : { command: probe.nodePath, argsPrefix: [entrypoint] };
+      if (!isNativeExecutable(entrypoint)) {
+        return { command: probe.nodePath, argsPrefix: [entrypoint] };
+      }
+      if (isWindowsBinary(entrypoint, probe)) return { command: entrypoint, argsPrefix: [] };
     }
   }
   return null;
