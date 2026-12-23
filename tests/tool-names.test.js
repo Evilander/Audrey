@@ -59,4 +59,12 @@ describe('what the name of an MCP tool says', () => {
     expect(verdict('Never delete users', 'mcp__crm__get_users')).toBe('unrelated');
     expect(verdict('Never merge', 'mcp__github__get_merge_status')).toBe('unrelated');
   });
+
+  it('asks about a name with an unknown word only where the rule is about that name', () => {
+    const verdict = (rule, tool) =>
+      applyRule(compileRule(rule), { tool, action: `${tool}; fields=id` });
+    const reboot = 'mcp__x__fetch_reboot_server';
+    expect(verdict('Never reboot the server', reboot)).toMatchObject({ outcome: 'asks' });
+    expect(verdict('Never delete users', reboot).outcome).toBe('unrelated');
+  });
 });

@@ -89,7 +89,7 @@ const EXPANSION =
 // A `$` in front of one of these is only a dollar sign.
 const PLAIN_DOLLAR = /^(?:$|[\s/.,:)"'|%^+=\]])/;
 
-export const newBudget = (): Budget => ({
+const newBudget = (): Budget => ({
   left: MAX_NESTED_READS,
   until: performance.now() + MAX_READING_MS,
 });

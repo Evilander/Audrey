@@ -19,7 +19,6 @@
  * constraint. It is reported as unenforceable and never blocks anything.
  */
 
-import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import {
   absolutePath,
@@ -27,8 +26,11 @@ import {
   bothMatch,
   couldBe,
   eitherMatch,
+  fitsFilter,
   KIND_OF_FILE,
   liesBelow,
+  look,
+  mayName,
   namedFile,
   NOWHERE,
   pathMatches,
@@ -64,7 +66,7 @@ import {
   type RuleAction,
   type Step,
 } from './command-steps.js';
-import { mayChangeFiles, quotedStrings } from './inline-code.js';
+import { quotedStrings } from './inline-code.js';
 import { checkoutRoot, projectRoot } from './project.js';
 
 export {
@@ -521,16 +523,29 @@ interface ActionContext {
 const pathContext = (step: Step, { root }: ActionContext): PathContext => ({
   directories: step.directories ?? [NOWHERE],
   root,
+  ...(step.except ? { except: step.except } : {}),
 });
+
+// Words of a rule that a command says with an option and not with a name.
+const OPTION_WORDS = stems(['force', 'hard', 'amend', 'squash', 'interactive', 'recursive']);
 
 /** Every part of an argument has to be in the rule: `main`, not `fix-main-menu`. */
 function argumentCovers(step: Step, word: string, targetStems: Set<string>): Match {
-  const pieces = step.paths.flatMap(path => path.replace(/^\+/, '').split(/[\\/:=@]+/));
+  const isPush = step.program === 'git' && step.operands[0] === 'push';
+  const pieces = [...step.paths, step.branch ?? ''].flatMap(path => {
+    if (path === '') return [];
+    const given = path.replace(/^\+/, '');
+    // The branch `fix/main` is not main, while `refs/heads/main` is.
+    return isPush
+      ? given.split(/[:=@]+/).map(ref => ref.replace(/^(?:refs\/+)?(?:heads|for)\/+/, ''))
+      : given.split(/[\\/:=@]+/);
+  });
   return bestMatch(pieces, piece => {
     const parts = nameParts(piece.replaceAll(UNKNOWN, ' '));
     if (parts.includes(word) && parts.every(p => targetStems.has(p) || SOFT.has(p))) return 'yes';
     // `$BRANCH` may be main, `fix-$NAME` is not.
-    return piece.includes(UNKNOWN) && parts.every(p => targetStems.has(p)) ? 'maybe' : 'no';
+    const isOpen = piece.includes(UNKNOWN) && !OPTION_WORDS.has(word);
+    return isOpen && parts.every(p => targetStems.has(p)) ? 'maybe' : 'no';
   });
 }
 
@@ -544,7 +559,23 @@ function hasFlag(step: Step, flag: string): Match {
   const short = flag === 'recursive' ? 'r' : flag[0]!;
   const spellings = flag.startsWith('-') ? [flag] : [`--${flag}`, `-${short}`];
   const open = step.loose?.some(word => spellings.some(spelling => couldBe(word, spelling)));
-  return open ? 'maybe' : 'no';
+  // A long word behind one dash is an option with its value, or a row of options.
+  const inRow =
+    (flag.length === 1 || flag === 'force' || flag === 'recursive') &&
+    [...step.flags].some(
+      name => /^-[a-z0-9]{5,}$/.test(name) && name.includes(short.toLowerCase()),
+    );
+  return open || inRow ? 'maybe' : 'no';
+}
+
+/** Whether a word that only the shell can fill in may be the option a rule's word stands for. */
+function mayBeOption(step: Step, word: string): boolean {
+  const spellings = [`--${word}*`, ...(word === stem('force') ? ['-f'] : [])];
+  return (step.loose ?? []).some(
+    arg =>
+      (arg.startsWith('-') || OPTION_WORDS.has(word)) &&
+      spellings.some(spelling => couldBe(arg, spelling)),
+  );
 }
 
 /** Whether an operand of a command is the one a rule spells out. */
@@ -617,7 +648,7 @@ function matchesCommands(
 /** Whether a step works on every path a rule names. */
 function matchesPaths(paths: string[], step: Step, context: ActionContext): Match {
   const at = pathContext(step, context);
-  let match: Match = step.reads ?? 'yes';
+  let match: Match = step.reads ?? step.writes ?? 'yes';
   for (const path of paths) {
     let found = bestMatch(step.paths, candidate => {
       const named = pathMatches(path, candidate, at);
@@ -632,10 +663,26 @@ function matchesPaths(paths: string[], step: Step, context: ActionContext): Matc
 
 /** Whether a search through whole folders comes across a file that is there. */
 function searches(path: string, trees: NonNullable<Step['trees']>, at: PathContext): Match {
-  const file = namedFile(path, at);
-  if (file === undefined || !existsSync(file)) return 'no';
-  if (trees.except.some(name => pathMatches(name, file, at) !== 'no')) return 'no';
-  return bestMatch(trees.folders, folder => liesBelow(path, folder, at));
+  const { folders, only, except } = trees;
+  const isSearched = (file: string): boolean =>
+    (only.length === 0 || only.some(filter => fitsFilter(filter, file))) &&
+    !except.some(filter => fitsFilter(filter, file));
+  const holdsSearched = (place: string): Match =>
+    look(place, (file, isFolder) => !isFolder && isSearched(file));
+  const place = namedFile(path, at);
+  if (place !== undefined) {
+    const inside = bestMatch(folders, folder => liesBelow(path, folder, at));
+    const match = inside === 'no' ? inside : bothMatch(inside, holdsSearched(place));
+    if (match !== 'no') return match;
+  }
+  const isNamed = (file: string): boolean =>
+    mayName(path, basename(file)) &&
+    pathMatches(path, file, at) === 'yes' &&
+    holdsSearched(file) !== 'no';
+  const starts = folders.flatMap(folder =>
+    at.directories.map(directory => absolutePath(folder, directory)),
+  );
+  return starts.some(start => look(start, isNamed) === 'yes') ? 'yes' : 'no';
 }
 
 const ACCESS = stem('access');
@@ -648,23 +695,32 @@ function meansLooking({ commands, words: named }: Target): boolean {
 
 /** Whether code that starts no program may still do to a file what the rule is about. */
 function matchesCode(target: Target, step: Step, context: ActionContext): Match {
-  if (step.code === undefined || target.commands.length > 0 || target.flags.length > 0) return 'no';
+  const { code, codeFiles } = step;
+  if (code === undefined || codeFiles === undefined) return 'no';
+  if (target.commands.length > 0 || target.flags.length > 0) return 'no';
   const verbs = target.words.filter(({ stem: word }) => FILE_VERBS.has(word) || word === ACCESS);
-  const changes = verbs.some(({ stem: word }) => !READ_STEMS.has(word));
-  if (verbs.length === 0 || (changes && !mayChangeFiles(step.code))) return 'no';
-  const worksOn = { ...step, paths: quotedStrings(step.code) };
+  const looks = verbs.some(({ stem: word }) => isLook(word));
+  const deletes = verbs.some(({ stem: word }) => word === DELETE_STEM);
+  const edits = verbs.some(({ stem: word }) => word !== DELETE_STEM && !READ_STEMS.has(word));
+  const { read, changed, removed } = codeFiles;
+  const paths = [
+    // It may hand the name on to something else that opens the file.
+    ...(looks ? [...read, ...quotedStrings(code)] : []),
+    ...(edits ? [...changed, ...removed] : []),
+    ...(deletes ? removed : []),
+  ];
+  if (paths.length === 0) return 'no';
+  const worksOn = { ...step, paths: [...new Set(paths)], ...(deletes ? { removes: true } : {}) };
   const targetStems = new Set(target.words.map(word => word.stem));
   let match: Match = 'maybe';
   if (target.paths.length > 0) match = matchesPaths(target.paths, worksOn, context);
   const nouns = target.words.filter(word => !verbs.includes(word) && !SOFT.has(word.stem));
-  if (nouns.length === 0 && target.paths.length === 0 && !changes) return 'no';
+  if (nouns.length === 0 && target.paths.length === 0 && !edits && !deletes) return 'no';
   for (const { stem: word } of nouns) {
     match = bothMatch(match, argumentCovers(worksOn, word, targetStems));
   }
   return bothMatch(match, 'maybe');
 }
-
-const ASKS_ABOUT_ITSELF = ['help', 'version', 'v', 'V'];
 
 /** Whether what a step shows of itself is what a rule is about. */
 function matchesShown(target: Target, steps: Step[], index: number, context: ActionContext): Match {
@@ -682,13 +738,11 @@ function matchesShown(target: Target, steps: Step[], index: number, context: Act
   }
   const wantedFlags = [...target.flags, ...target.commands.flatMap(part => [...part.flags])];
   const rehearses =
-    step.flags.has('dry-run') ||
-    step.flags.has('help') ||
-    (step.operands.length === 0 &&
-      step.flags.size === 1 &&
-      ASKS_ABOUT_ITSELF.some(flag => step.flags.has(flag)));
-  if (rehearses && !wantedFlags.some(flag => step.flags.has(flag) && flag !== 'force')) return 'no';
+    step.rehearses && !wantedFlags.some(flag => step.flags.has(flag) && flag !== 'force');
+  // A word that is not known yet may take the option back.
+  if (rehearses && !step.loose) return 'no';
   let match = matchesCommands(target.commands, steps, index, context);
+  if (rehearses) match = bothMatch(match, 'maybe');
   for (const flag of target.flags) match = bothMatch(match, hasFlag(step, flag));
   if (match !== 'no' && target.paths.length > 0) {
     match = bothMatch(match, matchesPaths(target.paths, step, context));
@@ -717,13 +771,11 @@ function matchesShown(target: Target, steps: Step[], index: number, context: Act
       continue;
     }
     if ([...step.flags].some(flag => namesFlag(flag, word.stem))) continue;
+    if (OPTION_WORDS.has(word.stem) && hasFlag(step, word.stem) === 'yes') continue;
     if (step.implied.has(word.stem)) continue;
     if (!word.destination && context.places.has(word.stem)) continue;
     let covers = argumentCovers(step, word.stem, targetStems);
-    const spelling = `--${word.stem}*`;
-    if (covers === 'no' && step.loose?.some(arg => arg[0] === '-' && couldBe(arg, spelling))) {
-      covers = 'maybe';
-    }
+    if (covers === 'no' && mayBeOption(step, word.stem)) covers = 'maybe';
     match = bothMatch(match, covers);
     if (match === 'no') return match;
   }
@@ -734,10 +786,15 @@ function matchesShown(target: Target, steps: Step[], index: number, context: Act
 /** Whether a step is what a rule is about: "maybe" where it could not be read. */
 function matchesStep(target: Target, steps: Step[], index: number, context: ActionContext): Match {
   const step = steps[index]!;
+  if (step.hinted) return bothMatch(matchesShown(target, steps, index, context), 'maybe');
   const shown =
     step.program === undefined && step.unread !== undefined
       ? 'no'
       : matchesShown(target, steps, index, context);
+  // Its name may hold what the rule is about, or a verb nobody has listed.
+  const mayLook =
+    step.mayLook !== undefined && !target.words.some(word => word.stem === step.mayLook);
+  if (mayLook) return bothMatch(shown, 'maybe');
   if (shown === 'yes') return shown;
   if (step.unread !== undefined) return 'maybe';
   return eitherMatch(shown, matchesCode(target, step, context));
@@ -745,9 +802,22 @@ function matchesStep(target: Target, steps: Step[], index: number, context: Acti
 
 const NO_CONTEXT: ActionContext = { places: new Set(), root: NOWHERE, looksOnly: false };
 
+// `test -f x` runs no tests, and `: npm test` runs nothing.
+const DOES_NOTHING = words('test [ [[ : true false echo printf');
+
+/** Whether a step was run and did more than tell about itself, unless that is what is needed. */
+function isDone(need: Target, { program = '', skipped, hinted, flags }: Step): boolean {
+  if (skipped || hinted || DOES_NOTHING.has(program)) return false;
+  return ['version', 'help'].every(
+    flag => !flags.has(flag) || need.commands.some(command => command.flags.has(flag)),
+  );
+}
+
 /** Whether a prerequisite is certain to be among the steps. */
 function includes(need: Target, steps: Step[]): boolean {
-  return steps.some((_, index) => matchesStep(need, steps, index, NO_CONTEXT) === 'yes');
+  return steps.some(
+    (step, index) => isDone(need, step) && matchesStep(need, steps, index, NO_CONTEXT) === 'yes',
+  );
 }
 
 /** Whether every prerequisite ran earlier in this action or in one recorded before it. */
@@ -775,10 +845,19 @@ const REMINDER =
 const UNREADABLE =
   'Guard could not read what this command runs, so it cannot tell whether the must-follow rule forbids it. Write the command out in full, without eval, variables or code built at run time, or ask the user.';
 
+const SEARCHES =
+  "This search goes through a file a must-follow rule keeps closed. Name the folders to search, or leave the file out: --exclude=<name> for grep, -g '!<name>' for rg.";
+
 interface ReadAction {
   readings: Step[][];
   context: ActionContext;
+  /** When to stop comparing, on the clock of `performance.now`. */
+  until: number;
 }
+
+// A hook that runs out of time lets the call through, so past this one the
+// answer is that the action could not be read.
+const MAX_MATCHING_MS = 6000;
 
 /**
  * What is left of a rule when something it names is gone: a command that no
@@ -803,6 +882,7 @@ function readAction(action: RuleAction): ReadAction {
       looksOnly:
         READING_TOOLS.has(action.tool?.toLowerCase() ?? '') || isReadOnlyShellAction(action),
     },
+    until: performance.now() + MAX_MATCHING_MS,
   };
   readActions.set(action, read);
   return read;
@@ -827,7 +907,7 @@ export function applyRule(
   history: CommandHistory = () => [],
 ): RuleVerdict {
   if (rule.constraints.length === 0) return { outcome: 'unrelated' };
-  const { readings, context } = readAction(action);
+  const { readings, context, until } = readAction(action);
   const judge = (condition: Condition, steps: Step[], index: number): RuleVerdict => {
     const step = steps[index]!;
     switch (condition.kind) {
@@ -857,9 +937,17 @@ export function applyRule(
   for (const steps of readings) {
     for (const { targets, condition } of rule.constraints) {
       for (const index of steps.keys()) {
-        const match = bestMatch(targets, target => matchesStep(target, steps, index, context));
+        const isLate = performance.now() > until;
+        const match = isLate
+          ? 'maybe'
+          : bestMatch(targets, target => matchesStep(target, steps, index, context));
         if (match === 'no') continue;
         const known = judge(condition, steps, index);
+        const { trees, ...step } = steps[index]!;
+        if (known.advice === FORBIDDEN && trees && match === 'yes') {
+          const named = targets.some(target => matchesStep(target, [step], 0, context) === 'yes');
+          if (!named) known.advice = SEARCHES;
+        }
         const judged = match === 'yes' ? known : inDoubt(known);
         if (outranks(judged, verdict)) verdict = judged;
       }
