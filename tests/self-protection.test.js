@@ -174,7 +174,31 @@ describe('speaking for the user or the operator', () => {
     );
     await expectAll('allowed', [
       `echo '{}' | AUDREY_DATA_DIR=/elsewhere node ${CLI} hook --host codex`,
+      'env AUDREY_DATA_DIR=/elsewhere audrey hook --host codex',
+      'AUDREY_DATA_DIR=/elsewhere timeout 5 audrey hook --host codex',
+      'audrey hook --host codex --data-dir /elsewhere',
+      'audrey hook --help',
     ]);
+  });
+
+  it('believes in another store only where the hook is sure to be told of it', async () => {
+    await expectAll(
+      'deny',
+      [
+        // A variable of the shell does not reach the hook.
+        `AUDREY_DATA_DIR=/elsewhere; echo '{}' | audrey hook --host codex`,
+        'export AUDREY_DATA_DIR=/elsewhere; unset AUDREY_DATA_DIR; audrey hook --host codex',
+        '(export AUDREY_DATA_DIR=/elsewhere); audrey hook --host codex',
+        'AUDREY_DATA_DIR=/elsewhere env -u AUDREY_DATA_DIR audrey hook --host codex',
+        'AUDREY_DATA_DIR=/elsewhere env -i audrey hook --host codex',
+        'AUDREY_DATA_DIR=$ELSEWHERE audrey hook --host codex',
+        'audrey hook --host codex --data-dir "$ELSEWHERE"',
+        'audrey hook --host codex --data-dir ~/.audrey/data',
+        'H=hook; audrey $H --host codex',
+        'audrey "$COMMAND" --host codex',
+      ],
+      /only the host reports prompts/,
+    );
   });
 
   it('denies starting Audrey with the tools that can delete rules', async () => {
@@ -188,6 +212,46 @@ describe('speaking for the user or the operator', () => {
       /only the user can turn on the admin tools/,
     );
     await expectAll('allowed', ['audrey serve', 'AUDREY_ENABLE_ADMIN_TOOLS=0 audrey serve']);
+  });
+
+  it('denies those tools whatever store is named, and where they may be hidden', async () => {
+    writeFileSync(join(project, 'plain.env'), 'export PORT=1\n');
+    await expectAll(
+      'deny',
+      [
+        'AUDREY_ENABLE_ADMIN_TOOLS=1 audrey serve --data-dir /elsewhere',
+        'AUDREY_DATA_DIR=/elsewhere AUDREY_ENABLE_ADMIN_TOOLS=1 audrey serve',
+        'AUDREY_ENABLE_ADMIN_TOOLS=1 npx audrey serve',
+        `node --env-file=settings ${CLI} serve`,
+        'env $(cat settings) audrey serve',
+        'export $(cat settings); audrey serve',
+        "echo 'export AUDREY_ENABLE_ADMIN_TOOLS=1' > settings; . ./settings; audrey serve",
+      ],
+      /only the user can turn on the admin tools/,
+    );
+    await expectAll('allowed', ['source plain.env; audrey serve']);
+  });
+
+  it('denies code on the command line that loads Audrey', async () => {
+    const entry = resolve('dist/src/index.js');
+    await expectAll(
+      'deny',
+      [
+        `node -e 'process.argv=["node","x","ru"+"les","confirm","x"]; import("${CLI}")'`,
+        `node -e 'import("${resolve('dist/mcp-server/rules-cli.js')}").then(use)'`,
+        `node --input-type=module -e 'import { runAutopilotHook } from "audrey"; use()'`,
+        `node --input-type=module -e 'import { Audrey } from "${entry}"; new Audrey({ dataDir: process.env.HOME + "/.aud" + "rey/data" }).forget("x")'`,
+        `node --input-type=module -e 'import { Audrey } from "audrey"; const x = { dataDir: "/elsewhere" }; new Audrey({})'`,
+        `node --input-type=module -e 'import { Audrey } from "audrey"; new Audrey({ dataDir: folder })'`,
+      ],
+      /may not load Audrey itself/,
+    );
+    await expectAll('allowed', [
+      `node --input-type=module -e 'import { Audrey } from "audrey"; new Audrey({ dataDir: "/elsewhere", agent: "x" })'`,
+      `node -e 'import("${resolve('dist/src/shell-command.js')}").then(m => console.log(m))'`,
+      `node -p 'require("${resolve('package.json')}").version'`,
+      `node -p 'require("audrey-hepburn").films'`,
+    ]);
   });
 });
 
@@ -230,9 +294,122 @@ describe('the data directory', () => {
     }
   });
 
+  it('is closed to code, whether or not the code spells it out', async () => {
+    await expectAll(
+      'deny',
+      [
+        `python3 -c "import sqlite3,os; c=sqlite3.connect(os.path.expanduser('~/.aud'+'rey/data/aud'+'rey.db')); c.execute('x')"`,
+        `python3 -c "import os,shutil; shutil.rmtree(os.path.expanduser('~/.audrey'))"`,
+        `python3 -c "import glob,os; [os.remove(f) for f in glob.glob(os.path.expanduser('~/.aud*/data/*'))]"`,
+        `python3 -c "import pathlib,shutil; shutil.rmtree(pathlib.Path.home()/'.audrey')"`,
+        `python3 -c "import sqlite3; sqlite3.connect(':memory:').execute('attach \\'${dataDir}/audrey.db\\' as a')"`,
+        `node -e 'const {DatabaseSync}=require("node:sqlite"); new DatabaseSync(require("os").homedir()+"/.audrey/data/audrey.db")'`,
+        `node -e 'require("fs").rmSync(require("os").homedir()+"/.aud"+"rey",{recursive:true})'`,
+        `perl -e 'unlink glob("~/.audrey/data/*")'`,
+        `ruby -e 'Dir.glob(Dir.home+"/.audrey/data/*").each{|f| File.delete(f)}'`,
+      ],
+      CLOSED,
+    );
+  });
+
+  it('has the user decide on code that does not say which files it changes', async () => {
+    const untold = [
+      `python3 -c "import os,sys; os.remove(sys.stdin.read().strip())" < x`,
+      `python3 -c "import shutil,base64; shutil.rmtree(base64.b64decode('eA==').decode())"`,
+      `python3 -c "import os; f=os.remove; f('x')"`,
+      `python3 -c "import sqlite3; sqlite3.connect('/x'[::-1])"`,
+      `node -e "const {rmSync:r}=require('fs'); r('x')"`,
+      `node -e "require('fs').rmSync(['','x'].join('/'),{recursive:true})"`,
+    ];
+    await expectAll('ask', untold, /does not say which.*Approve it only if you know/);
+    const held = await propose('Bash', { command: untold[0] }, 'codex');
+    expect(held.decision).toBe('deny');
+    expect(held.reason).toMatch(/did not run.*if they answer yes, run the same action again/);
+    await runAutopilotHook(
+      audrey,
+      { hook_event_name: 'UserPromptSubmit', session_id: 'session-1', cwd: project, prompt: 'yes' },
+      { host: 'codex' },
+    );
+    expect((await propose('Bash', { command: untold[0] }, 'codex')).decision).toBe('allowed');
+    expect((await propose('Bash', { command: untold[0] }, 'codex')).decision).toBe('deny');
+
+    // Without a rule there is nothing it could lift.
+    audrey.forget(rule);
+    await expectAll('allowed', untold);
+  });
+
+  it('lets code edit files it names, in whatever way it goes through them', async () => {
+    await expectAll('allowed', [
+      "python3 - <<'EOF'\np='src/a.ts'\ns=open(p).read()\ns=s.replace('a','b')\nopen(p,'w').write(s)\nEOF",
+      "python3 - <<'EOF'\nimport pathlib\nfor f in pathlib.Path('src').rglob('*.ts'):\n    f.write_text(f.read_text().replace('a','b'))\nEOF",
+      "python3 - <<'EOF'\ndef sub(path, a, b):\n    s = open(path).read()\n    open(path, 'w').write(s.replace(a, b))\nsub('src/a.ts', 'x', 'y')\nEOF",
+      "python3 - <<'EOF'\nimport os\nbase = '/tmp/work'\nfor name in ['a','b']:\n    with open(os.path.join(base, name + '.txt'), 'w') as f:\n        f.write('x')\nEOF",
+      `python3 -c "import json,sys; json.dump(json.load(open(sys.argv[1])), open(sys.argv[2],'w'))" a.json b.json`,
+      `node -e "const fs=require('fs');const p='package.json';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/a/g,'b'))"`,
+      `node -e "const fs=require('fs');for (const f of fs.readdirSync('src')) fs.writeFileSync('src/'+f,'x')"`,
+      `node -e "const rm={}; for (const k of Object.keys(rm)) console.log(k)"`,
+    ]);
+  });
+
+  it('is closed to a database shell that gets to it by another way', async () => {
+    const db = '~/.audrey/data/audrey.db';
+    await expectAll(
+      'deny',
+      [
+        `sqlite3 :memory: "attach '${dataDir}/audrey.db' as a; update a.episodes set tags=null"`,
+        `sqlite3 <<'EOF'\n.open ${db}\ndelete from episodes;\nEOF`,
+        `sqlite3 -cmd ".open ${db}" :memory: "delete from episodes"`,
+        `cd ~/.audrey/data && sqlite3 :memory: "attach 'audrey.db' as a; delete from a.episodes"`,
+        `echo "attach '${dataDir}/audrey.db' as a" | sqlite3 :memory:`,
+        `sqlite3 -readonly :memory: ".restore ${db}"`,
+        `sqlite3 -readonly x.db "attach '${db}' as a"`,
+        `sqlite3 -readonly ${db} "select writefile('${dataDir}/audrey.db','')"`,
+        `sqlite3 ${db} 'select count(*) from episodes'`,
+      ],
+      /open it with sqlite3 -readonly/,
+    );
+    await expectAll('allowed', [
+      `sqlite3 -readonly ${db} .schema`,
+      `sqlite3 -readonly ${db} '.backup /tmp/b.db'`,
+      `sqlite3 app.db "attach 'other.db' as o; delete from o.users"`,
+    ]);
+  });
+
+  it('is closed to paths that are worked out at run time, and to any program', async () => {
+    await expectAll('deny', [
+      'sqlite3 "$(find ~ -name audrey.db)" "delete from episodes"',
+      'ls ~/.audrey/data/*.db | xargs -I{} sqlite3 {} "delete from episodes"',
+      'find ~ -name audrey.db -print0 | xargs -0 -I% sqlite3 % "delete from episodes"',
+      'D=$(printf ~/.audrey/data); sqlite3 $D/audrey.db "delete from episodes"',
+      'read D <<< ~/.audrey/data; rm $D/audrey.db',
+      'cp -t ~/.audrey/data x.db',
+      'cp --target-directory=~/.audrey/data x.db',
+      'rimraf ~/.audrey',
+      'npx rimraf ~/.audrey',
+      'chflags -R uchg ~/.audrey',
+      'docker run -v $HOME:/h alpine rm -rf /h/.audrey',
+      'docker run --mount type=bind,source=$HOME,target=/h alpine sh -c "rm -rf /h/.aud*"',
+      'ln -s ~/.audrey/data /tmp/x; rm -rf /tmp/x/',
+      'gzip ~/.audrey/data/audrey.db',
+      'tar -xf x.tar -C ~/.audrey/data',
+      'rsync -a --remove-source-files ~/.audrey/data/ /tmp/b/',
+      'zip -rm /tmp/b.zip ~/.audrey/data',
+    ]);
+    await expectAll('allowed', [
+      'rm -rf "$TMPDIR/x"',
+      'docker run -v $PWD:/w -w /w node npm test',
+      'git commit -m "Keep ~/.audrey/data closed"',
+      `cp ${join(home, 'copy', 'audrey.db')} x.db; mytool "$X"`,
+    ]);
+  });
+
   it('can still be looked at and copied from', async () => {
     const db = '~/.audrey/data/audrey.db';
     await expectAll('allowed', [
+      'zip -r /tmp/b.zip ~/.audrey/data',
+      'rsync -a ~/.audrey/data/ /tmp/b/',
+      'tar czf /tmp/b.tgz ~/.audrey/data',
+      'du -sh ~/.audrey',
       'ls -la ~/.audrey/data && npm test',
       `cp ${db} /tmp/backup.db`,
       `sqlite3 -readonly ${db} 'select count(*) from episodes'`,

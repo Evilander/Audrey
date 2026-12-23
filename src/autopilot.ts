@@ -16,7 +16,7 @@ import { ruleStopsLook } from './preflight.js';
 import { projectNamespace, checkoutRoot } from './project.js';
 import { promptWasScheduled, readPromptTurn, type PromptTurn } from './prompt-turn.js';
 import { redact } from './redact.js';
-import { meddlesWithAudrey } from './self-protection.js';
+import { meddlesWithAudrey, type Meddling } from './self-protection.js';
 import { profileShellCommand } from './shell-command.js';
 import {
   STATED_IN_CONTEXT_KEY,
@@ -1296,11 +1296,25 @@ const APPROVAL_REQUEST: Record<AutopilotHost, Record<'approval' | 'unread', stri
   },
 };
 
-/** The reason that goes with an action a rule holds until the user agrees. */
-function approvalRequest(warnings: ControllerGuardResult['warnings'], host: AutopilotHost): string {
+// What the user does about an action that may reach Audrey's own data.
+const UNTOLD_REQUEST: Record<AutopilotHost, string> = {
+  'claude-code': 'Approve it only if you know which files it changes.',
+  codex:
+    'It did not run. Or tell the user exactly what it does and ask; if they answer yes, run the same action again.',
+};
+
+/** The reason that goes with an action a rule, or `doubt` about it, holds until the user agrees. */
+function approvalRequest(
+  warnings: ControllerGuardResult['warnings'],
+  host: AutopilotHost,
+  doubt?: string,
+): string {
   const rules = warnings.filter(warning => warning.needs_approval);
+  const lines = doubt === undefined ? [] : [`${doubt} ${UNTOLD_REQUEST[host]}`];
+  if (rules.length === 0) return lines.join('\n');
   const kind = rules.every(rule => rule.unread) ? 'unread' : 'approval';
   return [
+    ...lines,
     APPROVAL_REQUEST[host][kind],
     ...rules.slice(0, 3).map(rule => `- ${compact(rule.message, 220)}`),
     `Evidence: ${rules.map(rule => rule.evidence_id).join(', ')} (\`audrey rules\` lists the rules)`,
@@ -1369,20 +1383,20 @@ function updateReceiptCorrelation(
 
 /** Every string in a tool's arguments, for a tool that names them as it likes. */
 function argumentStrings(value: unknown): string[] {
-  if (typeof value === 'string') return value.length <= 1000 ? [value] : [];
+  if (typeof value === 'string') return [value];
   if (!value || typeof value !== 'object') return [];
   return Object.values(value).flatMap(argumentStrings);
 }
 
-/** Denies an action that would change Audrey itself, and notes that it was tried. */
+/** Whether an action would change Audrey itself, or might. */
 function protectAudrey(
   audrey: Audrey,
   payload: JsonRecord,
   options: AutopilotHookOptions,
   action: RuleAction,
-): AutopilotHookResult | undefined {
-  const { tool = 'unknown', cwd } = action;
-  const reason = meddlesWithAudrey(action, {
+): Meddling | undefined {
+  const { tool = 'unknown' } = action;
+  return meddlesWithAudrey(action, {
     dataDir: resolve(audrey.dataDir),
     ...(tool.toLowerCase().startsWith('mcp__')
       ? { arguments: argumentStrings(toolInput(payload)) }
@@ -1390,12 +1404,24 @@ function protectAudrey(
     ruleIds: () =>
       (
         audrey.db
-          .prepare(`SELECT id FROM episodes WHERE tags LIKE '%"must-follow"%'`)
+          .prepare(
+            `SELECT id FROM episodes
+             WHERE tags LIKE '%"must-follow"%' AND superseded_by IS NULL`,
+          )
           .all() as Array<{ id: string }>
       ).map(row => row.id),
     approvalPending: approvalRequests(audrey, payload, options).length > 0,
   });
-  if (reason === undefined) return undefined;
+}
+
+/** Denies an action that would change Audrey itself, and notes that it was tried. */
+function denyMeddling(
+  audrey: Audrey,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+  { tool = 'unknown', cwd, files }: RuleAction,
+  reason: string,
+): AutopilotHookResult {
   audrey.observeTool({
     event: 'PreToolUse',
     tool,
@@ -1403,7 +1429,7 @@ function protectAudrey(
     input: toolInput(payload),
     outcome: 'blocked',
     cwd,
-    files: action.files,
+    files,
     metadata: { autopilot: true, autopilot_host: options.host, protects_audrey: true },
   });
   return { event: 'PreToolUse', output: permission('deny', reason) };
@@ -1427,6 +1453,7 @@ async function guardBeforeHook(
     files: action.files,
     cwd,
   };
+  let doubt: string | undefined;
   if (action.readOnly) {
     // There is no side effect to guard, so re-running a look can never be the
     // mistake Guard exists to prevent. Unless a rule is about looking, it is
@@ -1435,8 +1462,11 @@ async function guardBeforeHook(
     const scope = { projectNamespace: namespace, agent: audrey.agent, shared };
     if (!ruleStopsLook(audrey, ruleAction, scope)) return { event: 'PreToolUse', output: {} };
   } else {
-    const denied = protectAudrey(audrey, payload, options, ruleAction);
-    if (denied) return denied;
+    const meddling = protectAudrey(audrey, payload, options, ruleAction);
+    if (meddling && !meddling.asks) {
+      return denyMeddling(audrey, payload, options, ruleAction, meddling.reason);
+    }
+    doubt = meddling?.reason;
   }
   const controller = new MemoryController(audrey);
   const retryAcknowledged = hasRetryIntent(audrey, payload, options);
@@ -1455,12 +1485,15 @@ async function guardBeforeHook(
     },
     { scope: options.scope ?? 'agent', projectNamespace: namespace },
   );
-  const needsApproval = checked.needsApproval === true;
+  const needsApproval =
+    checked.needsApproval === true || (doubt !== undefined && checked.decision !== 'block');
   const canAsk = options.host === 'claude-code';
   const mayRun = needsApproval && (canAsk || takeApproval(audrey, payload, options, action));
   // Where the user agrees to it, the outcome has to be recordable: a receipt
   // that says "block" accepts no success.
-  const result: ControllerGuardResult = mayRun ? { ...checked, decision: 'warn' } : checked;
+  const result: ControllerGuardResult = needsApproval
+    ? { ...checked, decision: mayRun ? 'warn' : 'block' }
+    : checked;
   if (retryAcknowledged && /prior failure acknowledged/i.test(result.summary)) {
     consumeRetryIntent(audrey, payload, options.host);
   }
@@ -1492,10 +1525,11 @@ async function guardBeforeHook(
       action,
       rules.map(rule => rule.message),
     );
-    return answer(permission('deny', approvalRequest(result.warnings, options.host)));
+    return answer(permission('deny', approvalRequest(result.warnings, options.host, doubt)));
   }
   if (needsApproval) {
-    return answer(canAsk ? permission('ask', approvalRequest(result.warnings, options.host)) : {});
+    const reason = approvalRequest(result.warnings, options.host, doubt);
+    return answer(canAsk ? permission('ask', reason) : {});
   }
   if (result.decision === 'warn' && guardCautionsEnabled()) {
     return answer(hookContext('PreToolUse', guardExplanation(result)));

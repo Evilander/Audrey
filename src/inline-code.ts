@@ -158,14 +158,6 @@ export function canStartPrograms(interpreter: string, code: string): boolean {
   return true;
 }
 
-const CHANGES_FILES =
-  /\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+]|(?<!\bstd(?:out|err))\.write(?:_text|_bytes|lines)?\s*\(|\b(?:write|append)File\w*|\bcreateWriteStream\b|\b(?:rm|rmdir|rmtree|unlink|remove|rename|replace|copy\w*|cp|move|mkdir\w*|makedirs|truncate|symlink|touch|chmod|chown)(?:Sync)?\s*\(|\bFileUtils\b|\bfile_put_contents\b|\bfopen\b|\bFile\.(?:write|delete|rename|open)\b|\bprint\w*\b[^;}]*>\s*"/;
-
-/** Whether the code has a call in it that writes, moves or removes files. */
-export function mayChangeFiles(code: string): boolean {
-  return CHANGES_FILES.test(code);
-}
-
 /** The strings in the code, which is where a path it works on would stand. */
 export function quotedStrings(code: string): string[] {
   return [...code.matchAll(/(["'`])((?:\\[^]|(?!\1)[^\\])*)\1/g)]
