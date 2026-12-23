@@ -4838,6 +4838,9 @@ const KNOWN_SUBCOMMANDS = [
   'hook',
   'promote',
   'impact',
+  // No branch of its own: it falls through to the MCP server, like no command.
+  // Client configs in circulation start the server this way.
+  'mcp',
 ] as const;
 
 async function chatgptAuthCli(): Promise<void> {
@@ -4913,7 +4916,7 @@ Commands:
   impact                        Show closed-loop feedback metrics (--window N, --limit N, --json)
   promote                       Promote rules from observed traces (--dry-run to preview)
 
-  (no command)                  Start the MCP stdio server (used by MCP hosts)
+  mcp, or no command            Start the MCP stdio server (used by MCP hosts)
 
 Common options:
   -h, --help                    Print this help and exit

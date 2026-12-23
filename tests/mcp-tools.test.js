@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 // What a connecting client is shown, from a server started the way a host would.
-async function listTools() {
+async function listTools(args = []) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith('AUDREY_')),
   );
@@ -26,7 +26,7 @@ async function listTools() {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [CLI],
+      args: [CLI, ...args],
       cwd: root,
       env: {
         ...env,
@@ -54,5 +54,11 @@ describe('MCP tool listing', () => {
     expect(tools.filter(tool => !tool.description?.trim()).map(tool => tool.name)).toEqual([]);
     // A description pasted onto the wrong tool would leave two tools alike.
     expect(new Set(tools.map(tool => tool.description)).size).toBe(tools.length);
+  });
+
+  it('starts the same server for `audrey mcp`', async () => {
+    const [named, bare] = [await listTools(['mcp']), await listTools()];
+
+    expect(named.map(tool => tool.name)).toEqual(bare.map(tool => tool.name));
   });
 });

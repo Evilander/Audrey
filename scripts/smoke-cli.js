@@ -95,6 +95,35 @@ function hook(event, payload, cwd = project) {
   return JSON.parse(output).hookSpecificOutput?.additionalContext ?? '';
 }
 
+// Client configs start the server with no command or with `mcp`. Both must
+// come up and describe every tool they list.
+async function checkServerStart() {
+  for (const args of [[], ['mcp']]) {
+    const label = ['audrey', ...args].join(' ');
+    const client = new Client({ name: 'audrey-cli-smoke', version: '1.0.0' });
+    try {
+      await client.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [cli, ...args],
+          cwd: tempRoot,
+          env: { ...env, AUDREY_DISABLE_WARMUP: '1' },
+          stderr: 'ignore',
+        }),
+      );
+      const { tools } = await client.listTools();
+      const bare = tools.filter(tool => !tool.description).map(tool => tool.name);
+      if (tools.length === 0 || bare.length > 0) {
+        fail(`${label} listed ${tools.length} tools, without a description: ${bare.join(', ')}`);
+      }
+    } catch (error) {
+      fail(`${label} did not start the MCP server: ${error.message}`);
+    } finally {
+      await client.close();
+    }
+  }
+}
+
 // A memory the agent saves must come back in that project's next prompt, and
 // the CLI must answer from the same memory the hooks wrote.
 async function checkProjectMemory() {
@@ -178,6 +207,7 @@ try {
     fail('demo output did not include expected proof markers', { stdout: demo, stderr: '' });
   }
 
+  await checkServerStart();
   await checkProjectMemory();
 
   console.log(`[audrey smoke] CLI smoke checks passed for ${pkg.version}`);
