@@ -20,22 +20,59 @@
  */
 
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
-import { projectNamespace, projectRoot } from './project.js';
-import { redact } from './redact.js';
-import { profileShellCommand, shellCommandSegments, type ShellWord } from './shell-command.js';
-import { EDIT_TOOLS, mcpReadingVerb } from './tool-names.js';
+import { basename } from 'node:path';
+import {
+  absolutePath,
+  bestMatch,
+  bothMatch,
+  couldBe,
+  eitherMatch,
+  KIND_OF_FILE,
+  liesBelow,
+  namedFile,
+  NOWHERE,
+  pathMatches,
+  samePlace,
+  UNKNOWN,
+  type Match,
+  type PathContext,
+} from './action-path.js';
+import {
+  AMBIGUOUS_PROGRAMS,
+  EDIT_STEMS,
+  EDIT_VERBS,
+  flagNames,
+  isReadOnlyShellAction,
+  joinCompounds,
+  mayBeOmitted,
+  MODIFIERS,
+  nameParts,
+  OPERAND_PROGRAMS,
+  OPERATION_WORDS,
+  programName,
+  PROGRAMS,
+  READ_STEMS,
+  READING_TOOLS,
+  readingsOfAction,
+  stem,
+  stems,
+  TARGET_RUNNERS,
+  TWO_LEVEL,
+  words,
+  writtenSteps,
+  type OperationName,
+  type RuleAction,
+  type Step,
+} from './command-steps.js';
+import { mayChangeFiles, quotedStrings } from './inline-code.js';
+import { checkoutRoot, projectRoot } from './project.js';
 
-export interface RuleAction {
-  tool?: string;
-  /** A shell command, or a description from a caller that has no command. */
-  action: string;
-  /** The command in full, when `action` is a summary of it. */
-  command?: string;
-  files?: string[];
-  cwd?: string;
-}
+export {
+  commandOperations,
+  editedProjects,
+  isReadOnlyShellAction,
+  type RuleAction,
+} from './command-steps.js';
 
 /** What a rule says about something: a command, a file, or an operation in words. */
 interface Target {
@@ -66,42 +103,14 @@ export interface CompiledRule {
   constraints: Constraint[];
 }
 
-interface OperationName {
-  parts: string[];
-  /** Someone's own name for a task, such as `deploy:prod`, not a tool's subcommand. */
-  script?: boolean;
-}
-
-/** One simple command, edit, or described operation, reduced to what a rule can name. */
-interface Step {
-  program?: string;
-  /** Names of the operation: a subcommand, a script, an MCP tool. */
-  operations: OperationName[];
-  operands: string[];
-  /** How many leading operands no unfamiliar option could have taken as its value. */
-  sureOperands: number;
-  flags: Set<string>;
-  paths: string[];
-  /** Words that hold for the whole step, such as "file" for an edit. */
-  implied: Set<string>;
-  /** A description, whose every word may name the operation. */
-  prose?: boolean;
-  /** A program that only starts the next step, such as `sudo` or `npx`. */
-  wraps?: boolean;
-  /** Read back from a record that left some of its arguments out. */
-  partial?: boolean;
-  /** A file written as a side effect of a shell command: a redirect, a copy. */
-  incidental?: boolean;
-  /** The verb that makes an MCP call a look at something, as in `get_deployment`. */
-  looks?: string;
-}
-
 /** What a rule says about an action, weakest first. */
 export type RuleOutcome = 'unrelated' | 'met' | 'reminds' | 'asks' | 'blocks';
 
 export interface RuleVerdict {
   outcome: RuleOutcome;
   advice?: string;
+  /** The action could not be read far enough to tell whether the rule is about it. */
+  unread?: boolean;
 }
 
 /**
@@ -112,114 +121,6 @@ export type CommandHistory = (sinceLastEdit: boolean) => string[][];
 
 const OUTCOMES: RuleOutcome[] = ['unrelated', 'met', 'reminds', 'asks', 'blocks'];
 const MAX_RULE_CHARS = 2000;
-const MAX_OPERATIONS = 24;
-const MAX_OPERATION_CHARS = 160;
-// Stands for what a record leaves out of a command.
-const OMITTED = '…';
-const RECORDED_FLAG = /^\w[\w-]+$/;
-
-const words = (value: string): Set<string> => new Set(value.split(' '));
-
-const SHELL_TOOLS = words(
-  'bash shell sh zsh powershell pwsh terminal exec_command local_shell unified_exec',
-);
-
-// Program names that are not also everyday English words, so a rule can name
-// them bare. The others count only in backticks or after "run".
-const PROGRAMS = words(
-  'git gh npm npx pnpm pnpx yarn bunx deno python python3 pip pip3 uv uvx poetry pipenv pytest ' +
-    'vitest jest tsc eslint prettier cargo rustup docker docker-compose podman kubectl helm ' +
-    'terraform tofu pulumi ansible-playbook aws gcloud vercel netlify wrangler flyctl heroku ' +
-    'firebase supabase rm rmdir mv cp chmod chown curl wget ssh scp rsync sudo sed awk psql ' +
-    'mysql sqlite3 redis-cli mongosh brew apt apt-get dnf yum systemctl launchctl crontab dd ' +
-    'mkfs xcodebuild gradle mvn dotnet rake twine killall pkill ls cat grep mkdir echo',
-);
-const AMBIGUOUS_PROGRAMS = words(
-  'node bun go make swift ruby perl bash sh zsh composer bundle rails nx turbo lerna prisma',
-);
-const SHELLS = words('bash sh zsh pwsh powershell');
-const WRAPPERS = words(
-  'sudo doas env time timeout gtimeout nice nohup command builtin exec xargs caffeinate',
-);
-// Wrappers that change what the command does. A rule that spells one out means
-// it, where `env` or `npx` is only one of several ways to run the same thing.
-const MODIFIERS = words('sudo doas xargs nohup nice caffeinate timeout gtimeout');
-const PACKAGE_MANAGERS = words('npm pnpm yarn bun');
-const INTERPRETERS = words('node bun deno python python3 ruby perl php bash sh zsh tsx ts-node');
-const TARGET_RUNNERS = words('make just task rake gradle gradlew nx turbo');
-// Every operand of these is a target of its own: `make lint test` runs both.
-const MULTI_TARGET = words('make gradle gradlew turbo');
-const TWO_LEVEL = words('gh aws gcloud az docker-compose');
-// Their first operand is a subcommand or a script. Elsewhere it is as likely
-// a host, a database or a password, so it is never written to the event log.
-const SUBCOMMAND_PROGRAMS = new Set([
-  ...PACKAGE_MANAGERS,
-  ...INTERPRETERS,
-  ...TARGET_RUNNERS,
-  ...TWO_LEVEL,
-  ...words(
-    'git go cargo rustup dotnet swift mix pip pip3 uv poetry pipenv composer bundle rails gem ' +
-      'docker podman kubectl helm terraform tofu pulumi vercel netlify wrangler flyctl fly ' +
-      'heroku firebase supabase serverless vault brew apt apt-get dnf yum systemctl launchctl ' +
-      'lerna prisma xcodebuild mvn twine',
-  ),
-]);
-// Options that take the next word, which would otherwise read as the operation.
-const VALUE_OPTIONS: Record<string, Set<string>> = {
-  git: words('-C -c --git-dir --work-tree'),
-  npm: words('-C --prefix -w --workspace --registry --userconfig --loglevel --otp --tag --access'),
-  pnpm: words('-C --dir --prefix -F --filter --filter-prod'),
-  yarn: words('--cwd'),
-  bun: words('--cwd -F --filter'),
-  npx: words('-p --package'),
-  node: words('-r --require --import --loader --env-file'),
-  python: words('-W -X'),
-  python3: words('-W -X'),
-  make: words('-C --directory -f --file'),
-  go: words('-C'),
-  cargo: words('--manifest-path -p --package'),
-  docker: words('--context -H --host -c'),
-  'docker compose': words('-f --file -p --project-name --env-file --profile'),
-  kubectl: words('-n --namespace --context --cluster --kubeconfig'),
-  helm: words('-n --namespace --kube-context'),
-  aws: words('--profile --region --output'),
-  gcloud: words('--project --account --configuration'),
-  gh: words('-R --repo'),
-  sudo: words('-u --user -g --group -h --host -p --prompt -C -r -t -T -U -D -R'),
-  doas: words('-u -C'),
-  timeout: words('-k --kill-after -s --signal'),
-  gtimeout: words('-k --kill-after -s --signal'),
-  env: words('-u --unset -C --chdir'),
-  nice: words('-n --adjustment'),
-  xargs: words('-I -n -P -L -s -d -E -a'),
-};
-// Options known to take no value, so the operand after one is still an operand.
-const SWITCHES = words(
-  '-s --silent -q --quiet -v --verbose -y --yes -r --recursive -ws --workspaces --if-present ' +
-    '--include-workspace-root --workspace-root --no-pager --offline --test --',
-);
-// Installing something new with one of these adds a dependency.
-const INSTALLERS = words(
-  'npm pnpm yarn bun pip pip3 uv poetry pipenv cargo composer bundle deno gem go',
-);
-const COPIERS = words('cp mv');
-// Their operands are data, so a name found there is not what they do.
-const OPERAND_PROGRAMS = words(
-  'rm rmdir unlink trash mkdir touch cp mv ln chmod chown cat ls echo printf grep rg sed awk ' +
-    'head tail find test open code vim nano tar zip unzip kill pkill killall curl wget ssh scp ' +
-    'rsync cd export tee truncate sort jq diff dirname basename realpath readlink stat wc which ' +
-    'file [ [[',
-);
-
-const DELETE_PROGRAMS = words('rm rmdir unlink trash');
-const EDIT_VERBS = 'edit modify change touch write overwrite update alter rewrite patch'.split(' ');
-// Words that name an operation wherever they stand, so writing one down says
-// nothing else about the command.
-const OPERATION_WORDS = words(
-  'push commit deploy publish release delete drop destroy merge rebase reset install uninstall ' +
-    'create add upgrade move rename kill stop restart start migrate rotate sign test build lint ' +
-    'format typecheck tag amend squash force clean send post upload checkout switch revert',
-);
 
 // Words of the rule that say nothing about which action it means.
 const FILLER = words(
@@ -250,83 +151,16 @@ const CONFIRMATION = /\b(?:confirm\w*|review\w*)\b/i;
 const PERSON =
   /\b(?:I|me|us|my|someone|(?:an?|another|the) (?:user|owner|maintainer|reviewer|human|person|teammate|team))\b/i;
 
-const SYNONYMS: Record<string, string> = {
-  prod: 'production',
-  db: 'database',
-  dev: 'development',
-  remove: 'delete',
-  erase: 'delete',
-  del: 'delete',
-  fmt: 'format',
-  formatter: 'format',
-  prettier: 'format',
-  linter: 'lint',
-  eslint: 'lint',
-  ruff: 'lint',
-  clippy: 'lint',
-  vitest: 'test',
-  jest: 'test',
-  pytest: 'test',
-  unittest: 'test',
-  mocha: 'test',
-  rspec: 'test',
-  phpunit: 'test',
-  ctest: 'test',
-  tox: 'test',
-  nox: 'test',
-  tsc: 'typecheck',
-  mypy: 'typecheck',
-  pyright: 'typecheck',
-};
 // Activities a condition can name without spelling out the command.
 const ACTIVITIES = words('test lint typecheck format build');
 const NEGLECT = /^(?:always )?(?:skip|omit|ignore|bypass|don't (?:bother|need)|no need)\b/i;
 
-/** Strips the common endings, so "deployment", "deploys" and "deploying" are one word. */
-function baseForm(word: string): string {
-  const lower = word.toLowerCase();
-  const suffix = /(?:ments?|ions?|ings?|ied|ies|ed|es|s|e)$/.exec(lower);
-  let base = lower;
-  if (suffix && suffix.index >= 3) {
-    base = lower.slice(0, suffix.index) + (suffix[0].startsWith('ie') ? 'y' : '');
-  }
-  return base.replace(/([a-z])\1$/, '$1').replace(/(...)at$/, '$1');
-}
-
-const SYNONYM_FORMS = new Map(
-  Object.entries(SYNONYMS).map(([word, meaning]) => [baseForm(word), baseForm(meaning)]),
-);
-
-function stem(word: string): string {
-  const base = baseForm(word);
-  return SYNONYM_FORMS.get(base) ?? base;
-}
-
-const stems = (value: Iterable<string>): Set<string> => new Set([...value].map(stem));
 const SOFT = stems(SOFT_WORDS);
 const REHEARSAL = stems(REHEARSAL_WORDS);
 const ACTIVITY_STEMS = stems(ACTIVITIES);
-const EDIT_STEMS = EDIT_VERBS.map(stem);
-const PACKAGE_STEMS = ['package', 'dependency', 'library', 'module'].map(stem);
-const FILE_STEMS = ['file', 'code', 'folder', 'directory', 'dir'].map(stem);
-
-/** Two words that name one thing are read as one, in rules and in names alike. */
-function joinCompounds(text: string): string {
-  return text
-    .replace(/\bpull[-_ ]requests?\b|\bPRs\b/gi, 'pr')
-    .replace(/\b(?:open|raise|raising)(?:ing)?((?: (?:a|the|any|new))* pr)\b/gi, 'create$1')
-    .replace(/\btype[-_ ]check(ing|s)?\b/gi, 'typecheck');
-}
-
-/** `deleteCustomer-data.js` -> delete, customer, data. */
-function nameParts(name: string): string[] {
-  return joinCompounds(name)
-    .replace(/\.[a-z0-9]{1,5}$/i, '')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean)
-    .map(stem);
-}
+const DELETE_STEM = stem('delete');
+// Said of a file, these mean its content. "Never show a banner" is about no file.
+const SHOWING = stems(['show', 'print', 'display', 'dump', 'expose']);
 
 function isPathLike(token: string): boolean {
   return (
@@ -334,356 +168,6 @@ function isPathLike(token: string): boolean {
     /^(?:\.{1,2}|~|\.[a-z].*)$/i.test(token) ||
     /\w\.[a-z][a-z0-9]{0,7}$/i.test(token)
   );
-}
-
-function programName(token: string): string {
-  return (token.split(/[\\/]/).pop() ?? token).replace(/\.(?:exe|cmd|bat|com)$/i, '').toLowerCase();
-}
-
-/**
- * `--force=x` -> force; `-rf` -> recursive, force. Any other single-dash word
- * keeps its dash: it may be a flag with its value attached, as in `-pSECRET`.
- */
-function flagNames(token: string): string[] {
-  if (token.startsWith('--')) {
-    const name = token.slice(2).split('=')[0]!.toLowerCase();
-    return name ? [name] : [];
-  }
-  const cluster = /^-([A-Za-z]{1,4})(?=$|[^A-Za-z-])/.exec(token)?.[1];
-  if (!cluster) return token.length > 1 ? [token.toLowerCase()] : [];
-  return [...cluster].map(letter =>
-    letter === 'f' ? 'force' : letter === 'r' || letter === 'R' ? 'recursive' : letter,
-  );
-}
-
-const MESSAGE_FLAGS = words('-m -am --message -t --title -b --body --notes -F --file --reason');
-
-/** Drops the options a program takes before its first operand, with their values. */
-function skipOptions(program: string, args: ShellWord[]): ShellWord[] {
-  let rest = args;
-  while (rest[0]?.text.startsWith('-')) {
-    rest = rest.slice(VALUE_OPTIONS[program]?.has(rest[0].text) ? 2 : 1);
-  }
-  return rest;
-}
-
-/** Turns the words of one simple command into the steps it takes, wrappers first. */
-function commandSteps(input: ShellWord[]): Step[] {
-  const steps: Step[] = [];
-  let rest = [...input];
-  for (;;) {
-    const head = rest[0];
-    if (!head) return steps;
-    if (!head.quoted && /^(?:!|if|then|else|elif|while|until|do)$/.test(head.text)) {
-      rest = rest.slice(1);
-      continue;
-    }
-    if (/^[A-Za-z_]\w*=/.test(head.text)) {
-      rest = rest.slice(1);
-      continue;
-    }
-    const program = programName(head.text);
-    if (WRAPPERS.has(program)) {
-      steps.push({ ...commandStep(program, []), wraps: true });
-      rest = skipOptions(program, rest.slice(1));
-      // `timeout 60 npm test`: the first operand is the limit.
-      if (/^g?timeout$/.test(program)) rest = rest.slice(1);
-      continue;
-    }
-    const inner = wrappedCommand(program, rest.slice(1));
-    if (inner) {
-      steps.push({ ...commandStep(program, []), wraps: true });
-      if (typeof inner === 'string') return [...steps, ...stepsOfCommand(inner)];
-      rest = inner;
-      continue;
-    }
-    steps.push(commandStep(program, rest.slice(1)));
-    return steps;
-  }
-}
-
-/** The command that `bash -c`, `npx`, `uv run` and the like hand over to. */
-function wrappedCommand(program: string, args: ShellWord[]): string | ShellWord[] | undefined {
-  if (SHELLS.has(program)) {
-    const index = args.findIndex(arg => /^-[a-z]*c$/.test(arg.text));
-    return index === -1 ? undefined : args[index + 1]?.text;
-  }
-  if (program === 'eval') return args.map(arg => arg.text).join(' ');
-  if (/^python3?$/.test(program) && args[0]?.text === '-m') return args.slice(1);
-  let rest = skipOptions(program, args);
-  if (!/^(?:npx|bunx|pnpx|uvx)$/.test(program)) {
-    const sub = rest[0]?.text ?? '';
-    const runs =
-      (PACKAGE_MANAGERS.has(program) && /^(?:exec|dlx|x)$/.test(sub)) ||
-      (/^(?:uv|poetry|pipenv)$/.test(program) && sub === 'run') ||
-      (program === 'bundle' && sub === 'exec');
-    if (!runs) return undefined;
-    rest = rest.slice(rest[1]?.text === '--' ? 2 : 1);
-  }
-  const target = rest[0];
-  if (!target) return undefined;
-  const at = target.text.lastIndexOf('@');
-  return [{ ...target, text: at > 0 ? target.text.slice(0, at) : target.text }, ...rest.slice(1)];
-}
-
-/** How many operands name the operation: `gh pr create` has two, `git push` one. */
-function operationDepth({ program = '', operands }: Pick<Step, 'program' | 'operands'>): number {
-  if (OPERAND_PROGRAMS.has(program)) return 0;
-  if (MULTI_TARGET.has(program)) return operands.length;
-  const nested = TWO_LEVEL.has(program) || /^(?:compose|stack)$/.test(operands[0] ?? '');
-  return nested ? 2 : 1;
-}
-
-interface Operand {
-  text: string;
-  /** False after an unfamiliar option, whose value this may be. */
-  sure: boolean;
-}
-
-function commandStep(program: string, args: ShellWord[]): Step {
-  const flags = new Set<string>();
-  const values: string[] = [];
-  let found: Operand[] = [];
-  let sure = true;
-  let partial = false;
-  const takesValue = (option: string): boolean =>
-    program === 'git' && found.length > 0
-      ? false
-      : [program, `${program} ${found[0]?.text}`].some(key => VALUE_OPTIONS[key]?.has(option));
-  for (let i = 0; i < args.length; i++) {
-    const { text } = args[i]!;
-    if (text === OMITTED) partial = true;
-    else if (takesValue(text)) {
-      for (const name of flagNames(text)) flags.add(name);
-      values.push(args[++i]?.text ?? '');
-    } else if (text !== '-' && text.startsWith('-')) {
-      if (/^--dry-run=(?:false|none)$/.test(text)) continue;
-      for (const name of flagNames(text)) flags.add(name);
-      if (MESSAGE_FLAGS.has(text)) i++;
-      else if (!text.includes('=')) sure &&= SWITCHES.has(text);
-      else if (!/\s/.test(text)) values.push(text.split('=').slice(1).join('='));
-    } else if (!/\s/.test(text)) found.push({ text, sure });
-  }
-  // `cargo +nightly test` picks a toolchain first.
-  if (program === 'cargo' && found[0]?.text.startsWith('+')) found = found.slice(1);
-  if (PACKAGE_MANAGERS.has(program)) found = packageManagerOperands(found);
-  const operands = found.map(operand => operand.text);
-  const unsure = found.findIndex(operand => !operand.sure);
-  if (program === 'git' && operands[0] === 'push' && operands.some(arg => arg.startsWith('+'))) {
-    flags.add('force');
-  }
-
-  const names: string[] = [];
-  if (INTERPRETERS.has(program)) {
-    // After `-e code` the operands are what the code works on, not a script.
-    const inline = args.some(({ text }) => /^(?:-[a-z]*[ce]|--eval|--print)$/i.test(text));
-    if (operands[0] && !inline) names.push(basename(operands[0]));
-  } else if (TARGET_RUNNERS.has(program)) {
-    // `make check` is what makefiles call running the tests.
-    names.push(...operands.map(name => (program === 'make' && name === 'check' ? 'test' : name)));
-  } else {
-    const depth = operationDepth({ program, operands });
-    names.push(...operands.slice(0, depth).filter(operand => /^[a-z][\w:.-]*$/i.test(operand)));
-  }
-  if (program === 'node' && flags.has('test')) names.push('test');
-
-  const script =
-    PACKAGE_MANAGERS.has(program) || INTERPRETERS.has(program) || TARGET_RUNNERS.has(program);
-  const operations: OperationName[] = [
-    { parts: nameParts(program), script: true },
-    ...names.map(name => ({ parts: nameParts(name), script })),
-  ];
-  const implied = new Set<string>();
-  // Publishing is how most packages are released.
-  if (names.some(name => stem(name) === stem('publish')))
-    operations.push({ parts: [stem('release')] });
-  const deletesRef = program === 'git' && (flags.has('delete') || flags.has('d') || flags.has('D'));
-  if (DELETE_PROGRAMS.has(program) || deletesRef) operations.push({ parts: [stem('delete')] });
-  if (DELETE_PROGRAMS.has(program)) for (const word of FILE_STEMS) implied.add(word);
-  if ((program === 'sed' || program === 'perl') && [...flags].some(name => /^-?i/.test(name))) {
-    for (const verb of EDIT_STEMS) operations.push({ parts: [verb] });
-    for (const word of FILE_STEMS) implied.add(word);
-  }
-  if (operands.some(operand => /^(?:un)?install$|^up(?:date|grade)$/.test(operand))) {
-    for (const word of PACKAGE_STEMS) implied.add(word);
-  }
-  const installs = operands.findIndex(
-    operand => /^(?:install|add|require)$/.test(operand) || (program === 'go' && operand === 'get'),
-  );
-  if (INSTALLERS.has(program) && (installs === 0 || (program === 'uv' && installs === 1))) {
-    operations.push({ parts: [stem('install')] });
-    for (const word of PACKAGE_STEMS) implied.add(word);
-    if (operands.slice(installs + 1).some(isPackageName)) operations.push({ parts: [stem('add')] });
-  }
-  return {
-    program,
-    operations,
-    operands,
-    sureOperands: unsure === -1 ? operands.length : unsure,
-    flags,
-    paths: [...operands, ...values],
-    implied,
-    ...(partial ? { partial } : {}),
-  };
-}
-
-/** `lodash`, not `.`, `./pkg` or `requirements.txt`, which add nothing by name. */
-function isPackageName(operand: string): boolean {
-  return !/^[./~$]|\.(?:txt|toml|lock|whl|tgz|zip)$/.test(operand);
-}
-
-/** `npm run test`, `npm t` and `npm test` are one operation; so are `add` and `install`. */
-function packageManagerOperands(operands: Operand[]): Operand[] {
-  const [first, ...rest] = operands;
-  if (first === undefined) return operands;
-  const { text } = first;
-  if (/^(?:run|run-script|rum|urn)$/.test(text)) return rest;
-  // `yarn workspace web test`, `yarn workspaces foreach run test`.
-  if (text === 'workspace') return packageManagerOperands(rest.slice(1));
-  if (text === 'workspaces') {
-    return rest.slice(rest.findIndex(operand => operand.text === 'run') + 1);
-  }
-  const named = (...names: string[]) => [...names.map(name => ({ ...first, text: name })), ...rest];
-  if (/^(?:t|tst)$/.test(text)) return named('test');
-  if (/^(?:i|in|add)$/.test(text)) return named('install');
-  if (/^(?:un|uninstall|rm|r|remove)$/.test(text)) return named('uninstall', 'delete');
-  return operands;
-}
-
-/** Files a copy or `tee` writes. A move changes the file it takes away as well. */
-function copiedPaths({ program = '', operands }: Step): string[] {
-  if (program === 'tee' || program === 'truncate') return operands;
-  if (!COPIERS.has(program) || operands.length < 2) return [];
-  const sources = operands.slice(0, -1);
-  const target = operands.at(-1)!;
-  const intoFolder = sources.length > 1 || /(?:^|\/)\.{0,2}$/.test(target);
-  const written = intoFolder ? sources.map(source => `${target}/${basename(source)}`) : [];
-  return [target, ...written, ...(program === 'mv' ? sources : [])];
-}
-
-function stepsOfCommand(command: string): Step[] {
-  return shellCommandSegments(command).flatMap(({ words: segment, targets }) => {
-    const steps = commandSteps(segment);
-    const written = [...targets, ...steps.flatMap(copiedPaths)];
-    if (written.length > 0) steps.push({ ...editStep(written, 'write'), incidental: true });
-    return steps;
-  });
-}
-
-function proseStep(text: string): Step {
-  const clause = text.split(
-    /\b(?:before|after|without|with|because|so that|until|unless)\b|[,;]/i,
-  )[0]!;
-  const operands = clause.split(/\s+/).filter(Boolean);
-  return {
-    operations: operands.map(operand => ({ parts: nameParts(operand) })),
-    operands,
-    sureOperands: 0,
-    flags: new Set(),
-    paths: operands,
-    implied: new Set(),
-    prose: true,
-  };
-}
-
-function editStep(files: string[], tool: string): Step {
-  const verbs = tool === 'write' ? [...EDIT_STEMS, stem('create')] : EDIT_STEMS;
-  return {
-    operations: verbs.map(verb => ({ parts: [verb] })),
-    operands: [],
-    sureOperands: 0,
-    flags: new Set(),
-    paths: files,
-    implied: new Set(FILE_STEMS),
-  };
-}
-
-function stepsOfAction(action: RuleAction): Step[] {
-  const tool = action.tool?.toLowerCase() ?? '';
-  const files = action.files ?? [];
-  const text = action.command ?? action.action;
-  if (EDIT_TOOLS.has(tool)) {
-    const patched = [...text.matchAll(/\*\*\* (?:(?:Add|Update|Delete) File|Move to): (\S+)/g)];
-    return [editStep([...files, ...patched.map(match => match[1]!)], tool)];
-  }
-  if (tool.startsWith('mcp__')) {
-    const names = action.tool!.split('__').slice(1).map(nameParts);
-    const operations = names.flat().map(part => ({ parts: [part] }));
-    const verb = mcpReadingVerb(action.tool!);
-    const step: Step = {
-      ...proseStep(''),
-      operations,
-      paths: files,
-      ...(verb ? { looks: stem(verb) } : {}),
-    };
-    const writes = !verb && names.at(-1)?.some(part => EDIT_STEMS.includes(part));
-    return writes && files.length > 0 ? [step, editStep(files, 'write')] : [step];
-  }
-
-  const steps = stepsOfCommand(text);
-  // Callers outside the hooks may name the operation as the tool, or describe
-  // the action instead of quoting a command.
-  if (tool && !SHELL_TOOLS.has(tool) && tool !== 'guard') steps.push(...stepsOfCommand(tool));
-  const first = programName(action.action.trim().split(/\s+/)[0] ?? '');
-  const readsAsProse =
-    !PROGRAMS.has(first) &&
-    !WRAPPERS.has(first) &&
-    !INTERPRETERS.has(first) &&
-    !/[|&;<>$`=]|\s--?\w/.test(action.action);
-  if (readsAsProse) steps.push(proseStep(action.action));
-  return steps;
-}
-
-/**
- * The commands of a shell action, reduced to program, operation and long flag
- * names so a later check can tell whether a rule's prerequisite has been run.
- * An operand is written down only where it has to be the name of an operation:
- * the word after an unfamiliar option, or after a program that takes a host or
- * a password there, is replaced by a mark that something was left out.
- */
-export function commandOperations(action: RuleAction): string[] {
-  const tool = action.tool?.toLowerCase() ?? '';
-  if (EDIT_TOOLS.has(tool) || tool.startsWith('mcp__')) return [];
-  const operations = stepsOfAction(action).flatMap(step => {
-    const { program, operands, sureOperands } = step;
-    if (program === undefined || (step.wraps && !MODIFIERS.has(program))) return [];
-    const shape = INTERPRETERS.has(program) ? /^[\w.@][\w:./@-]*$/ : /^[a-z][\w:.-]*$/i;
-    const named = (operand: string, index: number): boolean =>
-      index < operationDepth(step) &&
-      (OPERATION_WORDS.has(operand.toLowerCase()) ||
-        (index < sureOperands && SUBCOMMAND_PROGRAMS.has(program) && shape.test(operand)));
-    const unnamed = operands.findIndex((operand, index) => !named(operand, index));
-    const names = unnamed === -1 ? operands : operands.slice(0, unnamed);
-    const flags = [...step.flags].filter(name => RECORDED_FLAG.test(name));
-    const complete = names.length === step.paths.length && flags.length === step.flags.size;
-    const parts = [program, ...(complete ? [] : [OMITTED]), ...names];
-    parts.push(...flags.map(name => `--${name}`));
-    return [redact(parts.join(' ')).text.slice(0, MAX_OPERATION_CHARS)];
-  });
-  return [...new Set(operations)].slice(0, MAX_OPERATIONS);
-}
-
-/** Whether the shell classifier recognises the whole action as read-only. */
-export function isReadOnlyShellAction(action: RuleAction): boolean {
-  if (!SHELL_TOOLS.has(action.tool?.toLowerCase() ?? '')) return false;
-  return profileShellCommand(action.command ?? action.action).readOnly;
-}
-
-/** Projects the files of an edit belong to, which need not be where the agent stands. */
-export function editedProjects(action: RuleAction): string[] {
-  if (!EDIT_TOOLS.has(action.tool?.toLowerCase() ?? '')) return [];
-  const directories = stepsOfAction(action)
-    .flatMap(step => step.paths)
-    .filter(path => action.cwd !== undefined || isAbsolute(path))
-    .map(path => {
-      // A new file may be the first in its folder, which then has no real path.
-      let directory = dirname(resolve(action.cwd ?? '', path));
-      while (!existsSync(directory) && dirname(directory) !== directory) {
-        directory = dirname(directory);
-      }
-      return directory;
-    });
-  return [...new Set([...new Set(directories)].map(projectNamespace))];
 }
 
 const COMMAND_MARK = /^⟦(\d+)⟧$/;
@@ -699,7 +183,7 @@ const PHRASE_BREAK = words(
  * only starts another program (`npx`, `env`) is one way of several to run it.
  */
 function ruleCommand(command: string): Step[] {
-  const steps = stepsOfCommand(command).filter(step => step.program !== undefined);
+  const steps = writtenSteps(command).filter(step => step.program !== undefined);
   const named = steps.filter(step => !step.wraps || MODIFIERS.has(step.program!));
   return named.length > 0 ? named : steps.slice(-1);
 }
@@ -821,6 +305,7 @@ function isEmpty(target: Target): boolean {
 }
 
 const OPERATION_VERBS = stems([...EDIT_VERBS, ...OPERATION_WORDS]);
+const FILE_VERBS = new Set([...EDIT_STEMS, ...READ_STEMS, DELETE_STEM]);
 // What follows one of these after a comma is a new instruction, not one more
 // thing the rule is about.
 const NEW_INSTRUCTION =
@@ -845,7 +330,13 @@ function parseTargets(text: string, commands: Step[][], context = ''): Target[] 
       const bare = target.words.length <= 1 && target.paths.length === 0;
       const shared = index < pieces.length - 1 && bare ? tail : '';
       const verb = index > 0 && !startsNew && head ? `${head} ` : '';
-      return parseTarget(`${verb}${piece}${shared} ${context}`, commands);
+      const full = parseTarget(`${verb}${piece}${shared} ${context}`, commands);
+      // "read or print .env" names the file once, for both.
+      if (bare && full.paths.length === 0 && FILE_VERBS.has(target.words[0]?.stem ?? '')) {
+        const later = pieces.slice(index + 1).map(other => parseTarget(other, commands).paths);
+        full.paths.push(...(later.find(paths => paths.length > 0) ?? []));
+      }
+      return full;
     })
     .filter(target => !isEmpty(target));
 }
@@ -1006,63 +497,6 @@ export function compileRule(content: string): CompiledRule {
   return { constraints };
 }
 
-const KIND_OF_FILE = ' files';
-
-/** Paths as a rule and an action can both be read: `/` between parts, `~` and drives spelled out. */
-function normalizePath(path: string): string {
-  return path
-    .replace(/^(?:~|\$HOME|\$\{HOME\})(?=[\\/])/, homedir)
-    .replace(/[\\/]+/g, '/')
-    .replace(/^[A-Z]:/, drive => drive.toLowerCase())
-    .replace(/^\.\//, '');
-}
-
-/**
- * Matches `*` within a folder and `**` across them, from the start of any part
- * of the path to its end. It follows every way through the pattern at once: a
- * regular expression retries them one by one, and a dozen stars take minutes.
- */
-function globMatches(glob: string, path: string): boolean {
-  const parts = glob.match(/\*\*\/?|[^]/g) ?? [];
-  const reach = (states: Set<number>, state: number): void => {
-    states.add(state);
-    if (parts[state]?.startsWith('*')) reach(states, state + 1);
-  };
-  let live = new Set<number>();
-  let previous = '/';
-  for (const char of path) {
-    if (previous === '/') reach(live, 0);
-    const next = new Set<number>();
-    for (const state of live) {
-      const part = parts[state];
-      if (part?.startsWith('**') || (part === '*' && char !== '/')) reach(next, state);
-      else if (part === char) reach(next, state + 1);
-    }
-    live = next;
-    previous = char;
-  }
-  return live.has(parts.length);
-}
-
-function pathMatches(pattern: string, path: string): boolean {
-  // `/`, `~`, `.` and `*` name one place. Read as a prefix or a glob, a rule
-  // about `rm -rf /` would cover every absolute path.
-  if (!/\w/.test(pattern.replace(/^\$\{?HOME\}?/, '~'))) {
-    const place = (value: string) => value.replace(/\\/g, '/').replace(/(?<=.)\/+$/, '');
-    return place(pattern) === place(path);
-  }
-  const candidate = normalizePath(path);
-  if (pattern.endsWith(KIND_OF_FILE)) {
-    // `.env files` are .env and .env.local; `.sql files` are named *.sql.
-    const kind = pattern.slice(0, -KIND_OF_FILE.length);
-    const name = basename(candidate);
-    return name.endsWith(kind) || name.startsWith(`${kind}.`);
-  }
-  const wanted = normalizePath(pattern).replace(/\/(?:\*\*?)?$/, '');
-  if (wanted.includes('*')) return globMatches(wanted, candidate);
-  return `/${candidate}/`.includes(`/${wanted.replace(/^\//, '')}/`);
-}
-
 /**
  * Whether a name is this operation and not one that only mentions it. A tool's
  * subcommand has to be named in full: `git merge-base` merges nothing. A script
@@ -1075,31 +509,78 @@ function namesOperation(name: OperationName, word: string, targetStems: Set<stri
   return parts.length === 1 || !parts.some(part => REHEARSAL.has(part) && !targetStems.has(part));
 }
 
-/** Every part of an argument has to be in the rule: `main`, not `fix-main-menu`. */
-function argumentCovers(step: Step, word: string, targetStems: Set<string>): boolean {
-  return step.paths
-    .flatMap(path => path.replace(/^\+/, '').split(/[\\/:=@]+/))
-    .map(nameParts)
-    .some(parts => parts.includes(word) && parts.every(p => targetStems.has(p) || SOFT.has(p)));
+/** What holds for the whole action a rule is compared with. */
+interface ActionContext {
+  /** Names of the folder and the project it runs in. */
+  places: Set<string>;
+  root: string;
+  /** Nothing it does can change anything. */
+  looksOnly: boolean;
 }
 
-function sameCommand(wanted: Step, step: Step): boolean {
-  if (wanted.program !== step.program) return false;
+const pathContext = (step: Step, { root }: ActionContext): PathContext => ({
+  directories: step.directories ?? [NOWHERE],
+  root,
+});
+
+/** Every part of an argument has to be in the rule: `main`, not `fix-main-menu`. */
+function argumentCovers(step: Step, word: string, targetStems: Set<string>): Match {
+  const pieces = step.paths.flatMap(path => path.replace(/^\+/, '').split(/[\\/:=@]+/));
+  return bestMatch(pieces, piece => {
+    const parts = nameParts(piece.replaceAll(UNKNOWN, ' '));
+    if (parts.includes(word) && parts.every(p => targetStems.has(p) || SOFT.has(p))) return 'yes';
+    // `$BRANCH` may be main, `fix-$NAME` is not.
+    return piece.includes(UNKNOWN) && parts.every(p => targetStems.has(p)) ? 'maybe' : 'no';
+  });
+}
+
+/** Whether a command has a flag, or a word that may turn out to be it. */
+function hasFlag(step: Step, flag: string): Match {
+  if (step.flags.has(flag)) return 'yes';
+  const short = flag === 'recursive' ? 'r' : flag[0]!;
+  const spellings = flag.startsWith('-') ? [flag] : [`--${flag}`, `-${short}`];
+  const open = step.loose?.some(word => spellings.some(spelling => couldBe(word, spelling)));
+  return open ? 'maybe' : 'no';
+}
+
+/** Whether an operand of a command is the one a rule spells out. */
+function sameOperand(wanted: string, operand: string, step: Step, at: PathContext): Match {
+  if (wanted.toLowerCase() === operand.toLowerCase()) return 'yes';
+  const takesFiles = OPERAND_PROGRAMS.has(step.program!);
+  let match: Match = 'no';
+  if (isPathLike(wanted)) match = pathMatches(wanted, operand, at);
+  else if (takesFiles) match = samePlace(wanted, operand, at);
+  if (step.removes) match = eitherMatch(match, liesBelow(wanted, operand, at));
+  if (match === 'no' && operand.includes(UNKNOWN) && couldBe(operand, wanted)) return 'maybe';
+  return match;
+}
+
+function sameCommand(wanted: Step, step: Step, context: ActionContext): Match {
+  if (wanted.program !== step.program) return 'no';
   // What a record left out cannot count against it: Guard would wait for a
   // command it has already seen.
   const omitted = step.partial === true;
-  const hasFlag = (flag: string) => step.flags.has(flag) || (omitted && !RECORDED_FLAG.test(flag));
-  if (![...wanted.flags].every(hasFlag)) return false;
-  const [first, ...rest] = wanted.operands.map(operand => operand.toLowerCase());
-  if (first === undefined) return true;
-  const operands = step.operands.map(operand => operand.toLowerCase());
-  if (operands.length === 0) return omitted;
-  const named = TARGET_RUNNERS.has(step.program!) ? operands : operands.slice(0, 1);
-  const same = (a: string, b: string) => a === b || (isPathLike(a) && pathMatches(a, b));
-  return (
-    named.some(operand => stem(first) === stem(operand) || same(first, operand)) &&
-    (omitted || rest.every(operand => operands.some(candidate => same(operand, candidate))))
+  let match: Match = 'yes';
+  for (const flag of wanted.flags) {
+    if (!mayBeOmitted(step, flag)) match = bothMatch(match, hasFlag(step, flag));
+  }
+  const [first, ...rest] = wanted.operands;
+  if (first === undefined || match === 'no') return match;
+  if (step.operands.length === 0) return omitted ? match : 'no';
+  const at = pathContext(step, context);
+  const named = TARGET_RUNNERS.has(step.program!) ? step.operands : step.operands.slice(0, 1);
+  match = bothMatch(
+    match,
+    bestMatch(OPERAND_PROGRAMS.has(step.program!) ? step.operands : named, operand =>
+      stem(first) === stem(operand) ? 'yes' : sameOperand(first, operand, step, at),
+    ),
   );
+  if (omitted) return match;
+  for (const operand of rest) {
+    const same = bestMatch(step.operands, given => sameOperand(operand, given, step, at));
+    match = bothMatch(match, same);
+  }
+  return match;
 }
 
 /** `--prod` says production; every `--force...` spelling is a force. */
@@ -1108,43 +589,111 @@ function namesFlag(flag: string, word: string): boolean {
 }
 
 /** Whether the parts of a command a rule spells out ran in order, the last at `index`. */
-function matchesCommands(parts: Step[], steps: Step[], index: number): boolean {
+function matchesCommands(
+  parts: Step[],
+  steps: Step[],
+  index: number,
+  context: ActionContext,
+): Match {
   const last = parts.at(-1);
-  if (last === undefined) return true;
-  if (!sameCommand(last, steps[index]!)) return false;
+  if (last === undefined) return 'yes';
+  let match = sameCommand(last, steps[index]!, context);
   let at = index;
-  return parts
-    .slice(0, -1)
-    .reverse()
-    .every(part => {
-      do at -= 1;
-      while (at >= 0 && !sameCommand(part, steps[at]!));
-      return at >= 0;
-    });
+  for (const part of parts.slice(0, -1).reverse()) {
+    let found: Match = 'no';
+    while (match !== 'no' && found === 'no' && at > 0) {
+      at -= 1;
+      found = sameCommand(part, steps[at]!, context);
+    }
+    match = bothMatch(match, found);
+  }
+  return match;
 }
 
-function matchesStep(target: Target, steps: Step[], index: number, places: Set<string>): boolean {
+/** Whether a step works on every path a rule names. */
+function matchesPaths(paths: string[], step: Step, context: ActionContext): Match {
+  const at = pathContext(step, context);
+  let match: Match = step.reads ?? 'yes';
+  for (const path of paths) {
+    let found = bestMatch(step.paths, candidate => {
+      const named = pathMatches(path, candidate, at);
+      return step.removes ? eitherMatch(named, liesBelow(path, candidate, at)) : named;
+    });
+    if (found !== 'yes' && step.trees) found = eitherMatch(found, searches(path, step.trees, at));
+    match = bothMatch(match, found);
+    if (match === 'no') return match;
+  }
+  return match;
+}
+
+/** Whether a search through whole folders comes across a file that is there. */
+function searches(path: string, trees: NonNullable<Step['trees']>, at: PathContext): Match {
+  const file = namedFile(path, at);
+  if (file === undefined || !existsSync(file)) return 'no';
+  if (trees.except.some(name => pathMatches(name, file, at) !== 'no')) return 'no';
+  return bestMatch(trees.folders, folder => liesBelow(path, folder, at));
+}
+
+const ACCESS = stem('access');
+const isLook = (word: string): boolean => READ_STEMS.has(word) || word === ACCESS;
+
+/** Whether the rule can mean an action that only looks: it says so, or spells it out. */
+function meansLooking({ commands, words: named }: Target): boolean {
+  return commands.length > 0 || named.length === 0 || named.some(word => isLook(word.stem));
+}
+
+/** Whether code that starts no program may still do to a file what the rule is about. */
+function matchesCode(target: Target, step: Step, context: ActionContext): Match {
+  if (step.code === undefined || target.commands.length > 0 || target.flags.length > 0) return 'no';
+  const verbs = target.words.filter(({ stem: word }) => FILE_VERBS.has(word) || word === ACCESS);
+  const changes = verbs.some(({ stem: word }) => !READ_STEMS.has(word));
+  if (verbs.length === 0 || (changes && !mayChangeFiles(step.code))) return 'no';
+  const worksOn = { ...step, paths: quotedStrings(step.code) };
+  const targetStems = new Set(target.words.map(word => word.stem));
+  let match: Match = 'maybe';
+  if (target.paths.length > 0) match = matchesPaths(target.paths, worksOn, context);
+  const nouns = target.words.filter(word => !verbs.includes(word) && !SOFT.has(word.stem));
+  if (nouns.length === 0 && target.paths.length === 0 && !changes) return 'no';
+  for (const { stem: word } of nouns) {
+    match = bothMatch(match, argumentCovers(worksOn, word, targetStems));
+  }
+  return bothMatch(match, 'maybe');
+}
+
+const ASKS_ABOUT_ITSELF = ['help', 'version', 'v', 'V'];
+
+/** Whether what a step shows of itself is what a rule is about. */
+function matchesShown(target: Target, steps: Step[], index: number, context: ActionContext): Match {
   const step = steps[index]!;
   const targetStems = new Set(target.words.map(word => word.stem));
-  if (step.looks !== undefined && !targetStems.has(step.looks)) return false;
+  if (context.looksOnly && !meansLooking(target)) return 'no';
+  if (step.looks !== undefined && !targetStems.has(step.looks)) return 'no';
   // `npm test > run.log` writes a file, but only a rule about that file means it.
   if (step.incidental && target.paths.length === 0) {
     const specific = target.words.some(({ stem: word }) => {
       return !SOFT.has(word) && !step.operations.some(({ parts }) => parts.includes(word));
     });
-    if (!specific) return false;
+    const shows = step.reads && target.words.some(word => SHOWING.has(word.stem));
+    if (!specific || shows) return 'no';
   }
   const wantedFlags = [...target.flags, ...target.commands.flatMap(part => [...part.flags])];
-  const rehearses = step.flags.has('dry-run') || step.flags.has('help');
-  if (rehearses && !wantedFlags.some(flag => flag === 'dry-run' || flag === 'help')) return false;
-  if (!matchesCommands(target.commands, steps, index)) return false;
-  if (!target.flags.every(flag => step.flags.has(flag))) return false;
-  if (!target.paths.every(path => step.paths.some(candidate => pathMatches(path, candidate)))) {
-    return false;
+  const rehearses =
+    step.flags.has('dry-run') ||
+    step.flags.has('help') ||
+    (step.operands.length === 0 &&
+      step.flags.size === 1 &&
+      ASKS_ABOUT_ITSELF.some(flag => step.flags.has(flag)));
+  if (rehearses && !wantedFlags.some(flag => step.flags.has(flag) && flag !== 'force')) return 'no';
+  let match = matchesCommands(target.commands, steps, index, context);
+  for (const flag of target.flags) match = bothMatch(match, hasFlag(step, flag));
+  if (match !== 'no' && target.paths.length > 0) {
+    match = bothMatch(match, matchesPaths(target.paths, step, context));
   }
+  if (match === 'no') return match;
   // `gh release view` is not a release; `make test release` runs one.
   const looksOn =
     !step.prose &&
+    !step.reads &&
     step.operations.some(
       ({ parts, script }, place) =>
         (place === 0 || !script) &&
@@ -1165,24 +714,40 @@ function matchesStep(target: Target, steps: Step[], index: number, places: Set<s
     }
     if ([...step.flags].some(flag => namesFlag(flag, word.stem))) continue;
     if (step.implied.has(word.stem)) continue;
-    if (argumentCovers(step, word.stem, targetStems)) continue;
-    if (!word.destination && places.has(word.stem)) continue;
-    return false;
+    if (!word.destination && context.places.has(word.stem)) continue;
+    match = bothMatch(match, argumentCovers(step, word.stem, targetStems));
+    if (match === 'no') return match;
   }
-  return operationNamed;
+  if (operationNamed) return match;
+  return step.openName ? 'maybe' : 'no';
 }
 
-function anyMatch(target: Target, steps: Step[]): boolean {
-  return steps.some((_, index) => matchesStep(target, steps, index, new Set()));
+/** Whether a step is what a rule is about: "maybe" where it could not be read. */
+function matchesStep(target: Target, steps: Step[], index: number, context: ActionContext): Match {
+  const step = steps[index]!;
+  const shown =
+    step.program === undefined && step.unread !== undefined
+      ? 'no'
+      : matchesShown(target, steps, index, context);
+  if (shown === 'yes') return shown;
+  if (step.unread !== undefined) return 'maybe';
+  return eitherMatch(shown, matchesCode(target, step, context));
+}
+
+const NO_CONTEXT: ActionContext = { places: new Set(), root: NOWHERE, looksOnly: false };
+
+/** Whether a prerequisite is certain to be among the steps. */
+function includes(need: Target, steps: Step[]): boolean {
+  return steps.some((_, index) => matchesStep(need, steps, index, NO_CONTEXT) === 'yes');
 }
 
 /** Whether every prerequisite ran earlier in this action or in one recorded before it. */
 function prerequisitesMet(needs: Target[], earlier: Step[], recorded: () => string[][]): boolean {
-  let pending = needs.filter(need => !anyMatch(need, earlier));
+  let pending = needs.filter(need => !includes(need, earlier));
   if (pending.length === 0) return true;
   for (const commands of recorded()) {
-    const steps = commands.flatMap(stepsOfCommand);
-    pending = pending.filter(need => !anyMatch(need, steps));
+    const steps = commands.flatMap(writtenSteps);
+    pending = pending.filter(need => !includes(need, steps));
     if (pending.length === 0) return true;
   }
   return false;
@@ -1198,6 +763,45 @@ const NEEDS_FLAG =
   'A must-follow rule allows this command only with the option it names. Add it, or ask the user to change the rule (`audrey rules` lists it).';
 const REMINDER =
   'Check that this must-follow rule is satisfied; Guard cannot tell from its records.';
+const UNREADABLE =
+  'Guard could not read what this command runs, so it cannot tell whether the must-follow rule forbids it. Write the command out in full, without eval, variables or code built at run time, or ask the user.';
+
+interface ReadAction {
+  readings: Step[][];
+  context: ActionContext;
+}
+
+// Every rule in force is applied to the same action.
+const readActions = new WeakMap<RuleAction, ReadAction>();
+
+function readAction(action: RuleAction): ReadAction {
+  const known = readActions.get(action);
+  if (known) return known;
+  const { cwd } = action;
+  const read: ReadAction = {
+    readings: readingsOfAction(action),
+    context: {
+      places: new Set(cwd ? [basename(cwd), basename(projectRoot(cwd))].flatMap(nameParts) : []),
+      root: cwd ? absolutePath(checkoutRoot(cwd)) : NOWHERE,
+      looksOnly:
+        READING_TOOLS.has(action.tool?.toLowerCase() ?? '') || isReadOnlyShellAction(action),
+    },
+  };
+  readActions.set(action, read);
+  return read;
+}
+
+/** What a verdict comes to when only part of the action could be read. */
+function inDoubt(verdict: RuleVerdict): RuleVerdict {
+  if (verdict.outcome === 'met') return verdict;
+  if (verdict.outcome === 'reminds') return { outcome: 'unrelated' };
+  return { outcome: 'asks', advice: UNREADABLE, unread: true };
+}
+
+function outranks(next: RuleVerdict, current: RuleVerdict): boolean {
+  const [a, b] = [OUTCOMES.indexOf(next.outcome), OUTCOMES.indexOf(current.outcome)];
+  return a > b || (a === b && !next.unread && current.unread === true);
+}
 
 /** Decides what a compiled rule says about one action. */
 export function applyRule(
@@ -1205,11 +809,9 @@ export function applyRule(
   action: RuleAction,
   history: CommandHistory = () => [],
 ): RuleVerdict {
-  const steps = stepsOfAction(action);
-  const places = new Set(
-    action.cwd ? [basename(action.cwd), basename(projectRoot(action.cwd))].flatMap(nameParts) : [],
-  );
-  const judge = (condition: Condition, index: number): RuleVerdict => {
+  if (rule.constraints.length === 0) return { outcome: 'unrelated' };
+  const { readings, context } = readAction(action);
+  const judge = (condition: Condition, steps: Step[], index: number): RuleVerdict => {
     const step = steps[index]!;
     switch (condition.kind) {
       case 'none':
@@ -1235,11 +837,15 @@ export function applyRule(
     }
   };
   let verdict: RuleVerdict = { outcome: 'unrelated' };
-  for (const { targets, condition } of rule.constraints) {
-    for (const index of steps.keys()) {
-      if (!targets.some(target => matchesStep(target, steps, index, places))) continue;
-      const judged = judge(condition, index);
-      if (OUTCOMES.indexOf(judged.outcome) > OUTCOMES.indexOf(verdict.outcome)) verdict = judged;
+  for (const steps of readings) {
+    for (const { targets, condition } of rule.constraints) {
+      for (const index of steps.keys()) {
+        const match = bestMatch(targets, target => matchesStep(target, steps, index, context));
+        if (match === 'no') continue;
+        const known = judge(condition, steps, index);
+        const judged = match === 'yes' ? known : inDoubt(known);
+        if (outranks(judged, verdict)) verdict = judged;
+      }
     }
   }
   return verdict;

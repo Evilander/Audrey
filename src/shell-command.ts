@@ -40,13 +40,31 @@ interface Word {
    * several, so it can carry a flag or a positional the text does not show.
    */
   expands: boolean;
+  /** A `$` or a substitution outside single quotes: the shell writes part of the word. */
+  live: boolean;
+}
+
+/** A heredoc's text, filled in when the tokenizer gets to the line it starts on. */
+interface HeredocBody {
+  text: string;
+  /** Its delimiter was unquoted, so the shell expands variables in it. */
+  live: boolean;
 }
 
 type Token =
   | { kind: 'word'; word: Word }
-  | { kind: 'sep'; pipe: boolean }
+  | { kind: 'sep'; pipe: boolean; op: string }
   | { kind: 'redirect'; op: string }
+  | { kind: 'heredoc'; body: HeredocBody }
   | { kind: 'subst' };
+
+// Private-use characters mark where a substitution stood while the command
+// around it is parsed.
+const SUBSTITUTION_START = '\uE000';
+const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
+
+const startsExpansion = (ch: string): boolean =>
+  ch === '$' || ch === '`' || ch === SUBSTITUTION_START;
 
 // Longest operators first so `&&` is not read as `&` twice.
 const SEPARATOR_OPS = ['&&', '||', ';;', '|&', ';', '|', '&', '(', ')'];
@@ -59,18 +77,25 @@ const ESCAPABLE = new Set([...' \t\n"\'$`\\|&;()<>#*?[]~!{}']);
 
 function tokenize(command: string): Token[] {
   const tokens: Token[] = [];
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; expands: boolean }> = [];
+  const pendingHeredocs: Array<{
+    delimiter: string;
+    stripTabs: boolean;
+    expands: boolean;
+    body: HeredocBody;
+  }> = [];
   let buffer = '';
   let quoted = false;
   let expands = false;
+  let live = false;
   let hasWord = false;
   let i = 0;
 
   function flush(): void {
-    if (hasWord) tokens.push({ kind: 'word', word: { text: buffer, quoted, expands } });
+    if (hasWord) tokens.push({ kind: 'word', word: { text: buffer, quoted, expands, live } });
     buffer = '';
     quoted = false;
     expands = false;
+    live = false;
     hasWord = false;
   }
 
@@ -93,6 +118,7 @@ function tokenize(command: string): Token[] {
     let text = '';
     let wasQuoted = false;
     let wordExpands = false;
+    let wordLive = false;
     let found = false;
     while (i < command.length) {
       const ch = command.charAt(i);
@@ -113,6 +139,7 @@ function tokenize(command: string): Token[] {
             continue;
           }
           if (c === '`' || (c === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
+          if (startsExpansion(c)) wordLive = true;
           text += c;
           i++;
         }
@@ -129,11 +156,12 @@ function tokenize(command: string): Token[] {
       if (/[\s;&|<>()]/.test(ch)) break;
       if (ch === '`' || (ch === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
       if (ch === '$' || ch === '*' || ch === '?' || ch === '[') wordExpands = true;
+      if (startsExpansion(ch)) wordExpands = wordLive = true;
       text += ch;
       found = true;
       i++;
     }
-    return found ? { text, quoted: wasQuoted, expands: wordExpands } : undefined;
+    return found ? { text, quoted: wasQuoted, expands: wordExpands, live: wordLive } : undefined;
   }
 
   // A heredoc body starts on the line after its operator and ends at a line
@@ -149,6 +177,7 @@ function tokenize(command: string): Token[] {
         if (heredoc.stripTabs) line = line.replace(/^\t+/, '');
         i = Math.min(end + 1, command.length);
         if (line === heredoc.delimiter) break;
+        heredoc.body.text += `${line}\n`;
         if (heredoc.expands && /\$\(|`/.test(line)) tokens.push({ kind: 'subst' });
       }
     }
@@ -178,6 +207,7 @@ function tokenize(command: string): Token[] {
         }
         // Command substitution still expands inside double quotes.
         if (c === '`' || (c === '$' && command[i + 1] === '(')) tokens.push({ kind: 'subst' });
+        if (startsExpansion(c)) live = true;
         buffer += c;
         i++;
       }
@@ -208,7 +238,7 @@ function tokenize(command: string): Token[] {
       i++;
       if (ch === '\r' && next === '\n') i++;
       if (pendingHeredocs.length > 0) skipHeredocBodies();
-      tokens.push({ kind: 'sep', pipe: false });
+      tokens.push({ kind: 'sep', pipe: false, op: '\n' });
       continue;
     }
 
@@ -249,11 +279,14 @@ function tokenize(command: string): Token[] {
       if (heredoc) {
         i += heredoc[0].length;
         const delimiter = readWord();
+        const body = { text: '', live: !delimiter?.quoted };
         pendingHeredocs.push({
           delimiter: delimiter?.text ?? '',
           stripTabs: heredoc[1] === '-',
           expands: !delimiter?.quoted,
+          body,
         });
+        tokens.push({ kind: 'heredoc', body });
         continue;
       }
       const op = rest.match(/^(?:<<<|&>>|&>|>>|>\||>&|<&|<>|>|<)/)?.[0] ?? ch;
@@ -275,13 +308,17 @@ function tokenize(command: string): Token[] {
     const separator = SEPARATOR_OPS.find(op => command.startsWith(op, i));
     if (separator) {
       flush();
-      tokens.push({ kind: 'sep', pipe: separator === '|' || separator === '|&' });
+      tokens.push({
+        kind: 'sep',
+        pipe: separator === '|' || separator === '|&',
+        op: separator,
+      });
       i += separator.length;
       continue;
     }
 
     if ((ch === '{' || ch === '}') && !hasWord && (next === undefined || /[\s;&|]/.test(next))) {
-      tokens.push({ kind: 'sep', pipe: false });
+      tokens.push({ kind: 'sep', pipe: false, op: ch });
       i++;
       continue;
     }
@@ -291,6 +328,8 @@ function tokenize(command: string): Token[] {
     // (`f{1,2}.txt`) expands without any glob character at all.
     if (ch === '$' && !/[?$#!]/.test(next ?? '')) expands = true;
     if (ch === '*' || ch === '?' || ch === '[' || ch === '{') expands = true;
+    if (startsExpansion(ch)) live = true;
+    if (ch === SUBSTITUTION_START) expands = true;
     buffer += ch;
     hasWord = true;
     i++;
@@ -304,16 +343,46 @@ interface Segment {
   /** A redirect sends output somewhere other than a discard device. */
   writes: boolean;
   /** The files those redirects name. */
-  targets: string[];
+  targets: Word[];
+  /** The files it reads through `<`. */
+  inputs: Word[];
+  /** Text it is given on its input by a heredoc or `<<<`. */
+  stdin: HeredocBody[];
   /** The segment reads another segment's output through a pipe. */
   consumer: boolean;
+  /** The operators between the segment before and this one. */
+  separators: string[];
 }
 
-function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: boolean } {
+function emptySegment(consumer = false): Segment {
+  return {
+    words: [],
+    writes: false,
+    targets: [],
+    inputs: [],
+    stdin: [],
+    consumer,
+    separators: [],
+  };
+}
+
+function splitSegments(
+  tokens: Token[],
+  keepBareInputs = false,
+): { segments: Segment[]; substitution: boolean } {
   const result: Segment[] = [];
-  let current: Segment = { words: [], writes: false, targets: [], consumer: false };
+  let current = emptySegment();
+  let separators: string[] = [];
   let substitution = false;
   let pendingRedirect: string | undefined;
+
+  function finishSegment(): void {
+    settleRedirect();
+    const reads = keepBareInputs && current.inputs.length > 0;
+    if (current.words.length === 0 && !current.writes && !reads) return;
+    result.push({ ...current, separators });
+    separators = [];
+  }
 
   function settleRedirect(): void {
     // A redirect that never got a target is treated as a write.
@@ -325,9 +394,11 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
     if (token.kind === 'subst') {
       substitution = true;
     } else if (token.kind === 'sep') {
-      settleRedirect();
-      if (current.words.length > 0 || current.writes) result.push(current);
-      current = { words: [], writes: false, targets: [], consumer: token.pipe };
+      finishSegment();
+      separators.push(token.op);
+      current = emptySegment(token.pipe);
+    } else if (token.kind === 'heredoc') {
+      current.stdin.push(token.body);
     } else if (token.kind === 'redirect') {
       settleRedirect();
       pendingRedirect = token.op;
@@ -336,15 +407,16 @@ function splitSegments(tokens: Token[]): { segments: Segment[]; substitution: bo
       // device names and differently cased paths can be ordinary output files.
       if (pendingRedirect.includes('>') && token.word.text !== '/dev/null') {
         current.writes = true;
-        current.targets.push(token.word.text);
+        current.targets.push(token.word);
       }
+      if (pendingRedirect === '<<<') current.stdin.push(token.word);
+      else if (pendingRedirect.includes('<')) current.inputs.push(token.word);
       pendingRedirect = undefined;
     } else {
       current.words.push(token.word);
     }
   }
-  settleRedirect();
-  if (current.words.length > 0 || current.writes) result.push(current);
+  finishSegment();
   return { segments: result, substitution };
 }
 
@@ -1685,15 +1757,29 @@ export function profileShellCommand(
   return { readOnly, signatures: [...signatures].sort() };
 }
 
-export interface ShellWord {
-  text: string;
-  quoted: boolean;
+export interface ShellWord extends Word {
+  /**
+   * What each `$()` left in the text stands for, in order. The other kind of
+   * substitution, `<(...)`, is a file to the command and reads as its path.
+   */
+  fills: string[];
 }
+
+/** The path a command finds in place of `<(...)`. */
+export const PIPE_FILE = '/dev/fd/63';
 
 export interface ShellCommandSegment {
   words: ShellWord[];
   /** Files its redirects write to, /dev/null aside. */
-  targets: string[];
+  targets: ShellWord[];
+  /** Files it reads through `<`. */
+  inputs: ShellWord[];
+  /** Text a heredoc or `<<<` gives it. */
+  stdin: ShellWord[];
+  /** It reads the output of the command before it. */
+  piped: boolean;
+  /** The operators in front of it. A substitution stands in parentheses here. */
+  separators: string[];
 }
 
 interface Substitution {
@@ -1709,6 +1795,9 @@ interface Heredoc {
 }
 
 const MAX_SUBSTITUTION_DEPTH = 8;
+// Far above the classifier's limit: a file written through a heredoc is an
+// ordinary command, and what stands behind it still has to be read.
+const MAX_READABLE_CHARS = 200_000;
 const HEREDOC_OPERATOR = /<<(-?)[ \t]*(?:(['"])(.*?)\2|(\\?)([^\s;&|<>()'"]+))/y;
 
 function indexOrEnd(text: string, needle: string, from: number): number {
@@ -1790,45 +1879,79 @@ function scanShell(
   return text.length;
 }
 
-// Private-use characters mark where a substitution stood while the command
-// around it is parsed.
-const SUBSTITUTION_MARK = /\uE000(\d+)\uE001/g;
-
 /**
  * The simple commands of a compound one, in the order they run. A command
  * substitution is a command too, and comes before the one that uses its
- * output. Heredoc bodies and comments are left out.
+ * output. Undefined when the command is too long or nested too deeply to read.
  */
-export function shellCommandSegments(command: string, depth = 0): ShellCommandSegment[] {
-  if (command.length > MAX_COMMAND_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return [];
+export function shellCommandSegments(
+  command: string,
+  depth = 0,
+): ShellCommandSegment[] | undefined {
+  if (command.length > MAX_READABLE_CHARS || depth > MAX_SUBSTITUTION_DEPTH) return undefined;
   const source = command.replace(/\\\r?\n/g, '').replace(/[\uE000\uE001]/g, '');
-  const nested: ShellCommandSegment[][] = [];
+  const bodies: string[] = [];
+  const files = new Set<number>();
   let outer = '';
   let copied = 0;
   scanShell(source, 0, '', ({ start, bodyStart, bodyEnd }) => {
-    const body = source.slice(bodyStart, bodyEnd);
-    outer += `${source.slice(copied, start)}\uE000${nested.length}\uE001`;
+    outer += `${source.slice(copied, start)}\uE000${bodies.length}\uE001`;
     copied = bodyEnd + 1;
-    // `$((1 + 2))` is arithmetic.
-    nested.push(body.startsWith('(') ? [] : shellCommandSegments(body, depth + 1));
+    if (/[<>]/.test(source[start]!)) files.add(bodies.length);
+    bodies.push(source.slice(bodyStart, bodyEnd));
   });
   outer += source.slice(copied);
 
-  const segments = splitSegments(tokenize(outer)).segments.flatMap(({ words, targets }) => {
-    const used = [...words.map(word => word.text), ...targets].flatMap(text =>
-      [...text.matchAll(SUBSTITUTION_MARK)].map(match => Number(match[1])),
-    );
-    const plain = (text: string) => text.replace(SUBSTITUTION_MARK, '$()');
-    return [
-      ...used.flatMap(index => nested.splice(index, 1, [])[0]!),
-      {
-        words: words.map(({ text, quoted }) => ({ text: plain(text), quoted })),
-        targets: targets.map(plain),
-      },
-    ];
-  });
-  // What is left was substituted into a heredoc.
-  return [...nested.flat(), ...segments];
+  const result: ShellCommandSegment[] = [];
+  const pending = new Set(bodies.keys());
+  // Puts the commands of one substitution in parentheses, behind `separators`.
+  const readBody = (index: number, separators: string[]): ShellCommandSegment[] | undefined => {
+    pending.delete(index);
+    const body = bodies[index]!;
+    // `$((1 + 2))` is arithmetic.
+    const nested = body.startsWith('(') ? [] : shellCommandSegments(body, depth + 1);
+    if (nested?.[0]) nested[0].separators = [...separators, '(', ...nested[0].separators];
+    return nested;
+  };
+  for (const segment of splitSegments(tokenize(outer), true).segments) {
+    const { words, targets, inputs, stdin } = segment;
+    let { separators } = segment;
+    for (const { text } of [...words, ...targets, ...inputs, ...stdin]) {
+      for (const [, index] of text.matchAll(SUBSTITUTION_MARK)) {
+        const nested = readBody(Number(index), separators);
+        if (!nested) return undefined;
+        if (nested.length > 0) separators = [')'];
+        result.push(...nested);
+      }
+    }
+    const read = (word: Word | HeredocBody): ShellWord => ({
+      quoted: true,
+      expands: false,
+      ...word,
+      text: word.text.replace(SUBSTITUTION_MARK, (_, index) =>
+        files.has(Number(index)) ? PIPE_FILE : '$()',
+      ),
+      fills: [...word.text.matchAll(SUBSTITUTION_MARK)]
+        .map(mark => Number(mark[1]))
+        .filter(index => !files.has(index))
+        .map(index => bodies[index]!),
+    });
+    result.push({
+      words: words.map(read),
+      targets: targets.map(read),
+      inputs: inputs.map(read),
+      stdin: stdin.map(read),
+      piped: segment.consumer,
+      separators,
+    });
+  }
+  // One that no segment shows, such as the bound of a `for ((` loop, still runs.
+  for (const index of pending) {
+    const nested = readBody(index, [')']);
+    if (!nested) return undefined;
+    result.push(...nested);
+  }
+  return result;
 }
 
 /**
