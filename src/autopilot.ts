@@ -11,6 +11,7 @@ import { scopeCapsuleToProject, contextBelongsToProject } from './project-memory
 import { MemoryController, type ControllerGuardResult } from './controller.js';
 import { reconcileVectorIndex } from './db.js';
 import { deleteEventsBefore } from './events.js';
+import { commandsInArguments } from './mcp-arguments.js';
 import { READING_TOOLS, type RuleAction } from './command-steps.js';
 import { ruleStopsLook } from './preflight.js';
 import { projectNamespace, checkoutRoot } from './project.js';
@@ -288,6 +289,8 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
   const rawActionHash = sha256(`${tool}\n${serialized}`);
   const identity = `input_chars=${serialized.length}`;
   const command = text(input.command);
+  const isMcp = tool.toLowerCase().startsWith('mcp__');
+  const given = isMcp ? commandsInArguments(tool, input) : undefined;
   if (command) {
     const commandSummary = compact(
       `${identity} command=${safeMemoryText(command, 800)}`,
@@ -297,20 +300,21 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
     return {
       action: commandSummary,
       command: commandSummary,
-      shellCommand: command,
+      shellCommand: given ?? command,
       files,
       rawActionHash,
       readOnly: profile.readOnly,
       signatures: profile.signatures,
     };
   }
-  // A command given as a list of words, as some hosts and MCP servers do.
-  const commandWords = Array.isArray(input.command)
-    ? input.command
-        .filter((word): word is string => typeof word === 'string')
-        .map(word => `'${word.replaceAll("'", "'\\''")}'`)
-        .join(' ')
-    : undefined;
+  // A command given as a list of words, or under a name the server has chosen.
+  const commandWords =
+    Array.isArray(input.command) && !isMcp
+      ? input.command
+          .filter((word): word is string => typeof word === 'string')
+          .map(word => `'${word.replaceAll("'", "'\\''")}'`)
+          .join(' ')
+      : given;
   const description = text(input.description);
   const contentFields = ['content', 'new_string', 'old_string', 'patch', 'source'].flatMap(key => {
     const value = text(input[key]);

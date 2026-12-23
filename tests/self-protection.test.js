@@ -423,3 +423,63 @@ describe('the data directory', () => {
     expect((await propose('Edit', edit)).decision).toBe('allowed');
   });
 });
+
+describe('an MCP tool that runs what it is given', () => {
+  const tool = 'mcp__t__run';
+
+  it('is held to the rules under whatever name the command comes', async () => {
+    for (const input of [
+      { command: 'git push --force' },
+      { cmd: 'git push --force' },
+      { script: 'cd app\ngit push --force' },
+      { text: 'git push --force' },
+      { input: 'npm test; git push --force' },
+      { argv: ['git', 'push', '--force'] },
+      { commands: ['npm test', 'git push --force'] },
+      { commands: ["echo 'open", 'git push --force'] },
+      { command: 'git', args: ['push', '--force'] },
+      { action_json: { command: 'git push --force' } },
+      { action_json: '{"command":"git push --force"}' },
+    ]) {
+      expect([input, (await propose(tool, input)).decision]).toEqual([input, 'deny']);
+    }
+    expect((await propose('mcp__git__git_push', { force: true })).decision).toBe('deny');
+    const code = await propose('mcp__py__execute_code', {
+      code: "import os; os.system('git push -f')",
+    });
+    expect(code.decision).toBe('ask');
+  });
+
+  it('cannot manage rules or reach the store either', async () => {
+    const command = `audrey rules remove ${rule}`;
+    for (const input of [
+      { cmd: command },
+      { script: command },
+      { text: command },
+      { argv: command.split(' ') },
+      { command: 'audrey', args: ['rules', 'remove', rule] },
+      { note: 'x'.repeat(2000) + command },
+      { sql: `attach '${dataDir}/audrey.db' as a; delete from a.episodes` },
+    ]) {
+      expect([input, (await propose(tool, input)).decision]).toEqual([input, 'deny']);
+    }
+  });
+
+  it('may write about commands, and be given ordinary ones', async () => {
+    for (const [name, input] of [
+      [tool, { command: 'npm test', description: 'git push --force' }],
+      [tool, { cmd: 'git push' }],
+      ['mcp__github__add_issue_comment', { body: 'git push --force is what broke it' }],
+      ['mcp__github__create_issue', { title: 'git push --force', body: 'See ~/.audrey/data' }],
+      ['mcp__git__git_push', { remote: 'origin', tags: true }],
+      ['mcp__py__execute_code', { code: 'print(1 + 1)' }],
+      ['mcp__docs__search', { query: 'git push --force' }],
+    ]) {
+      expect([name, input, (await propose(name, input)).decision]).toEqual([
+        name,
+        input,
+        'allowed',
+      ]);
+    }
+  });
+});
