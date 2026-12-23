@@ -115,6 +115,8 @@ function quotedExpansionHidesOption(passed: string): boolean {
   );
 }
 
+const EMPTY_OR_ARITHMETIC = /\((?:\(|\s*\))/y;
+
 function tokenize(command: string): Token[] {
   const tokens: Token[] = [];
   const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; expands: boolean }> = [];
@@ -123,7 +125,20 @@ function tokenize(command: string): Token[] {
   let quoted = false;
   let expands = false;
   let hasWord = false;
+  let inCase = false;
   let i = 0;
+
+  // Whether the next word would be a command, keywords such as `then` aside.
+  function atCommandStart(): boolean {
+    let last = tokens.length - 1;
+    for (; last >= 0; last--) {
+      const token = tokens[last]!;
+      if (token.kind !== 'word') return token.kind === 'sep';
+      const { text, quoted: isQuoted } = token.word;
+      if (isQuoted || !(KEYWORDS.has(text) || text === 'time')) return false;
+    }
+    return true;
+  }
 
   function append(text: string, asPassed = text): void {
     buffer += text;
@@ -134,6 +149,9 @@ function tokenize(command: string): Token[] {
   function flush(): void {
     if (hasWord) {
       if (quotedExpansionHidesOption(passed)) expands = true;
+      if (!quoted && buffer === 'case' && atCommandStart()) inCase = true;
+      // PowerShell's `where {Remove-Item x}` runs what is in the braces.
+      if (!quoted && /^\{[^}]*$/.test(buffer)) tokens.push({ kind: 'subst' });
       tokens.push({ kind: 'word', word: { text: buffer, quoted, expands, passed } });
     }
     buffer = '';
@@ -169,6 +187,7 @@ function tokenize(command: string): Token[] {
         const start = ch === "'" ? i + 1 : i + 2;
         const end = ch === "'" ? indexOrEnd(command, "'", start) : ansiQuoteEnd(command, start);
         text += command.slice(start, end);
+        if (end >= command.length) tokens.push({ kind: 'subst' });
         i = Math.min(end + 1, command.length);
         wasQuoted = found = true;
         // What the escapes in `$'...'` spell is not decoded.
@@ -191,6 +210,7 @@ function tokenize(command: string): Token[] {
           text += c;
           i++;
         }
+        if (i >= command.length) tokens.push({ kind: 'subst' });
         i++;
         wasQuoted = found = true;
         continue;
@@ -242,6 +262,7 @@ function tokenize(command: string): Token[] {
     if (ch === "'") {
       const end = indexOrEnd(command, "'", i + 1);
       append(command.slice(i + 1, end));
+      if (end >= command.length) tokens.push({ kind: 'subst' });
       i = Math.min(end + 1, command.length);
       quoted = true;
       continue;
@@ -251,7 +272,9 @@ function tokenize(command: string): Token[] {
       const end = ansiQuoteEnd(command, i + 2);
       // An escaped quote inside ends the word somewhere else in shells that
       // have no `$'...'`.
-      if (command.slice(i + 2, end).includes("\\'")) tokens.push({ kind: 'subst' });
+      if (end >= command.length || command.slice(i + 2, end).includes("\\'")) {
+        tokens.push({ kind: 'subst' });
+      }
       append(`$${command.slice(i + 2, end)}`);
       i = Math.min(end + 1, command.length);
       quoted = expands = true;
@@ -291,6 +314,8 @@ function tokenize(command: string): Token[] {
         append(c, parameterStarts ? EXPANSION_MARK : c);
         i++;
       }
+      // Nothing says where a quote that is never closed was meant to end.
+      if (i >= command.length) tokens.push({ kind: 'subst' });
       i++;
       quoted = hasWord = true;
       continue;
@@ -387,10 +412,16 @@ function tokenize(command: string): Token[] {
       continue;
     }
 
-    // `name()` defines a function, which may take the name of a command that
-    // reads and be called by it further on. `((...))` is arithmetic.
-    if (ch === '(' && /^\((?:\(|\s*\))/.test(command.slice(i, i + 200))) {
-      tokens.push({ kind: 'subst' });
+    // Only where a command may start does `(` open a subshell. After a word it
+    // is a function definition, the list of zsh's `for x (a b)`, or a pattern,
+    // and in a `case` it is a pattern too. What a pattern holds is no command,
+    // a `#` in it starts no comment, and a zsh glob qualifier such as
+    // `*(e:'rm x':)` runs code. `()` is a function and `((...))` arithmetic.
+    if (ch === '(') {
+      EMPTY_OR_ARITHMETIC.lastIndex = i;
+      if (hasWord || inCase || !atCommandStart() || EMPTY_OR_ARITHMETIC.test(command)) {
+        tokens.push({ kind: 'subst' });
+      }
     }
 
     const separator = SEPARATOR_OPS.find(op => command.startsWith(op, i));
@@ -1567,13 +1598,13 @@ function valueIsInert(text: string): boolean {
   );
 }
 
-// `for x in words`, `select x in words` and `case word in pattern`, up to the
-// first separator. A loop over the positional parameters may put its body right
-// after the name (`for f do rm "$f"`). A function can take the name of a
-// command that reads.
+// `for x in words` and `case word in pattern`, up to the first separator. A
+// loop over the positional parameters may put its body right after the name
+// (`for f do rm "$f"`). A function can take the name of a command that reads,
+// and `select` puts whatever is typed into REPLY.
 function headerIsReadOnly([keyword, name, next, ...rest]: Word[]): boolean {
   if (keyword!.text === 'case') return true;
-  if (keyword!.text === 'function') return false;
+  if (keyword!.text !== 'for') return false;
   return (
     name !== undefined &&
     variableIsInert(name.text) &&
@@ -1612,7 +1643,12 @@ function declarationIsReadOnly(verb: string, args: string[]): boolean {
   });
 }
 
-function conditionIsReadOnly(args: string[]): boolean {
+// zsh takes a command straight after the condition: `if [[ -n x ]] rm y`.
+const CONDITION_END: Record<string, string> = { '[': ']', '[[': ']]' };
+
+function conditionIsReadOnly(verb: string, args: string[]): boolean {
+  const end = CONDITION_END[verb];
+  if (end && (args.at(-1) !== end || args.indexOf(end) !== args.length - 1)) return false;
   if (args.some(arg => holdsSubstitution(arg) || LAST_ARGUMENT.test(arg))) return false;
   // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included, and a
   // bare name stands for whatever that variable holds.
@@ -2079,7 +2115,7 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'test':
     case '[':
     case '[[':
-      return { readOnly: conditionIsReadOnly(args), signature: undefined };
+      return { readOnly: conditionIsReadOnly(verb, args), signature: undefined };
     case 'exit':
     case 'return':
     case 'break':
