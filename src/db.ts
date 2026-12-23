@@ -952,6 +952,47 @@ function runMigrations(db: Database): void {
   }
 }
 
+const PLANNER_STATISTICS_KEY = 'planner_statistics_at';
+const PLANNER_STATISTICS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Every plan is fast on a table this small, and statistics that call it tiny
+// would favour full scans for the rest of a day in which it may grow.
+const PLANNER_STATISTICS_MIN_EVENTS = 1000;
+
+function plannerStatisticsFresh(db: Database, now: Date): boolean {
+  const age = now.getTime() - Date.parse(readConfigText(db, PLANNER_STATISTICS_KEY));
+  return age >= 0 && age < PLANNER_STATISTICS_MAX_AGE_MS;
+}
+
+/**
+ * Refreshes the statistics SQLite plans memory_events queries with, at most
+ * once a day per store. Without them the planner reads the seven-day failure
+ * window through the outcome index, which matches most of the table: on a
+ * store of 378,000 events a Guard check took 205 ms, and 36 ms afterwards.
+ *
+ * Every open pays one config lookup. The first open of the day also scans
+ * the two indexes that choice is between, 21 MB on that store. Analysing the
+ * other indexes and tables as well read ten times as much for the same plan.
+ * Sampling instead (PRAGMA optimize, analysis_limit) did not change the plan.
+ *
+ * Returns whether the statistics were refreshed.
+ */
+export function refreshPlannerStatistics(db: Database, now: Date = new Date()): boolean {
+  if (plannerStatisticsFresh(db, now)) return false;
+  return db
+    .transaction(() => {
+      // Another process may have refreshed them while this one waited.
+      if (plannerStatisticsFresh(db, now)) return false;
+      writeConfigText(db, PLANNER_STATISTICS_KEY, now.toISOString());
+      const enough = db
+        .prepare('SELECT 1 FROM memory_events LIMIT 1 OFFSET ?')
+        .get(PLANNER_STATISTICS_MIN_EVENTS - 1);
+      if (!enough) return false;
+      db.exec('ANALYZE idx_memory_events_created; ANALYZE idx_memory_events_outcome');
+      return true;
+    })
+    .immediate();
+}
+
 /** Retry lock acquisition only; failed transactions roll back before retrying. */
 function retryBusy<T>(operation: () => T): T {
   const deadline = Date.now() + 5000;
@@ -1058,6 +1099,11 @@ export function createDatabase(
       }
     });
     retryBusy(() => initialize.immediate());
+    try {
+      refreshPlannerStatistics(db);
+    } catch {
+      // Statistics only make queries faster. A busy store keeps its old ones.
+    }
     return { db, migrated };
   } catch (error) {
     db.close();

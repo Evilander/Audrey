@@ -117,7 +117,7 @@ interface MemoryEventExportRow {
 }
 
 const TRANSIENT_CONFIG_KEY =
-  /^(?:vec_sync_|autopilot_|read_only_probe_failures_retired_at$|vec_index_reconciled_at$)/;
+  /^(?:vec_sync_|autopilot_|read_only_probe_failures_retired_at$|vec_index_reconciled_at$|planner_statistics_at$)/;
 
 interface ConfigRow {
   key: string;
