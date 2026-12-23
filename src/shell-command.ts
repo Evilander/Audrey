@@ -362,7 +362,7 @@ const KEYWORDS = new Set([
   'esac',
 ]);
 
-// Wrappers that run another command without side effects of their own.
+// Wrappers that run another command.
 const TRANSPARENT_PREFIXES = new Set(['time', 'nice', 'nohup', 'builtin', 'command', 'env']);
 const WRAPPER_VALUE_OPTIONS = new Set(['-C', '--chdir', '-u', '--unset', '-n', '--adjustment']);
 const WRAPPER_BARE_OPTIONS = new Set(['-i', '--ignore-environment', '-0', '--null', '-']);
@@ -1261,10 +1261,129 @@ const HARMLESS_VARIABLES = new Set([
   'PYTHONDONTWRITEBYTECODE',
 ]);
 
+// A subscript is arithmetic, which runs a `$(...)` inside it even when it was
+// quoted, so an assignment to an array element is never harmless.
 function assignmentIsHarmless(text: string): boolean {
-  const name = text.match(/^[A-Za-z_][A-Za-z0-9_]*/)?.[0];
+  const name = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\+?=/)?.[1];
   return name !== undefined && HARMLESS_VARIABLES.has(name);
 }
+
+// A loop variable, or a name given to `unset` or `declare`. An upper-case
+// name may be one that programs read (PATH, PAGER). zsh ties `path` and its
+// kin to the upper-case ones, and tools read a few lower-case names too.
+const SPECIAL_LOWERCASE_VARIABLE =
+  /^(?:(?:cd|f|mail|man|module_)?path|argv|histchars|prompt\d?|psvar|.*_proxy|(?:npm|pnpm|yarn|git)_.*)$/;
+
+function variableIsInert(name: string): boolean {
+  if (HARMLESS_VARIABLES.has(name) || /^[A-Z]$/.test(name)) return true;
+  return /^[a-z_][a-z0-9_]*$/.test(name) && !SPECIAL_LOWERCASE_VARIABLE.test(name);
+}
+
+// Text that a shell builtin doing arithmetic would run, though quotes kept
+// the shell from running it where it stands.
+function holdsSubstitution(text: string): boolean {
+  return /\$\(|`/.test(text);
+}
+
+// The words of a `for` list and of `set --` reach later commands as `"$x"`,
+// where the text no longer shows an option, a URL or a network file.
+function valueIsInert(text: string): boolean {
+  return (
+    !holdsSubstitution(text) &&
+    !/^[-+]|[{,]-|:\/\/|\/(?:dev|inet[46]?)\/(?:tcp|udp|raw)|^\$\\|^\$\{\w+[^\w}[]/.test(text)
+  );
+}
+
+// `for x in words`, `select x in words`, `case word in pattern` and
+// `function name`, up to the first separator. A loop over the positional
+// parameters may put its body right after the name (`for f do rm "$f"`), and
+// so may a function (`function ls while rm x`).
+function headerIsReadOnly([keyword, name, next, ...rest]: Word[]): boolean {
+  if (keyword!.text === 'case') return true;
+  if (keyword!.text === 'function') return next === undefined;
+  return (
+    name !== undefined &&
+    variableIsInert(name.text) &&
+    (next === undefined || (next.text === 'in' && rest.every(word => valueIsInert(word.text))))
+  );
+}
+
+const SHELL_OPTION_NAMES = wordSet(`
+  errexit errtrace functrace noclobber noexec noglob nounset pipefail verbose xtrace
+  dotglob extglob failglob globstar inherit_errexit lastpipe nocaseglob nocasematch nullglob
+`);
+
+// `set -k` turns later `NAME=value` arguments into environment variables,
+// `set -a` exports whatever is assigned, and zsh's `set -A path /x` assigns.
+function setIsReadOnly(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') return args.slice(i + 1).every(valueIsInert);
+    if (!/^[-+][CEefnuvx]*o?$/.test(arg)) return false;
+    if (arg.endsWith('o') && i + 1 < args.length && !SHELL_OPTION_NAMES.has(args[++i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function declarationIsReadOnly(verb: string, args: string[]): boolean {
+  const prints = args.some(arg => /^-[Ffp]+$/.test(arg));
+  // `local PATH` hides the real one, and an integer attribute rewrites it.
+  const namesAnything = prints || verb === 'export' || verb === 'readonly';
+  const flags = namesAnything ? /^-[AFafnp]+$/ : /^[-+][AFafgilnprtux]+$/;
+  return args.every(arg => {
+    if (flags.test(arg)) return true;
+    if (ASSIGNMENT.test(arg)) return assignmentIsHarmless(arg);
+    return namesAnything ? /^[A-Za-z_]\w*$/.test(arg) : variableIsInert(arg);
+  });
+}
+
+function conditionIsReadOnly(args: string[]): boolean {
+  if (args.some(holdsSubstitution)) return false;
+  // `[[ PATH=5 -eq 5 ]]` evaluates its operands, assignment included.
+  return !(
+    args.some(arg => /^-(?:eq|ne|lt|le|gt|ge)$/.test(arg)) &&
+    args.some(arg => /^[A-Za-z_]\w*\S*=/.test(arg))
+  );
+}
+
+const DATE_LONG_OPTIONS = wordSet(`
+  --date --debug --file --help --iso-8601 --reference --resolution --rfc-2822 --rfc-3339
+  --rfc-email --universal --utc --version
+`);
+const DATE_LONG_VALUE_OPTIONS = new Set(['--date', '--file', '--reference']);
+
+// `date 0101` sets the clock. A command that only prints has no operand but a
+// `+FORMAT`, unless BSD's `-j` says to parse the date and leave the clock.
+function dateIsReadOnly(args: string[]): boolean {
+  if (usesShortFlag(args, 's')) return false;
+  let parsesOnly = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg.startsWith('+')) continue;
+    if (!isFlag(arg)) {
+      if (!parsesOnly) return false;
+    } else if (arg.startsWith('--')) {
+      if (!DATE_LONG_OPTIONS.has(arg.split('=')[0]!)) return false;
+      if (DATE_LONG_VALUE_OPTIONS.has(arg)) i++;
+    } else {
+      const option = arg.match(/^-(?=.)([jnRu]*)(?:([dfrv])(.*)|I.*)?$/);
+      if (!option) return false;
+      if (option[1]!.includes('j')) parsesOnly = true;
+      if (option[2] && !option[3]) i++;
+    }
+  }
+  return true;
+}
+
+// `-F file` and `-b` set the name.
+const HOSTNAME_OPTIONS: OptionList = {
+  short: /^-[AIdfis]+$/,
+  long: wordSet(`
+    --all-fqdns --all-ip-addresses --domain --fqdn --help --ip-address --long --short --version
+  `),
+};
 
 // A verb given by path runs whatever sits at that path. An allow-list of
 // system directories was tried and dropped: `..` segments, case folding, and
@@ -1532,14 +1651,57 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
         signature: verb,
       };
     case 'printf':
-      // `printf -v PATH ...` assigns a variable later commands resolve through.
-      return { readOnly: !usesShortFlag(args, 'v'), signature: undefined };
+      // `printf -v PATH ...` assigns a variable later commands resolve through,
+      // and so does `%n`. zsh evaluates a number as arithmetic.
+      return {
+        readOnly:
+          !usesShortFlag(args, 'v') &&
+          !args.some(arg => holdsSubstitution(arg) || /%[-+ #0-9.*'hlLjzt]*n/.test(arg)),
+        signature: undefined,
+      };
     case 'history':
-      // `-w` and `-a` write the history list to a file.
-      return { readOnly: !usesShortFlag(args, 'wa'), signature: undefined };
+      // Only a count is safe: `-c` and `-d` clear entries, `-w` and `-a` write
+      // the history file, `-r`, `-n` and `-s` add to the list.
+      return {
+        readOnly: args.length === 0 || (args.length === 1 && /^-?\d+$/.test(args[0]!)),
+        signature: undefined,
+      };
     case 'jobs':
       // `jobs -x command` runs the command with job ids substituted.
-      return { readOnly: !usesShortFlag(args, 'x'), signature: undefined };
+      return { readOnly: args.every(arg => /^(?:-[lnprs]+|%.*)$/.test(arg)), signature: undefined };
+    case 'dirs':
+      return {
+        readOnly: args.every(arg => /^(?:-[lpv]+|[-+]\d+)$/.test(arg)),
+        signature: undefined,
+      };
+    case 'set':
+      return { readOnly: setIsReadOnly(args), signature: undefined };
+    case 'shopt':
+      return {
+        readOnly: args.every(arg => /^-[opqsu]+$/.test(arg) || SHELL_OPTION_NAMES.has(arg)),
+        signature: undefined,
+      };
+    case 'unset':
+      // Without PATH the shell looks for commands in the current directory.
+      return {
+        readOnly: args.every(arg => /^-[fv]$/.test(arg) || variableIsInert(arg)),
+        signature: undefined,
+      };
+    case 'test':
+    case '[':
+    case '[[':
+      return { readOnly: conditionIsReadOnly(args), signature: undefined };
+    case 'exit':
+    case 'return':
+    case 'break':
+    case 'continue':
+    case 'shift':
+    case 'wait':
+      // Some shells evaluate the operand as arithmetic; `wait -p` assigns.
+      return {
+        readOnly: args.every(arg => /^(?:-[fn]|-\d+|%?[-+]|%?[\w$?!#{}]+)$/.test(arg)),
+        signature: undefined,
+      };
     case 'alias':
       // Defining an alias rewrites what a later line's verb means.
       return { readOnly: args.every(arg => arg === '-p'), signature: undefined };
@@ -1548,11 +1710,9 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
     case 'typeset':
     case 'readonly':
     case 'local':
+      return { readOnly: declarationIsReadOnly(verb, args), signature: undefined };
     case 'let':
-      return {
-        readOnly: args.every(arg => !ASSIGNMENT.test(arg) || assignmentIsHarmless(arg)),
-        signature: undefined,
-      };
+      return { readOnly: false, signature: undefined };
     case 'uniq':
       return { readOnly: positional(args).length <= 1, signature: 'uniq' };
     case 'yq':
@@ -1561,12 +1721,12 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
         signature: 'yq',
       };
     case 'date':
-      return {
-        readOnly: !usesShortFlag(args, 's') && !args.some(arg => arg.startsWith('--set')),
-        signature: 'date',
-      };
+      return { readOnly: dateIsReadOnly(args), signature: 'date' };
     case 'hostname':
-      return { readOnly: positional(args).length === 0, signature: 'hostname' };
+      return {
+        readOnly: allowsOptions(args, HOSTNAME_OPTIONS) && operands(args).length === 0,
+        signature: 'hostname',
+      };
     case 'ss':
       return {
         readOnly: !usesShortFlag(args, 'K') && !args.some(arg => arg === '--kill'),
@@ -1668,7 +1828,7 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
     }
     // `for f in a b c`, `case $x in`: the remaining words are data.
     if (!first.quoted && ['for', 'case', 'select', 'function'].includes(first.text)) {
-      return { readOnly };
+      return { readOnly: readOnly && headerIsReadOnly(words) };
     }
     if (!first.quoted && ASSIGNMENT.test(first.text)) {
       peelAssignment(first);
@@ -1688,6 +1848,8 @@ function profileSegment(segment: Segment, options: ShellProfileOptions): VerbPro
     }
     if (TRANSPARENT_PREFIXES.has(verb) && words.length > 1) {
       words.shift();
+      // Run from a terminal, nohup writes the output to nohup.out.
+      if (verb === 'nohup') readOnly = false;
       // `env -C dir`, `env -u VAR`, `env -i`, `nice -n 5`: options that
       // only reshape the environment the real verb runs in. Anything else
       // (`env -S 'cmd'`) is left in verb position and fails closed.
@@ -1761,7 +1923,14 @@ const FLAG_SENSITIVE_VERBS = new Set([
   'dotnet',
   'tsc',
   'date',
+  'dirs',
+  'history',
   'hostname',
+  'jobs',
+  'set',
+  'shopt',
+  'unset',
+  'wait',
   'yq',
   'printf',
   'alias',
