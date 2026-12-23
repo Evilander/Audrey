@@ -687,7 +687,9 @@ describe('grounding and session changes', () => {
         symlinkSync(outside, join(cwd, '.claude'), 'junction');
       }
       process.chdir(cwd);
-      await expect(a.promote({ yes: true, projectDir: cwd })).rejects.toThrow(/symlink|outside/);
+      await expect(a.promote({ yes: true, allProjects: true, projectDir: cwd })).rejects.toThrow(
+        /symlink|outside/,
+      );
       expect(readFileSync(victim, 'utf8')).toBe('keep this');
       expect(existsSync(join(outside, 'rules'))).toBe(false);
     });

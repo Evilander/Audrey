@@ -13,6 +13,7 @@ import {
   PROMOTION_LEDGER_PREFIX,
 } from '../dist/src/events.js';
 import { existsSync, rmSync, mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const TEST_DIR = './test-events-data';
 
@@ -265,8 +266,8 @@ describe('memory_events CRUD', () => {
   it('recentFailures scopes to the project when cwd is provided', () => {
     // Distinct .git markers keep the fixtures from resolving up to this
     // repository's own project root.
-    const projectA = `${TEST_DIR}/project-a`;
-    const projectB = `${TEST_DIR}/project-b`;
+    const projectA = resolve(TEST_DIR, 'project-a');
+    const projectB = resolve(TEST_DIR, 'project-b');
     for (const dir of [projectA, projectB]) mkdirSync(`${dir}/.git`, { recursive: true });
 
     insertEvent(db, {
@@ -394,8 +395,8 @@ describe('memory_events CRUD', () => {
   });
 
   it('recentFailures does not let a success in another project extinguish a local streak', () => {
-    const projectA = `${TEST_DIR}/project-a`;
-    const projectB = `${TEST_DIR}/project-b`;
+    const projectA = resolve(TEST_DIR, 'project-a');
+    const projectB = resolve(TEST_DIR, 'project-b');
     for (const dir of [projectA, projectB]) mkdirSync(`${dir}/.git`, { recursive: true });
 
     insertEvent(db, {

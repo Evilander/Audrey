@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import { z } from 'zod';
 import { homedir, platform, tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -37,7 +40,13 @@ import {
   resolvePacketMode,
 } from '../src/autopilot.js';
 import { stripReservedTrustKeys, TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from '../src/trust.js';
-import { checkoutRoot } from '../src/project.js';
+import { placeCallerMemory, type CallerMemoryOptions } from '../src/project-memory.js';
+import {
+  absoluteDirectory,
+  checkoutRoot,
+  projectNamespace,
+  requestDirectory,
+} from '../src/project.js';
 import type {
   Affect,
   AudreyConfig,
@@ -50,6 +59,7 @@ import type {
 } from '../src/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  DEFAULT_AGENT,
   VERSION,
   SERVER_NAME,
   MCP_ENTRYPOINT,
@@ -61,8 +71,8 @@ import {
   resolveDataDir,
   resolveEmbeddingProvider,
   resolveLLMProvider,
-  DEFAULT_AGENT,
   resolveConfiguredAgent,
+  resolveServerProjectDir,
 } from './config.js';
 import {
   applyHostHookConfig,
@@ -76,6 +86,12 @@ import {
   type HostHookApplyResult,
 } from './hooks.js';
 import { rulesCommand } from './rules-cli.js';
+import {
+  claudeRegistrationAgent,
+  codexRegistrationAgent,
+  resolveCliAgent,
+  type CliAgent,
+} from './cli-agent.js';
 import {
   initializeEmbeddingProvider,
   isAdminToolsEnabled,
@@ -94,6 +110,7 @@ import {
   memoryRecallToolSchema,
   memoryReflexesToolSchema,
   memoryValidateToolSchema,
+  TOOL_DESCRIPTIONS,
 } from './tool-schemas.js';
 
 // Re-export the tool-validation and tool-schema public surface so existing
@@ -271,9 +288,9 @@ interface DreamTotals {
   agents: string[];
 }
 
-// The dream/reflect CLIs run under a utility agent name, but memories belong to
-// real agents (claude-code, codex, ...). Consolidate per owning agent so the
-// sweep actually touches stored episodes instead of the utility agent's empty set.
+// The dream CLI runs under a utility agent name, and reflect under one host's,
+// but the store holds memories of every agent (claude-code, codex, ...).
+// Consolidate per owning agent so the sweep covers all of them.
 async function dreamAcrossAgents(audrey: Audrey): Promise<DreamTotals> {
   const rows = audrey.db
     .prepare(
@@ -382,10 +399,12 @@ async function dream(): Promise<void> {
 async function ground(): Promise<void> {
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({ dataDir, agent: 'ground', embedding });
+  const identity = cliAgent(dataDir);
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
   try {
     const root = checkoutRoot(process.cwd());
     console.log(`[audrey] Grounding memories against ${root}`);
+    for (const line of agentLines(identity, '[audrey] ')) console.log(line);
     const report = audrey.ground({ projectRoot: root });
     if (report.checked === 0) {
       console.log('[audrey] No checkable claims recorded for this project yet.');
@@ -442,7 +461,8 @@ async function impact(): Promise<void> {
 
 async function greeting(): Promise<void> {
   const dataDir = resolveDataDir(process.env);
-  const contextArg = process.argv[3] || undefined;
+  const contextArg = process.argv.slice(3).find(arg => arg && !arg.startsWith('--'));
+  const allProjects = cliHasFlag('--all-projects');
 
   if (!existsSync(dataDir)) {
     console.log('[audrey] No data yet - fresh start.');
@@ -459,9 +479,10 @@ async function greeting(): Promise<void> {
     storedDimensions !== null &&
     storedDimensions === resolvedEmbedding.dimensions;
   const dimensions = storedDimensions || resolvedEmbedding.dimensions || 8;
+  const identity = cliAgent(dataDir);
   const audrey = new Audrey({
     dataDir,
-    agent: 'greeting',
+    agent: identity.agent,
     embedding: canUseResolvedEmbedding
       ? resolvedEmbedding
       : { provider: 'mock' as const, dimensions },
@@ -473,11 +494,14 @@ async function greeting(): Promise<void> {
     }
     const result = await audrey.greeting({
       context: canUseResolvedEmbedding ? contextArg : undefined,
+      projectNamespace: allProjects ? undefined : projectNamespace(process.cwd()),
+      includePrivate: cliHasFlag('--private'),
     });
     const health = audrey.memoryStatus();
 
     const lines: string[] = [];
     lines.push(`[Audrey v${VERSION}] Memory briefing`);
+    lines.push(...agentLines(identity));
     lines.push('');
 
     if (contextArg && !canUseResolvedEmbedding) {
@@ -511,7 +535,7 @@ async function greeting(): Promise<void> {
     if (result.principles?.length > 0) {
       lines.push('Learned principles:');
       for (const p of result.principles) {
-        lines.push(`  - ${p.content}`);
+        lines.push(`  - ${terminalText(p.content)}`);
       }
       lines.push('');
     }
@@ -520,7 +544,7 @@ async function greeting(): Promise<void> {
     if (result.identity?.length > 0) {
       lines.push('Identity:');
       for (const m of result.identity) {
-        lines.push(`  - ${m.content}`);
+        lines.push(`  - ${terminalText(m.content)}`);
       }
       lines.push('');
     }
@@ -530,7 +554,7 @@ async function greeting(): Promise<void> {
       lines.push('Recent memories:');
       for (const r of result.recent) {
         const age = timeSince(r.created_at);
-        lines.push(`  - [${age}] ${r.content.slice(0, 200)}`);
+        lines.push(`  - [${age}] ${terminalText(r.content, 200)}`);
       }
       lines.push('');
     }
@@ -539,7 +563,7 @@ async function greeting(): Promise<void> {
     if (result.unresolved?.length > 0) {
       lines.push('Unresolved threads:');
       for (const u of result.unresolved) {
-        lines.push(`  - ${u.content.slice(0, 150)}`);
+        lines.push(`  - ${terminalText(u.content, 150)}`);
       }
       lines.push('');
     }
@@ -548,9 +572,13 @@ async function greeting(): Promise<void> {
     if ((result.contextual?.length ?? 0) > 0) {
       lines.push(`Context-relevant memories (query: "${contextArg}"):`);
       for (const c of result.contextual!) {
-        lines.push(`  - [${c.type}] ${c.content.slice(0, 200)}`);
+        lines.push(`  - [${c.type}] ${terminalText(c.content, 200)}`);
       }
       lines.push('');
+    }
+
+    if (!allProjects && result.recent.length === 0 && result.principles.length === 0) {
+      lines.push('No memories to show for this project. --all-projects shows the rest.');
     }
 
     console.log(lines.join('\n'));
@@ -576,7 +604,7 @@ async function reflect(): Promise<void> {
 
   const config: AudreyConfig = {
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'reflect',
+    agent: cliAgent(dataDir).agent,
     embedding,
   };
 
@@ -606,7 +634,10 @@ async function reflect(): Promise<void> {
 
     if (turns && Array.isArray(turns) && turns.length > 0) {
       console.log(`[audrey] Reflecting on ${turns.length} conversation turns...`);
-      const reflectResult = await audrey.reflect(turns as Array<{ role: string; content: string }>);
+      const reflectResult = await audrey.reflect(
+        turns as Array<{ role: string; content: string }>,
+        { projectDir: process.cwd() },
+      );
       if (reflectResult.skipped) {
         console.log(`[audrey] Reflect skipped: ${reflectResult.skipped}`);
       } else {
@@ -752,19 +783,97 @@ export function formatInstallGuide(
   return lines.join('\n');
 }
 
-interface CliInvocation {
+export interface CliInvocation {
   command: string;
   argsPrefix: string[];
 }
 
-function resolveCliInvocation(command: 'claude' | 'codex'): CliInvocation | null {
-  if (platform() !== 'win32') return { command, argsPrefix: [] };
-  let candidates: string[];
+/** What host CLI detection needs from the machine, so it can be tested off Windows. */
+export interface CliProbe {
+  platform: NodeJS.Platform;
+  nodePath: string;
+  /** Paths `where.exe` prints for a command. Throws when there are none. */
+  where: (command: string) => string;
+  exists: (path: string) => boolean;
+  readText: (path: string) => string;
+  /** The first bytes of a file, without reading a whole executable. */
+  readStart: (path: string, length: number) => string;
+}
+
+function readStart(path: string, length: number): string {
+  const file = openSync(path, 'r');
   try {
-    candidates = execFileSync('where.exe', [command], {
+    const buffer = Buffer.alloc(length);
+    return buffer.toString('latin1', 0, readSync(file, buffer, 0, length, 0));
+  } finally {
+    closeSync(file);
+  }
+}
+
+const CLI_PROBE: CliProbe = {
+  platform: platform(),
+  nodePath: process.execPath,
+  where: command =>
+    execFileSync('where.exe', [command], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    }),
+  exists: existsSync,
+  readText: path => readFileSync(path, 'utf8'),
+  readStart,
+};
+
+/** The npm package behind each host CLI, and script names it has shipped without a usable bin. */
+const CLI_PACKAGES: Record<'claude' | 'codex', { path: string[]; scripts: string[] }> = {
+  claude: {
+    path: ['@anthropic-ai', 'claude-code'],
+    scripts: ['cli-wrapper.cjs', 'cli.js', 'index.js'],
+  },
+  codex: { path: ['@openai', 'codex'], scripts: ['bin/codex.js'] },
+};
+
+function isNativeExecutable(path: string): boolean {
+  return ['.exe', '.com'].includes(win32.extname(path).toLowerCase());
+}
+
+/**
+ * Claude Code publishes a text file as its .exe and swaps the binary in from
+ * an install script, which npm may have skipped. Windows cannot run the text.
+ */
+function isWindowsBinary(path: string, probe: CliProbe): boolean {
+  try {
+    return probe.readStart(path, 2) === 'MZ';
+  } catch {
+    return false;
+  }
+}
+
+function declaredBin(manifestPath: string, command: string, probe: CliProbe): string | undefined {
+  try {
+    const { bin } = JSON.parse(probe.readText(manifestPath)) as { bin?: unknown };
+    const entry = bin && typeof bin === 'object' ? (bin as Record<string, unknown>)[command] : bin;
+    return typeof entry === 'string' && entry ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How to start a host CLI. Windows cannot execute the shims npm puts on PATH
+ * without a shell, so an npm install is started from the entrypoint its
+ * package declares. npm builds the shims from that same bin field, which keeps
+ * this correct when a package moves its entrypoint: Claude Code went from a
+ * cli.js script to a native bin/claude.exe.
+ */
+export function resolveCliInvocation(
+  command: 'claude' | 'codex',
+  probe: CliProbe = CLI_PROBE,
+): CliInvocation | null {
+  if (probe.platform !== 'win32') return { command, argsPrefix: [] };
+  let candidates: string[];
+  try {
+    candidates = probe
+      .where(command)
       .split(/\r?\n/)
       .map(value => value.trim())
       .filter(Boolean);
@@ -772,22 +881,20 @@ function resolveCliInvocation(command: 'claude' | 'codex'): CliInvocation | null
     return null;
   }
 
-  const native = candidates.find(candidate =>
-    ['.exe', '.com'].includes(extname(candidate).toLowerCase()),
-  );
+  const native = candidates.find(isNativeExecutable);
   if (native) return { command: native, argsPrefix: [] };
 
-  const packageEntrypoints =
-    command === 'codex'
-      ? [['@openai', 'codex', 'bin', 'codex.js']]
-      : [
-          ['@anthropic-ai', 'claude-code', 'cli.js'],
-          ['@anthropic-ai', 'claude-code', 'index.js'],
-        ];
+  const { path, scripts } = CLI_PACKAGES[command];
   for (const candidate of candidates) {
-    for (const parts of packageEntrypoints) {
-      const entrypoint = join(dirname(candidate), 'node_modules', ...parts);
-      if (existsSync(entrypoint)) return { command: process.execPath, argsPrefix: [entrypoint] };
+    const packageDir = win32.join(win32.dirname(candidate), 'node_modules', ...path);
+    const bin = declaredBin(win32.join(packageDir, 'package.json'), command, probe);
+    for (const relative of [...(bin ? [bin] : []), ...scripts]) {
+      const entrypoint = win32.join(packageDir, relative);
+      if (!probe.exists(entrypoint)) continue;
+      if (!isNativeExecutable(entrypoint)) {
+        return { command: probe.nodePath, argsPrefix: [entrypoint] };
+      }
+      if (isWindowsBinary(entrypoint, probe)) return { command: entrypoint, argsPrefix: [] };
     }
   }
   return null;
@@ -913,49 +1020,103 @@ function isTransientNpxRuntime(entrypoint = MCP_ENTRYPOINT): boolean {
   return /[\\/]npm-cache[\\/]_npx[\\/]|[\\/]_npx[\\/]/i.test(entrypoint);
 }
 
-function mcpConfigPath(host: 'claude-code' | 'codex', scope: HookScope): string {
+function mcpConfigPath(
+  host: 'claude-code' | 'codex',
+  scope: HookScope,
+  projectDir = process.cwd(),
+): string {
   if (host === 'codex') {
     const codexHome =
       scope === 'project'
-        ? join(process.cwd(), '.codex')
+        ? join(projectDir, '.codex')
         : process.env['CODEX_HOME'] || join(homedir(), '.codex');
     return join(codexHome, 'config.toml');
   }
-  if (scope === 'project') return join(process.cwd(), '.mcp.json');
+  if (scope === 'project') return join(projectDir, '.mcp.json');
   return join(process.env['CLAUDE_CONFIG_DIR'] || homedir(), '.claude.json');
 }
 
-function hasMcpRegistration(host: 'claude-code' | 'codex', scope: HookScope): boolean {
-  const configPath = mcpConfigPath(host, scope);
-  if (!existsSync(configPath)) return false;
+/** The agent a registered Audrey MCP server runs as, or undefined when there is none. */
+function mcpRegistrationAgent(
+  host: 'claude-code' | 'codex',
+  scope: HookScope,
+  projectDir = process.cwd(),
+): string | undefined {
+  const configPath = mcpConfigPath(host, scope, projectDir);
+  if (!existsSync(configPath)) return undefined;
   const source = readFileSync(configPath, 'utf8');
   if (host === 'codex') {
     const escapedName = SERVER_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(
+    const registered = new RegExp(
       `^\\s*\\[mcp_servers\\.(?:${escapedName}|"${escapedName}"|'${escapedName}')\\]\\s*$`,
       'm',
     ).test(source);
+    return registered ? codexRegistrationAgent(source) : undefined;
   }
   try {
     const config = JSON.parse(source) as {
       mcpServers?: Record<string, unknown>;
       projects?: Record<string, { mcpServers?: Record<string, unknown> }>;
     };
-    if (scope !== 'local') {
-      return Object.prototype.hasOwnProperty.call(config.mcpServers ?? {}, SERVER_NAME);
+    const agentIn = (servers: Record<string, unknown> | undefined): string | undefined =>
+      Object.prototype.hasOwnProperty.call(servers ?? {}, SERVER_NAME)
+        ? claudeRegistrationAgent(servers?.[SERVER_NAME])
+        : undefined;
+    if (scope !== 'local') return agentIn(config.mcpServers);
+    const directory = canonicalHostPath(projectDir);
+    for (const [projectPath, project] of Object.entries(config.projects ?? {})) {
+      const agent =
+        canonicalHostPath(projectPath) === directory ? agentIn(project.mcpServers) : undefined;
+      if (agent) return agent;
     }
-    const cwd = canonicalHostPath(process.cwd());
-    return Object.entries(config.projects ?? {}).some(
-      ([projectPath, project]) =>
-        canonicalHostPath(projectPath) === cwd &&
-        Object.prototype.hasOwnProperty.call(project.mcpServers ?? {}, SERVER_NAME),
-    );
+    return undefined;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Cannot inspect Claude MCP config at ${configPath}: ${message}`, {
       cause: error,
     });
   }
+}
+
+function hasMcpRegistration(host: 'claude-code' | 'codex', scope: HookScope): boolean {
+  return mcpRegistrationAgent(host, scope) !== undefined;
+}
+
+/** The namespace the hooks and MCP server use for a directory. See cli-agent.ts. */
+function cliAgent(dataDir: string, cwd = process.cwd()): CliAgent {
+  return resolveCliAgent({
+    dataDir,
+    cwd,
+    registeredAgent: (host, scope, projectDir) => {
+      try {
+        return mcpRegistrationAgent(host, scope, projectDir);
+      } catch {
+        // The host cannot read this file either, so it registers no server.
+        return undefined;
+      }
+    },
+  });
+}
+
+/**
+ * Stored text for a terminal: one line that cannot move the cursor, start a
+ * line of its own or open a tag. Ampersands stay as they are, unlike in a
+ * packet, because saved commands are full of && and it forms no tag.
+ */
+function terminalText(value: string, maxChars = 800): string {
+  const line = value.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
+  const shown = line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+  return shown.replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+}
+
+function agentLines({ agent, others }: CliAgent, prefix = ''): string[] {
+  return [
+    `${prefix}Agent: ${terminalText(agent)}`,
+    ...others.map(
+      other =>
+        `${prefix}${terminalText(other)} also has memory for this project; set AUDREY_AGENT to that name to use it.`,
+    ),
+  ];
 }
 
 function canonicalHostPath(value: string): string {
@@ -2761,6 +2922,7 @@ export function registerShutdownHandlers(
 export function registerDreamTool(server: McpServer, audrey: Audrey): void {
   server.tool(
     'memory_dream',
+    TOOL_DESCRIPTIONS.memory_dream,
     {
       min_cluster_size: z.number().optional().describe('Minimum episodes per cluster (default 3)'),
       similarity_threshold: z
@@ -2959,7 +3121,11 @@ interface MemoryEncodeArgs {
   wait_for_consolidation?: boolean;
 }
 
-export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean) {
+export function buildMemoryEncodeHandler(
+  audrey: Audrey,
+  profileEnabled: boolean,
+  options: CallerMemoryOptions = {},
+) {
   return async ({
     content,
     source,
@@ -2972,17 +3138,24 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
   }: MemoryEncodeArgs) => {
     try {
       validateMemoryContent(content);
-      // memory_encode is an untrusted ingestion boundary: a caller-supplied context object
-      // must never be able to forge the Autopilot trust marker.
-      const safeContext = context ? stripReservedTrustKeys(context) : context;
+      // memory_encode is an untrusted ingestion boundary: a caller must never be able to
+      // forge the Autopilot trust marker, nor put a memory in every project's packet
+      // unless the operator has enabled admin tools.
+      const placed = placeCallerMemory(
+        { tags, context },
+        {
+          projectDir: options.projectDir ?? resolveServerProjectDir(),
+          allowGlobal: options.allowGlobal ?? isAdminToolsEnabled(),
+        },
+      );
       if (profileEnabled) {
         const { id, diagnostics, redaction } = await audrey.encodeWithDiagnostics({
           content,
           source,
-          tags,
+          tags: placed.tags,
           salience,
           private: isPrivate,
-          context: safeContext,
+          context: placed.context,
           affect,
           waitForConsolidation: wait_for_consolidation,
         });
@@ -2992,6 +3165,9 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
             content: storedEpisodeContent(audrey, id, content),
             source,
             private: isPrivate ?? false,
+            reach: placed.reach,
+            cwd: placed.context?.cwd,
+            notice: placed.notice,
             redaction,
           },
           diagnostics,
@@ -3000,10 +3176,10 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
       const { id, redaction } = await audrey.encodeDetailed({
         content,
         source,
-        tags,
+        tags: placed.tags,
         salience,
         private: isPrivate,
-        context: safeContext,
+        context: placed.context,
         affect,
         waitForConsolidation: wait_for_consolidation,
       });
@@ -3012,6 +3188,9 @@ export function buildMemoryEncodeHandler(audrey: Audrey, profileEnabled: boolean
         content: storedEpisodeContent(audrey, id, content),
         source,
         private: isPrivate ?? false,
+        reach: placed.reach,
+        cwd: placed.context?.cwd,
+        notice: placed.notice,
         redaction,
       });
     } catch (err) {
@@ -3171,7 +3350,12 @@ interface MemoryPreflightArgs {
   scope?: 'agent' | 'shared';
 }
 
-export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
+interface ServerProject {
+  /** The project a call is about when it names no directory. */
+  projectDir?: string;
+}
+
+export function buildMemoryGuardBeforeHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3196,7 +3380,7 @@ export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
       const decision = await audrey.beforeAction(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3217,7 +3401,7 @@ export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
   };
 }
 
-export function buildMemoryPreflightHandler(audrey: Audrey) {
+export function buildMemoryPreflightHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3238,7 +3422,7 @@ export function buildMemoryPreflightHandler(audrey: Audrey) {
       const preflight = await audrey.preflight(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3257,7 +3441,7 @@ export function buildMemoryPreflightHandler(audrey: Audrey) {
   };
 }
 
-export function buildMemoryReflexesHandler(audrey: Audrey) {
+export function buildMemoryReflexesHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3279,7 +3463,7 @@ export function buildMemoryReflexesHandler(audrey: Audrey) {
       const report = await audrey.reflexes(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3386,18 +3570,21 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_encode',
+    TOOL_DESCRIPTIONS.memory_encode,
     memoryEncodeToolSchema,
     buildMemoryEncodeHandler(audrey, profileEnabled),
   );
 
   server.tool(
     'memory_recall',
+    TOOL_DESCRIPTIONS.memory_recall,
     memoryRecallToolSchema,
     buildMemoryRecallHandler(audrey, profileEnabled),
   );
 
   server.tool(
     'memory_consolidate',
+    TOOL_DESCRIPTIONS.memory_consolidate,
     {
       min_cluster_size: z.number().optional().describe('Minimum episodes per cluster'),
       similarity_threshold: z.number().optional().describe('Similarity threshold for clustering'),
@@ -3415,7 +3602,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_introspect', {}, async () => {
+  server.tool('memory_introspect', TOOL_DESCRIPTIONS.memory_introspect, {}, async () => {
     try {
       return toolResult(audrey.introspect());
     } catch (err) {
@@ -3425,12 +3612,13 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_ground',
+    TOOL_DESCRIPTIONS.memory_ground,
     {
       cwd: z
         .string()
         .optional()
         .describe(
-          'Directory identifying the project to check against. Defaults to the server cwd.',
+          'Directory identifying the project to check against. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
         ),
     },
     async ({ cwd }) => {
@@ -3440,7 +3628,7 @@ async function main(): Promise<void> {
         // written — and reports the ones that stopped being true. Broken
         // memories are down-weighted and labelled on recall, never deleted.
         const report = audrey.ground({
-          projectRoot: checkoutRoot(cwd ?? process.cwd()),
+          projectRoot: checkoutRoot(absoluteDirectory(cwd ?? '.', resolveServerProjectDir())),
         });
         return toolResult(report, undefined, { escapeMarkup: true });
       } catch (err) {
@@ -3451,6 +3639,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_resolve_truth',
+    TOOL_DESCRIPTIONS.memory_resolve_truth,
     {
       contradiction_id: z.string().describe('ID of the contradiction to resolve'),
     },
@@ -3463,7 +3652,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_export', {}, async () => {
+  server.tool('memory_export', TOOL_DESCRIPTIONS.memory_export, {}, async () => {
     try {
       requireAdminTools();
       // Escaping only, no trust-framing wrapper: this payload is consumed by
@@ -3478,18 +3667,24 @@ async function main(): Promise<void> {
     }
   });
 
-  server.tool('memory_import', memoryImportToolSchema, async ({ snapshot }) => {
-    try {
-      requireAdminTools();
-      await audrey.import(snapshot);
-      return toolResult({ imported: true, stats: audrey.introspect() });
-    } catch (err) {
-      return toolError(err);
-    }
-  });
+  server.tool(
+    'memory_import',
+    TOOL_DESCRIPTIONS.memory_import,
+    memoryImportToolSchema,
+    async ({ snapshot }) => {
+      try {
+        requireAdminTools();
+        await audrey.import(snapshot);
+        return toolResult({ imported: true, stats: audrey.introspect() });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.tool(
     'memory_forget',
+    TOOL_DESCRIPTIONS.memory_forget,
     memoryForgetToolSchema,
     async ({ id, query, min_similarity, purge, all_agents }) => {
       try {
@@ -3520,18 +3715,25 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_validate', memoryValidateToolSchema, async ({ id, outcome }) => {
-    try {
-      const result = audrey.validate({ id, outcome });
-      if (!result) return toolResult({ validated: false, reason: `No memory found with id ${id}` });
-      return toolResult({ validated: true, ...result });
-    } catch (err) {
-      return toolError(err);
-    }
-  });
+  server.tool(
+    'memory_validate',
+    TOOL_DESCRIPTIONS.memory_validate,
+    memoryValidateToolSchema,
+    async ({ id, outcome }) => {
+      try {
+        const result = audrey.validate({ id, outcome });
+        if (!result)
+          return toolResult({ validated: false, reason: `No memory found with id ${id}` });
+        return toolResult({ validated: true, ...result });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.tool(
     'memory_decay',
+    TOOL_DESCRIPTIONS.memory_decay,
     {
       dormant_threshold: z
         .number()
@@ -3549,7 +3751,7 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_status', {}, async () => {
+  server.tool('memory_status', TOOL_DESCRIPTIONS.memory_status, {}, async () => {
     try {
       return toolResult(audrey.memoryStatus());
     } catch (err) {
@@ -3559,6 +3761,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_reflect',
+    TOOL_DESCRIPTIONS.memory_reflect,
     {
       turns: z
         .array(
@@ -3573,7 +3776,7 @@ async function main(): Promise<void> {
     },
     async ({ turns }) => {
       try {
-        return toolResult(await audrey.reflect(turns));
+        return toolResult(await audrey.reflect(turns, { projectDir: resolveServerProjectDir() }));
       } catch (err) {
         return toolError(err);
       }
@@ -3584,6 +3787,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_greeting',
+    TOOL_DESCRIPTIONS.memory_greeting,
     {
       context: z
         .string()
@@ -3603,6 +3807,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_observe_tool',
+    TOOL_DESCRIPTIONS.memory_observe_tool,
     {
       event: z
         .string()
@@ -3620,7 +3825,9 @@ async function main(): Promise<void> {
       output: z
         .unknown()
         .optional()
-        .describe('Tool output. Same redaction and storage policy as input.'),
+        .describe(
+          'Tool output. Hashed; unless retain_details is true only its first line is kept, redacted and truncated.',
+        ),
       outcome: z
         .enum(['succeeded', 'failed', 'blocked', 'skipped', 'unknown'])
         .optional()
@@ -3629,11 +3836,16 @@ async function main(): Promise<void> {
         .string()
         .optional()
         .describe('Short error description if the tool failed. Redacted and truncated to 2 KB.'),
-      cwd: z.string().optional().describe('Working directory at the time of the tool call'),
+      cwd: z
+        .string()
+        .optional()
+        .describe(
+          'Working directory at the time of the tool call. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
+        ),
       files: z
         .array(z.string())
         .optional()
-        .describe('File paths to fingerprint (size + mtime + content hash)'),
+        .describe('File paths under cwd to fingerprint (size + mtime)'),
       metadata: z
         .record(z.string(), z.unknown())
         .optional()
@@ -3667,7 +3879,7 @@ async function main(): Promise<void> {
           output,
           outcome,
           errorSummary: error_summary,
-          cwd,
+          cwd: requestDirectory(cwd, resolveServerProjectDir()),
           files,
           metadata,
           retainDetails: retain_details,
@@ -3689,6 +3901,7 @@ async function main(): Promise<void> {
 
   server.tool(
     'memory_recent_failures',
+    TOOL_DESCRIPTIONS.memory_recent_failures,
     {
       since: z.string().optional().describe('ISO timestamp lower bound (defaults to 7 days ago)'),
       limit: z
@@ -3718,31 +3931,49 @@ async function main(): Promise<void> {
     },
   );
 
-  server.tool('memory_capsule', memoryCapsuleToolSchema, buildMemoryCapsuleHandler(audrey));
+  server.tool(
+    'memory_capsule',
+    TOOL_DESCRIPTIONS.memory_capsule,
+    memoryCapsuleToolSchema,
+    buildMemoryCapsuleHandler(audrey),
+  );
 
-  server.tool('memory_preflight', memoryPreflightToolSchema, buildMemoryPreflightHandler(audrey));
+  server.tool(
+    'memory_preflight',
+    TOOL_DESCRIPTIONS.memory_preflight,
+    memoryPreflightToolSchema,
+    buildMemoryPreflightHandler(audrey),
+  );
 
   server.tool(
     'memory_guard_before',
+    TOOL_DESCRIPTIONS.memory_guard_before,
     memoryGuardBeforeToolSchema,
     buildMemoryGuardBeforeHandler(audrey),
   );
 
   server.tool(
     'memory_guard_after',
+    TOOL_DESCRIPTIONS.memory_guard_after,
     memoryGuardAfterToolSchema,
     buildMemoryGuardAfterHandler(audrey),
   );
 
-  server.tool('memory_reflexes', memoryReflexesToolSchema, buildMemoryReflexesHandler(audrey));
+  server.tool(
+    'memory_reflexes',
+    TOOL_DESCRIPTIONS.memory_reflexes,
+    memoryReflexesToolSchema,
+    buildMemoryReflexesHandler(audrey),
+  );
 
   server.tool(
     'memory_promote',
+    TOOL_DESCRIPTIONS.memory_promote,
     {
       target: z
         .enum(['claude-rules'])
         .optional()
-        .describe('Promotion target. Only claude-rules is implemented in PR 4 v1.'),
+        .describe('Promotion target. Only claude-rules is implemented.'),
       min_confidence: z
         .number()
         .min(0)
@@ -3768,7 +3999,7 @@ async function main(): Promise<void> {
         .boolean()
         .optional()
         .describe(
-          'If true (default), return candidates without writing. Pair with yes=true to actually write.',
+          'Return candidates without writing. Defaults to true unless yes is true; false writes.',
         ),
       yes: z
         .boolean()
@@ -3782,8 +4013,23 @@ async function main(): Promise<void> {
         .describe(
           'Absolute path to the project root where .claude/rules/ should be created. Defaults to process.cwd().',
         ),
+      all_projects: z
+        .boolean()
+        .optional()
+        .describe(
+          'Also take memories from other projects, or with no recorded project. Defaults to false.',
+        ),
     },
-    async ({ target, min_confidence, min_evidence, limit, dry_run, yes, project_dir }) => {
+    async ({
+      target,
+      min_confidence,
+      min_evidence,
+      limit,
+      dry_run,
+      yes,
+      project_dir,
+      all_projects,
+    }) => {
       try {
         requireAdminTools();
         const result = await audrey.promote({
@@ -3794,6 +4040,7 @@ async function main(): Promise<void> {
           dryRun: dry_run,
           yes,
           projectDir: project_dir,
+          allProjects: all_projects,
         });
         return toolResult(result);
       } catch (err) {
@@ -3922,7 +4169,8 @@ async function observeToolCli(): Promise<void> {
     args.metadataJson !== undefined ? parseMaybeJson(args.metadataJson) : stdinPayload?.metadata;
 
   const sessionId = args.sessionId ?? (stdinPayload?.session_id as string | undefined);
-  const cwd = args.cwd ?? (stdinPayload?.cwd as string | undefined);
+  const payloadCwd = typeof stdinPayload?.cwd === 'string' ? stdinPayload.cwd : undefined;
+  const cwd = resolve(args.cwd ?? payloadCwd ?? process.cwd());
 
   // Detect failure from Claude Code hook payload shape: tool_response often
   // includes a non-empty error or a success=false flag for failed tools.
@@ -3949,7 +4197,7 @@ async function observeToolCli(): Promise<void> {
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
   const audrey = new Audrey({
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'observe-tool',
+    agent: cliAgent(dataDir, cwd).agent,
     embedding,
   });
 
@@ -4388,6 +4636,7 @@ function formatPreToolUseHookOutput(
 
 function formatGuardDecision(
   result: GuardCliResult,
+  identity: CliAgent,
   { explain = false }: { explain?: boolean } = {},
 ): string {
   const display = guardDisplayDecision(result);
@@ -4395,6 +4644,7 @@ function formatGuardDecision(
   const lines: string[] = [];
   lines.push(`Audrey Guard: ${label}`);
   lines.push('');
+  lines.push(...agentLines(identity));
   lines.push(`Receipt: ${result.receipt_id}`);
   lines.push(`Reason: ${result.summary}`);
   lines.push(`Risk score: ${result.risk_score.toFixed(2)}`);
@@ -4455,19 +4705,19 @@ async function guardCli(): Promise<void> {
   const hookCwd = hookPayload && typeof hookPayload.cwd === 'string' ? hookPayload.cwd : undefined;
   const hookSummary = hookPayload ? summarizeToolInput(hookPayload, hookTool ?? args.tool) : null;
 
+  const cwd = resolve(args.cwd ?? hookCwd ?? process.cwd());
+
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({
-    dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'guard',
-    embedding,
-  });
+  const identity = cliAgent(dataDir, cwd);
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
 
   try {
     const result = await audrey.beforeAction(hookSummary?.action ?? args.action, {
       tool: hookTool ?? args.tool,
       sessionId: args.sessionId ?? hookSessionId,
-      cwd: args.cwd ?? hookCwd ?? process.cwd(),
+      cwd,
+      projectNamespace: projectNamespace(cwd),
       files:
         args.files.length > 0
           ? args.files
@@ -4485,7 +4735,7 @@ async function guardCli(): Promise<void> {
     } else if (args.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log(formatGuardDecision(result, { explain: args.explain }));
+      console.log(formatGuardDecision(result, identity, { explain: args.explain }));
     }
     const display = guardDisplayDecision(result);
     if (!args.hook && (display === 'block' || (args.failOnWarn && display === 'warn'))) {
@@ -4579,12 +4829,20 @@ async function guardAfterCli(): Promise<void> {
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
   const audrey = new Audrey({
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'guard',
+    agent: process.env['AUDREY_AGENT'] || DEFAULT_AGENT,
     embedding,
   });
 
   try {
+    // The outcome belongs to the agent that holds the receipt, which stays
+    // right when another agent has worked in the project since.
+    const receipt = audrey.db
+      .prepare('SELECT actor_agent FROM memory_events WHERE id = ?')
+      .get(args.receipt) as { actor_agent: string | null } | undefined;
     const result = audrey.afterAction({
+      ...(!process.env['AUDREY_AGENT'] && receipt?.actor_agent
+        ? { actorAgent: receipt.actor_agent }
+        : {}),
       receiptId: args.receipt,
       tool: args.tool ?? (stdinPayload?.tool_name as string | undefined),
       sessionId: args.sessionId ?? (stdinPayload?.session_id as string | undefined),
@@ -4609,6 +4867,7 @@ function parsePromoteArgs(argv: string[]): {
   dryRun?: boolean;
   yes?: boolean;
   projectDir?: string;
+  allProjects?: boolean;
   json?: boolean;
 } {
   const out: Record<string, unknown> = {};
@@ -4622,6 +4881,7 @@ function parsePromoteArgs(argv: string[]): {
     else if (token === '--dry-run') out.dryRun = true;
     else if (token === '--yes' || token === '-y') out.yes = true;
     else if (token === '--project-dir') out.projectDir = next();
+    else if (token === '--all-projects') out.allProjects = true;
     else if (token === '--json') out.json = true;
   }
   return out;
@@ -4632,11 +4892,8 @@ async function promoteCli(): Promise<void> {
 
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({
-    dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'promote',
-    embedding,
-  });
+  const identity = cliAgent(dataDir, args.projectDir ? resolve(args.projectDir) : process.cwd());
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
 
   try {
     const result = await audrey.promote({
@@ -4647,6 +4904,7 @@ async function promoteCli(): Promise<void> {
       dryRun: args.dryRun ?? !args.yes,
       yes: args.yes,
       projectDir: args.projectDir,
+      allProjects: args.allProjects,
     });
 
     if (args.json) {
@@ -4660,8 +4918,14 @@ async function promoteCli(): Promise<void> {
       ? `[audrey] promote (dry-run) - ${candidateLabel} for target "${result.target}"`
       : `[audrey] promote - wrote ${appliedLabel} to ${result.project_dir}`;
     console.log(header);
+    for (const line of agentLines(identity, '  ')) console.log(line);
+    if (result.other_projects > 0) {
+      const more = `${result.other_projects} more candidate${result.other_projects === 1 ? '' : 's'}`;
+      console.log(`  ${more} drew on other projects or on none; --all-projects includes them.`);
+    }
     if (result.candidates.length === 0) {
-      console.log('  (no candidates met the confidence/evidence thresholds)');
+      const source = result.other_projects > 0 ? ' from this project' : '';
+      console.log(`  (no candidates${source} met the confidence/evidence thresholds)`);
       return;
     }
     for (const c of result.candidates) {
@@ -4743,6 +5007,9 @@ const KNOWN_SUBCOMMANDS = [
   'promote',
   'impact',
   'rules',
+  // No branch of its own: it falls through to the MCP server, like no command.
+  // Client configs in circulation start the server this way.
+  'mcp',
 ] as const;
 
 async function chatgptAuthCli(): Promise<void> {
@@ -4810,16 +5077,16 @@ Commands:
   dream                         Run consolidation + decay sweep
   ground                        Re-check stored claims against the current project
   reembed                       Recompute vectors after dimension/provider change
-  greeting                      Emit session-start briefing (used by host hooks)
+  greeting [context]            Print this project's recent memories (--all-projects, --private)
   reflect                       End-of-session memory capture from stdin transcript
   observe-tool                  Record a tool-trace event (--event, --tool, --outcome)
   guard                         Check memory before an action (--json, --tool, --strict, --acknowledge-prior-failure)
   guard-after                   Record a guarded action outcome (--receipt, --outcome, --override-reason)
   impact                        Show closed-loop feedback metrics (--window N, --limit N, --json)
-  promote                       Promote rules from observed traces (--dry-run to preview)
+  promote                       Write this project's memories as rules (--dry-run, --yes, --all-projects)
   rules                         List the must-follow rules in this project (rules remove <id> to drop one)
 
-  (no command)                  Start the MCP stdio server (used by MCP hosts)
+  mcp, or no command            Start the MCP stdio server (used by MCP hosts)
 
 Common options:
   -h, --help                    Print this help and exit
@@ -4830,7 +5097,7 @@ Common options:
 
 Environment:
   AUDREY_DATA_DIR               Path to SQLite memory store (default: ~/.audrey/data)
-  AUDREY_AGENT                  Logical agent identity (default: local-agent)
+  AUDREY_AGENT                  Logical agent identity (default: the installed host's, else local-agent)
   AUDREY_EMBEDDING_PROVIDER     local | gemini | openai | mock
   AUDREY_LLM_PROVIDER           anthropic | openai (API) | chatgpt (subscription) | mock
   AUDREY_LLM_MODEL              Explicit provider model override
@@ -4841,7 +5108,7 @@ Environment:
   AUDREY_PACKET_MODE            off | relevant | always: memory the hooks add to the context (default: off)
   AUDREY_GUARD_CAUTIONS=on      Attach Guard's warnings to actions it lets through (default: off)
   AUDREY_HOOK_FAIL_CLOSED=1     Deny guarded actions when Audrey itself fails
-  AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes
+  AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes, and global memories
   AUDREY_ENABLE_SHARED_SCOPE=1  Allow explicit cross-agent REST recall
   AUDREY_PORT                   REST sidecar port (default: 7437)
   AUDREY_API_KEY                Bearer token required for non-loopback REST traffic

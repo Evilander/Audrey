@@ -1,6 +1,6 @@
 /**
- * Zod tool-input schemas for the MCP memory tools. These are pure schema
- * declarations consumed by the MCP server registration in index.ts and
+ * Descriptions and Zod tool-input schemas for the MCP memory tools. These are
+ * pure declarations consumed by the MCP server registration in index.ts and
  * re-exported from there for tests and embedders.
  */
 import { z } from 'zod';
@@ -11,6 +11,58 @@ import {
   VALID_TYPES,
   isNonEmptyText,
 } from './tool-validation.js';
+
+// What a connected model reads when choosing a tool. Every session pays for
+// this text in context, so say only what a caller needs: what the tool does,
+// when to use it, what it changes and which arguments matter.
+export const TOOL_DESCRIPTIONS = {
+  memory_encode:
+    "Save a fact, decision or lesson to this project's memory (context.cwd picks another). Known secret formats are redacted. A must-follow tag creates no enforced rule, and global-preference needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
+  memory_recall:
+    'Look something up: ranked matches from every project and, unless scope is "agent", every agent. Leaves out private and dormant memories. Changes only retrieval counts.',
+  memory_consolidate:
+    'Turn groups of similar episodes into semantic or procedural memories for this agent. Deletes nothing. An LLM provider, if set, receives non-private episode text. memory_dream includes this.',
+  memory_introspect:
+    'Count what is stored across all agents: memories by type, causal links, dormant items, contradictions and consolidation runs. Reads only. For index health use memory_status.',
+  memory_ground:
+    "Check that paths and package scripts this agent's memories name for a project (cwd) still exist, for example after renames. A memory with a broken claim ranks lower and is labelled, not deleted.",
+  memory_resolve_truth:
+    'Have the configured LLM settle an open contradiction listed by memory_capsule: one claim supersedes the other, or both stand under conditions. Changes both. Needs an LLM provider; refuses private claims.',
+  memory_export:
+    'Return the whole store as one JSON snapshot for backup or memory_import: all agents, private memories and the event log, so it can be very large. Reads only. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.',
+  memory_import:
+    'Load a memory_export snapshot into an empty store and embed it again. A store holding any memory or logged tool event is refused. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.',
+  memory_forget:
+    "Remove one memory by id or query (give exactly one). It is hidden but kept, as is anything consolidated from it, unless purge=true, which hard-deletes it and, for an episode, what was built from it. A query removes only the closest match above min_similarity, among this agent's memories unless all_agents is true. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
+  memory_validate:
+    "After acting on a recalled memory, report it used, helpful or wrong. Adjusts its salience and counters, which affects ranking; deletes nothing. Only this agent's memories can be rated.",
+  memory_decay:
+    "Make this agent's consolidated memories that fall under the confidence threshold dormant, which hides them from recall. Leaves episodes alone and deletes nothing. memory_dream includes this.",
+  memory_status:
+    'Store health: search index coverage, embedding warmup and errors from the last recall. Use when recall looks empty or wrong; for counts use memory_introspect. Reads only.',
+  memory_reflect:
+    'At the end of a session worth keeping, have the configured LLM pick lasting memories from the turns you pass and save them to this project, never globally. Known secret formats are redacted first. Saves nothing without an LLM provider.',
+  memory_dream:
+    'Maintenance for this agent: memory_consolidate, then memory_decay. Deletes nothing. An LLM provider, if set, receives non-private episode text.',
+  memory_greeting:
+    'Session-start overview when hooks have not injected memory: recent, principles, unresolved, mood and private (identity) entries from all projects, this agent only unless scope is "shared". Reads only, except that context adds matches and raises their retrieval counts.',
+  memory_observe_tool:
+    "Log a tool call and its outcome, without creating a memory, where Audrey's hooks are not installed. Keeps hashes of input and output plus the error and first output line, redacted; whole payloads only with retain_details. Failures show in memory_recent_failures and memory_capsule.",
+  memory_recent_failures:
+    'See what has been failing: tools with no success since, with count, last error and times. Any later success of a tool clears its earlier failures. This agent only, 7 days back by default; cwd narrows to one project. Reads only.',
+  memory_capsule:
+    'Briefing for a task when hooks have not injected memory: matches for the query sorted into rules, facts, preferences, procedures, risks (with recent tool failures) and contradictions. This agent only unless scope is "shared". Memories come from all projects; cwd narrows only tool failures. Changes only retrieval counts.',
+  memory_preflight:
+    'Check a planned action against memory: go, caution or block (block only if strict), with warnings. Gives no receipt and does not block repeated failures as memory_guard_before does. Logs an event only if record_event is true and tool is given.',
+  memory_guard_before:
+    "Before a side effect that Audrey's hooks do not guard, check it and open a receipt. Pass the exact command as action, with tool and cwd, so that repeating a recent failure can be blocked (acknowledge_prior_failure overrides that). Logs an event. Nothing enforces a block, so do not run a blocked action. Afterwards call memory_guard_after.",
+  memory_guard_after:
+    "Log a guarded action's outcome, once per receipt_id, and apply any evidence_feedback to the cited memories. Set outcome (default unknown): only a logged failure can block a repeat. With success_checks, pass output. Success on a blocked receipt needs override_reason and is refused after a repeat-failure block.",
+  memory_reflexes:
+    'The memory_preflight check as short trigger-and-response rules marked guide, warn or block, for when you want instructions rather than a report. Gives no receipt. Logs an event only if record_event is true and tool is given.',
+  memory_promote:
+    "Write this project's well-supported consolidated memories as Claude Code rules (.claude/rules/*.md). all_projects adds those from elsewhere. Lists candidates only, unless dry_run is false, or yes is true and dry_run unset. project_dir must be inside the server's working directory or AUDREY_PROMOTE_ROOTS. Needs AUDREY_ENABLE_ADMIN_TOOLS=1.",
+} as const;
 
 export const memoryEncodeToolSchema = {
   content: z
@@ -157,7 +209,12 @@ export const memoryPreflightToolSchema = {
     .string()
     .optional()
     .describe('Session identifier for grouping the optional preflight event.'),
-  cwd: z.string().optional().describe('Working directory for the action.'),
+  cwd: z
+    .string()
+    .optional()
+    .describe(
+      'Working directory for the action. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
+    ),
   files: z
     .array(z.string())
     .optional()
@@ -278,7 +335,9 @@ export const memoryGuardAfterToolSchema = {
   output: z
     .unknown()
     .optional()
-    .describe('Tool output. Same redaction and storage policy as input.'),
+    .describe(
+      'Tool output. Hashed; unless retain_details is true only its first line is kept, redacted and truncated.',
+    ),
   outcome: z
     .enum(['succeeded', 'failed', 'blocked', 'skipped', 'unknown'])
     .optional()
@@ -291,7 +350,7 @@ export const memoryGuardAfterToolSchema = {
   files: z
     .array(z.string())
     .optional()
-    .describe('File paths to fingerprint (size + mtime + content hash).'),
+    .describe('File paths under cwd to fingerprint (size + mtime).'),
   metadata: z
     .record(z.string(), z.unknown())
     .optional()
