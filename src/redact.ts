@@ -12,6 +12,18 @@
  * leaking a real credential into long-lived memory.
  */
 
+import { commandPasswords, type CommandPassword } from './command-passwords.js';
+import {
+  closesText,
+  endOfBackticks,
+  endOfLine,
+  endOfParens,
+  endOfQuote,
+  isInsideQuote,
+  quoteAt,
+  unquote,
+} from './quoted-text.js';
+
 export type RedactionClass =
   | 'aws_access_key'
   | 'openai_api_key'
@@ -39,15 +51,26 @@ export type RedactionClass =
   | 'high_entropy_secret'
   | 'passphrase';
 
-interface RedactionRule {
+interface PatternRule {
   readonly class: RedactionClass;
   readonly pattern: RegExp;
   readonly replacement: (match: string, ...groups: string[]) => string;
-  /** The pattern ends where a value starts. What ends that beside whitespace. */
-  readonly stops?: string;
+  /**
+   * The pattern ends where a value starts. The index where that value ends, or
+   * -1 if there is none after all. `name` is where the match begins.
+   */
+  readonly endOfValue?: (text: string, start: number, name: number) => number;
   /** Whether the text on both sides of a match shows that it is no secret. */
   readonly exempt?: (match: string, before: string, after: string) => boolean;
 }
+
+/** A rule that reads the text itself, and calls `replace` for each secret in it. */
+interface ReadingRule {
+  readonly class: RedactionClass;
+  readonly find: (text: string, replace: () => string) => string;
+}
+
+type RedactionRule = PatternRule | ReadingRule;
 
 export interface RedactionHit {
   class: RedactionClass;
@@ -69,115 +92,35 @@ function tokenPlaceholder(className: RedactionClass, match: string): string {
 const MARKER_SYMBOL = /[\uE000-\uF8FF]/g;
 const MARKER = /\[REDACTED:[a-z_]+(?::[A-Za-z0-9]{4})?\]/g;
 
-/** The end of one string in JSON or code, `between`, and the start of the next. */
-function nextString(between: string): string {
-  return ['"', "'", '\\\\"', '\\x60'].map(quote => `${quote}${between}${quote}`).join('|');
-}
-
-// Where one command-line argument starts, and where an assigned value of at
-// least four characters does. endOfValue finds the rest of it. The quote after
-// -p in `sh -c "mysql -p"` ends the command and starts no argument.
-const ARGUMENT = String.raw`(?!\\?["'][)}\],:]*(?:\s|$)|${nextString('[)}\\],:]+')})(?=\\?["']\S|\x60[\w/$][^\x60\n]+\x60|[^\s"'|;&\x60\\]|\\[^\n"'])`;
-const ASSIGNED = String.raw`(?=(?:\\?["'])?[^\s"'&]{4}|"[^"\n]{4}|'[^'\n]{4}|\\"[^"\n]{4})`;
-// What ends each of them, beside whitespace.
-const ARGUMENT_STOPS = '|;&`';
-const ASSIGNED_STOPS = '&';
-
-// A longer command substitution counts as cut off.
-const MAX_SUBSTITUTION = 4000;
-
 /**
- * The index after the bracket that closes the one at `start`, or -1. A quote
- * that does not close either ends the search at every level, which keeps the
- * time in proportion to the length.
+ * Where the value that starts at `start` ends: after its quotes, or where
+ * `isEnd` says, at whitespace at the latest. A quote with a word right after it
+ * goes on with the value, and what a substitution holds is part of it, to the
+ * end of the line if the substitution is cut off.
  */
-function endOfParens(text: string, start: number, limit: number): number {
-  let depth = 0;
-  for (let i = start; i < limit; i++) {
-    const char = text.charAt(i);
-    if (char === '\\') i++;
-    else if (char === '(') depth++;
-    else if (char === ')' && --depth === 0) return i + 1;
-    else if (char === '"' || char === "'") {
-      const end = endOfQuote(text, i, limit, 'substitution');
-      if (end === -1) return -1;
-      i = end - 1;
-    }
-  }
-  return -1;
-}
-
-/**
- * The index after the quote that closes the one at `start`, or -1. Double
- * quotes hold escapes and substitutions, and single quotes hold one of their own
- * as '\'' or '"'"'.
- */
-function endOfQuote(
+function endOfValue(
   text: string,
   start: number,
-  limit: number,
-  inside: 'line' | 'substitution' = 'line',
+  isEnd: (text: string, at: number) => boolean,
 ): number {
-  const quote = text.charAt(start);
-  let isCutOff = false;
-  for (let i = start + 1; i < limit; i++) {
-    const char = text.charAt(i);
-    if (char === quote) {
-      const isHeld = quote === "'" && (text.startsWith(`'\\''`, i) || text.startsWith(`'"'"'`, i));
-      if (!isHeld) return i + 1;
-      i = text.indexOf("'", text.indexOf("'", i + 1) + 1);
-    } else if (char === '\n' && inside === 'line') {
-      return -1;
-    } else if (quote === '"' && char === '\\') {
-      i++;
-    } else if (quote === '"' && !isCutOff && text.startsWith('$(', i)) {
-      const end = endOfParens(text, i + 1, Math.min(limit, i + MAX_SUBSTITUTION));
-      if (end !== -1) i = end - 1;
-      else if (inside === 'substitution') return -1;
-      else isCutOff = true;
-    }
-  }
-  return -1;
-}
-
-/** The same for the \" of a command that is itself quoted. */
-function endOfEscapedQuote(text: string, start: number): number {
-  const closing = /(?<!\\)(\\+)"|\n/g;
-  closing.lastIndex = start + 1;
-  for (let found = closing.exec(text); found?.[1]; found = closing.exec(text)) {
-    if (found[1].length === 1) return closing.lastIndex;
-  }
-  return -1;
-}
-
-/**
- * Where the value that starts at `start` ends: after its quotes, or at
- * whitespace or one of `stops`. A quote with a word right after it goes on with
- * the value, and what a substitution holds is part of it, to the end of the line
- * if the substitution is cut off. This is no pattern, because a crafted text can
- * make one scan the same part again and again.
- */
-function endOfValue(text: string, start: number, stops: string): number {
-  const quote = /^\\?["']/.exec(text.slice(start, start + 2))?.[0] ?? '';
-  let end = -1;
-  if (quote.length === 1) end = endOfQuote(text, start, text.length);
-  else if (quote === '\\"') end = endOfEscapedQuote(text, start);
-  if (end !== -1 && !/^(?:\w|:["']\w)/.test(text.slice(end, end + 3))) return end;
+  const quote = quoteAt(text, start);
+  let end = quote ? endOfQuote(text, start, quote) : -1;
+  if (end !== -1 && !/^(?:\w|:?["']\w)/.test(text.slice(end, end + 3))) return end;
   let i = end === -1 ? start + quote.length : end;
   while (i < text.length) {
     const char = text.charAt(i);
     const next = text.charAt(i + 1);
     if (char === '$' && next === '(') {
-      end = endOfParens(text, i + 1, Math.min(text.length, i + MAX_SUBSTITUTION));
+      end = endOfParens(text, i + 1);
       if (end === -1) return endOfLine(text, i);
       i = end;
-    } else if (char === '`' && /[\w/$]/.test(next) && closesOnLine(text, i)) {
-      i = text.indexOf('`', i + 1) + 1;
-    } else if (/\s/.test(char) || stops.includes(char)) {
+    } else if (char === '`' && endOfBackticks(text, i) !== -1) {
+      i = endOfBackticks(text, i);
+    } else if (/\s/.test(char) || isEnd(text, i)) {
       break;
     } else if (char === '"' || char === "'") {
       if (!/\w/.test(next)) break;
-      end = endOfQuote(text, i, text.length);
+      end = endOfQuote(text, i, char);
       i = end === -1 ? i + 1 : end;
     } else if (char === '\\') {
       if (next === '' || next === '\n') break;
@@ -187,90 +130,92 @@ function endOfValue(text: string, start: number, stops: string): number {
       i++;
     }
   }
-  return i;
+  return Math.min(i, text.length);
 }
 
-function endOfLine(text: string, start: number): number {
-  const end = text.indexOf('\n', start);
-  return end === -1 ? text.length : end;
+/** The end of the command-line argument at `start`, or -1 if none starts there. */
+function endOfArgument(text: string, start: number): number {
+  const char = text.charAt(start);
+  const quote = quoteAt(text, start);
+  if (quote) {
+    if (closesText(text, start, quote)) return -1;
+    if (!/\S/.test(text.charAt(start + quote.length)) && endOfQuote(text, start, quote) === -1) {
+      return -1;
+    }
+  } else if (!/[^\s|;&\x60]/.test(char) && !(char === '`' && endOfBackticks(text, start) !== -1)) {
+    return -1;
+  }
+  return endOfValue(text, start, (_text, at) => '|;&`'.includes(text.charAt(at)));
 }
 
-/** Whether the backtick at `start` has another one after it on its line. */
-function closesOnLine(text: string, start: number): boolean {
-  const end = text.indexOf('`', start + 1);
-  return end !== -1 && !text.slice(start, end).includes('\n');
+/** Whether the "&" at `at` is one between two fields of a URL or two commands. */
+function isFieldEnd(text: string, at: number): boolean {
+  return (
+    text.charAt(at) === '&' &&
+    /^&(?:amp;)?(?:$|[&\s]|[\w.%[\]-]{1,64}=)/.test(text.slice(at, at + 72))
+  );
 }
-
-// The rest of one simple command, across backslash-newlines. A separator ends
-// it unless it is quoted, and so does "&" unless it joins two characters, as in
-// a URL or 2>&1. Bounded, since tool output can repeat a command name often
-// enough to make this quadratic. No two alternatives may match at one place, or
-// a crafted line would take exponential time.
-const SAME_COMMAND = String.raw`(?:[^\n|;&\\"']|\\[\s\S]|&(?=>)|(?<=[^\s&])&(?=[^\s&>])|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|"(?!(?:[^"\\\n]|\\.)*")|'(?![^'\n]*')){0,500}?`;
-
-// Options with a value, and the ones in front of them that have none. Only a
-// value that starts with "-" could be read both ways, and none may.
-const CONTAINER_VALUE = String.raw`(?:-[a-zA-Z]*[ehlmnpuvw]|--(?:name|hostname|network|net|network-alias|link|volume|volumes-from|mount|env|env-file|label|user|workdir|publish|namespace|container|context|platform|restart|memory|cpus|add-host|ip|index))`;
-const CONTAINER_OPTIONS = String.raw`(?:${CONTAINER_VALUE}\s+[^\s-]\S*\s+|-\S+\s+){0,30}`;
-const CONTAINER_COMMAND = String.raw`\b(?:docker|podman|nerdctl|kubectl|oc|(?:docker|podman)-compose)(?:\.exe)?\s(?:[^\n|;&"']{0,100}\s)?`;
-const SSH_OPTIONS = String.raw`(?:-[46AaCfGgKkMNnqsTtVvXxYy]+\s+|-[BbcDEeFIiJLlmOoPpQRSWw](?:\S+|\s+[^\s-]\S*)\s+){0,30}`;
-// The start of a command, where its program is named.
-const COMMAND_START = String.raw`(?:^|[\n|;&("'\x60]|[$#%>]\s)\s*(?:sudo\s+|xargs\s+)?(?:[\w.~-]*\/)*`;
-// The name is run after all: the word before it says so, or the options after
-// it are a client's. A line of prose can start with "find" too.
-const RUNS_AFTER_ALL = String.raw`(?<!\b(?:and|by|exec|is|or|ran|run|running|then|try|use|using|via|was|with)\s+)(?!\S{1,200}\s+-(?:[uhDP]|-user|-host|-port))`;
-
-// A published port or a numeric uid:gid, which docker takes under the same
-// letters as the programs below take a password. It is docker's own only among
-// docker's options, or right after the image, where people misplace a port.
-const NUMBER_PAIR = String.raw`(?:[\d.]+:)?\d+:\d+(?:\/[a-z]+)?(?!\S)`;
-const DOCKER_RUN = String.raw`\b(?:docker|podman|nerdctl)(?:\.exe)?\s(?:[^\n|;&"']{0,100}\s)?(?:run|create)\s+${CONTAINER_OPTIONS}`;
-
-// Where the name of a program is an argument instead: the container in
-// `docker run --name mongo -p 8081`. Anywhere else a program is taken to run,
-// since a wrapper this list does not know would otherwise hide a password. The
-// text looked at around a name is bounded, since every name is looked at.
-const NAMES_ARGUMENT = [
-  // The value of an option, or the container, that docker and kubectl take.
-  String.raw`\s--?i?name(?:\s+|=)\S{0,200}`,
-  String.raw`${CONTAINER_COMMAND}(?:run|create|exec)\s+${CONTAINER_OPTIONS}${CONTAINER_VALUE}(?:\s+|=)\S{0,200}`,
-  String.raw`${CONTAINER_COMMAND}exec\s+${CONTAINER_OPTIONS}`,
-  String.raw`${DOCKER_RUN}[^\s"']{0,200}(?=\S{1,200}\s+-p\s*${NUMBER_PAIR})`,
-  String.raw`${DOCKER_RUN}--entrypoint(?:\s+|=)\S{0,200}(?=\S{1,200}\s+(?:-[pu]\s*|--(?:publish|user)[\s=])${NUMBER_PAIR})`,
-  // The host ssh connects to.
-  String.raw`\bssh\s+${SSH_OPTIONS}`,
-  // An operand of a command that runs no other program.
-  String.raw`${COMMAND_START}(?:find|fd|ls|cp|mv|rm|mkdir|rmdir|touch|chown|chmod|tar|rsync|scp|grep|egrep|rg|ag|which|whereis|man|pgrep|pkill|killall|nmap|du|stat|git)\s(?:(?!-(?:exec|ok)(?:dir)?\s|\\n)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
-  // A package, a service or a container that is managed, not run.
-  String.raw`${COMMAND_START}(?:docker|podman|docker-compose|kubectl|systemctl|service|brew|apt|apt-get|yum|dnf|apk|pacman|choco|winget|npm|pnpm|yarn|pip3?|uv|gem|helm)\s+(?:(?!(?:run|exec)\s|\S{0,200}\\n)[^\s|;&"'\x60()]+\s+){0,8}(?:install|i|add|remove|rm|uninstall|upgrade|update|start|stop|restart|reload|status|enable|disable|up|down|logs|pull|push|build|inspect|describe|get|delete|scale|rollout|info|search)\s(?:(?!\\n)[^\n|;&"'\x60()]){0,200}${RUNS_AFTER_ALL}`,
-].join('|');
 
 /**
- * A program and the arguments up to one of its options. The program can be
- * quoted with its path, and the path can be a Windows one. The arguments can be
- * an array too, as in ['mysql', '-uroot', '-psecret'].
+ * The end of the value that is assigned at `start`, or -1. The quotes can stand around
+ * the name and the value together, as in -e "NAME=value", and then the value
+ * goes on to the closing one.
  */
-function programOption(names: string, option: string): string {
-  const name = String.raw`(?:${names})(?:\.(?:exe|cmd|bat))?`;
-  return String.raw`(?:(?<![\w.@-])|(?<=\\[nrt]))(?=${name}\\?["'\x60]?[\s,])(?<!${NAMES_ARGUMENT})${name}(?=\W)${SAME_COMMAND}(?<=[\s"'])["']?${option}`;
+function endOfAssigned(text: string, start: number, name: number): number {
+  const opening = quoteAt(text, start);
+  if (!/\S/.test(text.charAt(start)) || (opening && closesText(text, start, opening))) return -1;
+  // The value was replaced before, and the next field follows.
+  if (/^[\uE000-\uF8FF]["']?[,)\]}]/.test(text.slice(start, start + 3))) return -1;
+  const item = CODE_ITEM.exec(text.slice(start, start + 200))?.[0];
+  if (item) return start + item.length;
+  const end = endOfValue(text, start, isFieldEnd);
+  const around = startOfWholeArgument(text, name);
+  if (around === -1 || /["']/.test(text.slice(name, start) + text.charAt(end - 1))) return end;
+  const quote = quoteAt(text, around);
+  const close = endOfQuote(text, around, quote) - quote.length;
+  if (close <= end || holdsMore(text.slice(end, close))) return end;
+  return isPasswordPlaceholder(splitClosing(text.slice(start, end))[0], true) ? end : close;
 }
 
-// What stands between an option and its value.
-const OPTION_GAP = String.raw`(?:\s+|\\?["'],\s*)`;
+// What a variable holds under a name, config["password"], or in a template.
+const CODE_TEMPLATE = /^f(["'])\{[\w.]+\}\1$/;
+const CODE_ITEM = /^[a-z_]\w*(?:\[(["'])[a-z_-]+\1\])+(?=$|[\s,;)\]}])/i;
+
+/**
+ * Whether the quotes around "name=value" hold more than that, given what
+ * follows the value: another field, or the rest of a command.
+ */
+function holdsMore(rest: string): boolean {
+  if (/^\s+[\w.-]+\s*=|^\s*(?:;|&&|\|\|?)\s/.test(rest)) return true;
+  return /^\s+[\w./-]+\s/.test(rest) && /\s--?[a-z]/i.test(rest);
+}
+
+/** The index of the quote right before the word at `name`, if it opens an argument. */
+function startOfWholeArgument(text: string, name: number): number {
+  const word = /[\w.-]*$/.exec(text.slice(Math.max(0, name - 100), name))?.[0] ?? '';
+  const quote = /\\*["']$/.exec(
+    text.slice(Math.max(0, name - word.length - 8), name - word.length),
+  );
+  if (!quote) return -1;
+  const at = name - word.length - quote[0].length;
+  const before = text.slice(Math.max(0, at - 200), at);
+  // After a colon it is a text in JSON, and after "(" one in code.
+  if (!/(?:^|[\s,[])$/.test(before) || /[:=(]\s*$/.test(before)) return -1;
+  return HOLDS_COMMAND.test(before) ? -1 : at;
+}
+
+// What stands before a string that is a whole command: sh -c, ssh host.
+const HOLDS_COMMAND = /(?:^|[\s"'])-[a-z]*c["']?,?\s*$|\b(?:eval|ssh\b[^\n"']*|su\b[^\n"']*)\s*$/;
+
+// What stands between an option and its value, also in a list of strings, one
+// to a line or not. There a bare word is a variable.
+const OPTION_GAP = String.raw`(?:["']?[^\S\n]*\n[^\S\n]*-[^\S\n]+|\s+(?=\S)|\\*["'],\s*(?=\\*["'\x60]))`;
 
 // A name whose assigned value is a credential. "password" needs no boundary
 // before it: PGPASSWORD is one word. A quoted name, as in a config literal or
 // env["DB_PASSWORD"], counts only with a quoted value, or the variable in
 // `{"password": password}` would be redacted.
-const SECRET_NAME = String.raw`(?:password|passwd|(?:\b|_)(?:pwd|secret|secret[_-]?access[_-]?key|api[_-]?key|auth[_-]?token|bearer[_-]?token))(?:["']\]?(?=\s*(?::=|=>|[:=])\s*["']))?`;
-
-/** Splits an ARGUMENT match into its quotes, if any, and what they enclose. */
-function unquote(argument: string): { open: string; value: string; close: string } {
-  const open = /^\\?["']/.exec(argument)?.[0] ?? '';
-  const inner = argument.slice(open.length);
-  const close = open && inner.endsWith(open) ? open : '';
-  return { open, value: inner.slice(0, inner.length - close.length), close };
-}
+const SECRET_NAME = String.raw`(?:password|passwd|(?<![\w-])--pass(?:phrase)?(?==)|\brediscli_auth|(?:\b|_)(?:pwd|secret|secret[_-]?access[_-]?key|api[_-]?key|auth[_-]?token|bearer[_-]?token))(?:["']\]?(?=\s*(?::=|=>|[:=])\s*["']))?`;
 
 /** Splits trailing characters in `stops` from the end of a value. */
 function splitTrailing(value: string, stops: string): [string, string] {
@@ -304,21 +249,66 @@ function splitClosing(value: string): [string, string] {
 
 // Commands that print what a file or a secret store holds, or cut a part out of
 // what another one printed.
-const PRINTS = /^(?:cat|head|tail|grep|cut|tr|jq|yq|base64|pass|gopass)$/;
-const STORE = /^(?:op|bw|vault|aws|gcloud|az|gh|kubectl|security|doppler|secret-tool|openssl)$/;
+const PRINTS = /^(?:cat|head|tail|grep|cut|tr|sed|jq|yq|base64|pass|gopass|printenv)$/;
+const STORE =
+  /^(?:op|bw|vault|aws|gcloud|az|gh|kubectl|security|doppler|secret-tool|openssl|terraform|tofu|sops|lpass|ansible-vault)$/;
 const STORE_READS =
-  /\s(?:(?:get|print|find|access)(?:-[\w-]+)?|read|show|lookup|auth token|rand)(?=\s|$)/;
-// An option that takes a secret itself, where a name or a path is not enough.
-const SECRET_OPTION = /^--?[\w-]*(?:password|passwd|passphrase|pass|pwd|token|key)(?:=|$)/i;
+  /\s(?:(?:get|print|find|access)(?:-[\w-]+)?|read|show|lookup|auth token|rand|output|view)(?=\s|$)|^sops\s(?:.*\s)?(?:-d|--decrypt|decrypt)\s/;
+// An option that takes a secret itself, where a name or a path is not enough,
+// or any text at all.
+const SECRET_OPTION =
+  /^--?[\w-]*(?:password|passwd|passphrase|pass|pwd|token|token-code|session|key|value|args?|argjson)(?:=|$)/i;
+// Options whose value only picks or formats a part of what is read.
+const SELECTS = /^--?(?:query|fields?|format|output|o)$/;
 
-/** A quoted word that names where a secret is: "$HOME/key", "op://a/b", '.token'. */
-function isQuotedReference(text: string): boolean {
+/** Whether a quoted word names where a secret is: "$HOME/key", "op://a/b", '.token'. */
+function isQuotedReference(text: string, words: string[], at: number): boolean {
+  const [name = ''] = words;
+  const before = words[at - 1] ?? '';
+  // The name of an item, which only these stores let people write in words.
+  const isItem =
+    (name === 'security' && /^-[sal]$/.test(before)) ||
+    (name === 'op' && /^(?:get|--vault|--account)$/.test(before));
   return (
     text.length < 4 ||
     /^(?:\$\{?\w+\}?|~)(?:\/[\w./-]*)?$/.test(text) ||
     /^op:\/\/[\w ./-]+$/.test(text) ||
     /^(?:jsonpath=)?\{?(?:\.[\w-]+)+\}?$/.test(text) ||
-    /^\^?[A-Z][A-Z0-9_]+=?$/.test(text)
+    /^\^?[A-Z][A-Z0-9_]+=?$/.test(text) ||
+    /^s([/|])\^?[A-Z_]+[=:]\s*\1\1$/.test(text.replace(/p$/, '')) ||
+    ((isItem || SELECTS.test(before)) && !text.split(/[^A-Za-z0-9]+/).some(holdsDigits)) ||
+    (/^\.{0,2}\/[\w./-]+$/.test(text) && isPasswordPlaceholder(text.replace(/^\.+/, '/srv'), false))
+  );
+}
+
+/** Letters and digits together, as in most passwords and few names. */
+function holdsDigits(text: string): boolean {
+  return /[A-Za-z]/.test(text) && /\d/.test(text);
+}
+
+/** Whether one word of a command that reads a secret can be the secret itself. */
+function isOwnWord(words: string[], at: number): boolean {
+  const [name = ''] = words;
+  const word = words[at] ?? '';
+  const { open, value } = unquote(word);
+  if (open) return !isQuotedReference(value, words, at);
+  if (/^(?:<|2>|2>&1|(?:<|2>)[\w./~$-]+)$/.test(word)) return false;
+  // lpass has a flag by this name, and it takes nothing.
+  if (SECRET_OPTION.test(word) && name !== 'lpass') {
+    if (!/^(?:-|\$)|^$/.test(word.split('=')[1] ?? words[at + 1] ?? '')) return true;
+  }
+  if (/^[jy]q$/.test(name) && /^-(?:-null-input|[a-zA-Z]*n[a-zA-Z]*)$/.test(word)) return true;
+  // tr replaces characters by the ones it is given.
+  if (name === 'tr' && word.length > 3 && !/^(?:-\w+|(?:\w-\w)+|\[:\w+:\])$/.test(word))
+    return true;
+  // security prints the password for a bare -w, and stores what comes after it.
+  if (name === 'security' && words[at - 1] === '-w' && !/^-|keychain|^[/~$]/.test(word))
+    return true;
+  // ${NAME:-default} and {one,two} spell out what they stand for.
+  if (/\$\{\w+[^\w}]|\{[^}]*,/.test(word)) return true;
+  return (
+    !/^(?:--?[\w-]+=)?[\w./:@~%+,*?^$[\]{}-]*=?$/.test(word) ||
+    word.split(/[/:=@]/).some(looksOpaque)
   );
 }
 
@@ -333,23 +323,12 @@ function readsSecret(value: string): boolean {
   if (command.includes('\n')) return false;
   if (/^<\s*[\w./~$-]+$/.test(command)) return true;
   return command.split(/\|\|?/).every((stage, index) => {
-    const [name = '', ...words] = stage.trim().match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
-    if (index > 0 && name === 'true' && words.length === 0) return true;
+    const words = stage.trim().match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+    if (words[0] === 'sudo') words.shift();
+    const [name = ''] = words;
+    if (index > 0 && name === 'true' && words.length === 1) return true;
     if (!PRINTS.test(name) && !(STORE.test(name) && STORE_READS.test(stage))) return false;
-    return words.every((word, i) => {
-      const { open, value: text } = unquote(word);
-      if (open) return isQuotedReference(text);
-      if (
-        SECRET_OPTION.test(word) &&
-        !/^(?:-|\$)|^$/.test(word.split('=')[1] ?? words[i + 1] ?? '')
-      )
-        return false;
-      if (/^2>(?:\/dev\/null|&1)$/.test(word)) return true;
-      return (
-        /^(?:--?[\w-]+=)?[\w./:@~%+,*?^$[\]{}-]*=?$/.test(word) &&
-        !word.split(/[/:=@]/).some(looksOpaque)
-      );
-    });
+    return !words.some((_word, at) => at > 0 && isOwnWord(words, at));
   });
 }
 
@@ -423,7 +402,12 @@ function holdsOpaque(value: string): boolean {
 /** A type, an encoding, a version, a grammar rule or, without quotes, a property. */
 function isCode(value: string, quote: string): boolean {
   return (
-    /^(?:u?int|float|utf|base|sha|oauth)-?\d{1,4}$|^v?\d+(?:\.\d+)+$|^\d\*[a-z]+$/i.test(value) ||
+    /^(?:u?int|float|utf|base|sha|oauth|erc|bep)-?\d{1,4}$|^v?\d+(?:\.\d+)+$|^\d\*[a-z]+$/i.test(
+      value,
+    ) ||
+    /^(?:Big)?(?:Ui|I)nt(?:8|16|32|64)(?:Clamped)?Array$/.test(value) ||
+    // The public address of a contract, whole or shortened.
+    /^0x(?:[0-9a-f]{40}|[0-9a-f]{2,8}\.{3}[0-9a-f]{2,8})$/i.test(value) ||
     (quote === '' && /^[a-z_]+\d?(?:\.[a-z_]+)+$/i.test(value))
   );
 }
@@ -439,20 +423,72 @@ function redactArgument(match: string, prefix: string, argument: string): string
   return `${prefix}${open}[REDACTED:command_credential]${close}`;
 }
 
-// A quote inside a URL that ends it: whitespace comes next, or the punctuation
-// and the next value of the JSON or code around it. In compact JSON the next @
-// after "http://a.example" can be an email address in another field. Before
-// anything else the quote is part of the password.
-const URL_END = String.raw`(?:${nextString('(?:[)}\\]]*[,:]|[)}\\]]+)')}|\\?["'\x60](?:[)}\]]*[,:][{[](?=\\?["'{[\]}\d])|[)}\]>;|&,:]*(?:$|\s|\\[nrt])))`;
-// One character of a URL password, a backslash with what it escapes, or a
-// command substitution, which can hold spaces and slashes. Both are bounded, or
-// a password could run through every URL after it.
-const URL_SUBSTITUTION = String.raw`\([^()\n]{0,300}\)`;
-const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$${URL_SUBSTITUTION}|\$(?!${URL_SUBSTITUTION}))`;
-
-function redactUrlPassword(match: string, prefix: string, password: string): string {
-  return isPasswordPlaceholder(password, false) ? match : `${prefix}[REDACTED:url_credentials]@`;
+/** Whether a program is given something that stands for its password. */
+function isCommandPlaceholder(value: string, { expands, isVariable }: CommandPassword): boolean {
+  return isVariable || isPasswordPlaceholder(value, expands) || OPTION_PROSE.test(value);
 }
+
+function redactCommandPasswords(text: string, replace: () => string): string {
+  let result = '';
+  let copied = 0;
+  for (const password of commandPasswords(text)) {
+    const value = text.slice(password.start, password.end);
+    if (password.start < copied || isCommandPlaceholder(value, password)) continue;
+    result += text.slice(copied, password.start) + replace();
+    copied = password.end;
+  }
+  return result + text.slice(copied);
+}
+
+/**
+ * Where the user and the password end that start at `start`, after the "://" of
+ * a URL, or -1. The user can be empty (redis://:secret@host) or an email
+ * address, and the password can hold an unescaped @, so it runs to the last one
+ * before the path. A quote belongs to the password unless it closes the one the
+ * URL stands in. In compact JSON the next @ after "http://a.example" can be an
+ * email address in another field.
+ */
+function endOfUrlCredentials(text: string, start: number): number {
+  const opened = new Map<string, boolean>();
+  const isUrlEnd = (at: number, quote: string): boolean => {
+    if (!opened.has(quote)) opened.set(quote, isInsideQuote(text, start, quote));
+    if (!opened.get(quote)) return false;
+    const after = text.slice(at + quote.length, at + 80);
+    const brackets = /^[)}\]]+/.exec(after)?.[0] ?? '';
+    return URL_END.test(after) || (brackets !== '' && after.startsWith(quote, brackets.length));
+  };
+  let isUser = true;
+  let end = -1;
+  for (let i = start; i < text.length;) {
+    const char = text.charAt(i);
+    if (/[\s/]/.test(char)) break;
+    const quote = char === '`' ? char : quoteAt(text, i);
+    if (quote && isUrlEnd(i, quote)) break;
+    let next = i + Math.max(1, quote.length);
+    if (isUser) {
+      if (char === ':') {
+        isUser = false;
+        if (URL_PORT.test(text.slice(next, next + 12))) return -1;
+      }
+    } else if (char === '@') {
+      end = next;
+    } else if (char === '\\' && !quote) {
+      next = text.charAt(i + 1) === '\\' ? i + 2 : i + 1;
+    } else if (char === '`') {
+      next = Math.max(next, endOfBackticks(text, i));
+    } else if (char === '$' && text.charAt(next) === '(') {
+      next = Math.max(next, endOfParens(text, next));
+    }
+    i = next;
+  }
+  return end;
+}
+
+// What stands after the quote that ends a URL: nothing more, or punctuation and
+// the next value, key or tag of the JSON or code around it.
+const URL_END =
+  /^(?:[)}\]>;|&,:]*(?:$|\s|\\[nrt])|>[^<>]{0,70}<|[)}\]]*[,:]\s*(?:\\*["'\x60[{\d]|[\w$]+\s*:\s*\\*["'\x60[{\d]))/;
+const URL_PORT = /^\d{2,5}\\*["'\x60][)}\];,>\s]/;
 
 const RULES: RedactionRule[] = [
   {
@@ -529,15 +565,15 @@ const RULES: RedactionRule[] = [
   },
   {
     class: 'url_credentials',
-    // The user can be empty (redis://:secret@host) or an email address, and
-    // the password can hold an unescaped @, so it runs to the last one before
-    // the path. Digits up to a closing quote are a port. Some JSON encoders
-    // escape the slashes.
-    pattern: new RegExp(
-      String.raw`(?<=[A-Za-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{2,5}\\?["'\x60][)}\];,\s])((?:(?!${URL_END})${URL_PASSWORD_PART}){1,2000})@`,
-      'g',
-    ),
-    replacement: redactUrlPassword,
+    // Some JSON encoders escape the slashes.
+    pattern: /(?<=[A-Za-z0-9]):\\?\/\\?\//g,
+    endOfValue: endOfUrlCredentials,
+    replacement: (match, credentials) => {
+      const colon = credentials.indexOf(':');
+      if (isPasswordPlaceholder(credentials.slice(colon + 1, -1), false)) return match;
+      const prefix = match.slice(0, match.length - credentials.length);
+      return `${prefix}${credentials.slice(0, colon + 1)}[REDACTED:url_credentials]@`;
+    },
   },
   {
     class: 'generic_bearer',
@@ -626,9 +662,10 @@ const RULES: RedactionRule[] = [
     // Keep this after named credential formats so a caller writing
     // `api_key: <token>` gets a key-assignment redaction, not a generic one.
     class: 'password_assignment',
-    pattern: new RegExp(String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)${ASSIGNED}`, 'gi'),
-    stops: ASSIGNED_STOPS,
+    pattern: new RegExp(String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)`, 'gi'),
+    endOfValue: endOfAssigned,
     replacement: (match, prefix, argument) => {
+      if (argument.replace(/["'\\]/g, '').length < 4) return match;
       const standsForValue = /pass/i.test(prefix) ? isPasswordPlaceholder : isPlaceholder;
       const { open, value, close } = unquote(argument);
       const [secret, after] = close ? [value, close] : splitClosing(value);
@@ -637,7 +674,8 @@ const RULES: RedactionRule[] = [
       const expands = open
         ? open !== "'" && /[\w-]=$/.test(prefix)
         : /[\w-](?:=|:\s*)$/.test(prefix);
-      if (standsForValue(secret, expands)) return match;
+      const isCode = !open && (CODE_ITEM.test(secret) || CODE_TEMPLATE.test(secret));
+      if (isCode || standsForValue(secret, expands)) return match;
       return `${prefix}${open}[REDACTED:password_assignment]${after}`;
     },
   },
@@ -646,10 +684,10 @@ const RULES: RedactionRule[] = [
     // value beside it: `HEROKU_TOKEN 01234567-89ab-…`.
     class: 'password_assignment',
     pattern: new RegExp(
-      String.raw`\b((?:[A-Z][A-Z0-9]*_)*(?:TOKEN|SECRET|PASS|PASSWORD|SSHPASS|(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER)_KEY)(?:\s*[=:]\s*|\s+))${ARGUMENT}`,
+      String.raw`\b((?:[A-Z][A-Z0-9]*_)*(?:TOKEN|SECRET|PASS|PASSWORD|SSHPASS|(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER)_KEY)(?:\s*[=:]\s*|\s+))`,
       'g',
     ),
-    stops: ARGUMENT_STOPS,
+    endOfValue: endOfArgument,
     replacement: (match, prefix, argument) => {
       const { open, value, close } = unquote(argument);
       const assigned = /PASS\s*=\s*$/.test(prefix);
@@ -668,20 +706,21 @@ const RULES: RedactionRule[] = [
     // comes before the name is checked after it: that is several times faster.
     class: 'password_assignment',
     pattern:
-      /(token(?<=(?<![\w-])(?<!\b(?:max|min|per|unexpected|invalid)\s)-{0,2}(?:(?:x|access|refresh|auth|api|session|id|csrf|xsrf|bearer|bot|deploy|login|user)[_-]?){0,3}token)["']?\s*(?::=|=>(?=\s*["'])|[:=])\s*(["']?))([\w~+/=@!#%^*-][\w.~+/=@!#%^*-]{3,})(?![\w.([])/gi,
+      /(token(?<=(?<![\w-])(?<!\b(?:max|min|per|unexpected|invalid|bos|eos|pad|unk|cls|sep|mask)\s)-{0,2}(?:(?:x|access|refresh|auth|api|session|id|csrf|xsrf|bearer|bot|deploy|login|user)[_-]?){0,3}token)["']?\s*(?::=|=>(?=\s*["'])|[:=])\s*(["']?))([\w~+/=@!#%^*-][\w.~+/=@!#%^*-]{3,})(?![\w.([])/gi,
     replacement: (match, prefix, quote, value) =>
       /^\d+$/.test(value) || (/\d/.test(value) && /[a-z]/i.test(value) && !isCode(value, quote))
         ? `${prefix}[REDACTED:password_assignment]`
         : match,
-    exempt: isModelToken,
+    exempt: (match, before, after) =>
+      isModelToken(match, before, after) || isNumberedName(match, before, after),
   },
   {
     class: 'password_assignment',
     pattern: new RegExp(
-      String.raw`\b((password|passwd|passphrase|passcode|pin|secret|api[ _-]?key|access[ _-]?key|(?:access |auth )?token)\s+(?:(?:was\s+)?(?:set|changed|reset)\s+to|(?:is|was)(?:\s+now)?):?\s+)${ARGUMENT}`,
+      String.raw`\b((password|passwd|passphrase|passcode|pin|secret|api[ _-]?key|access[ _-]?key|(?:access |auth )?token)\s+(?:(?:was\s+)?(?:set|changed|reset)\s+to|(?:is|was)(?:\s+now)?):?\s+)`,
       'gi',
     ),
-    stops: ARGUMENT_STOPS,
+    endOfValue: endOfArgument,
     replacement: (match, prefix, name, argument) => {
       const { open, value, close } = unquote(argument);
       const [secret, stop] = splitTrailing(value, '.,:!?)');
@@ -698,56 +737,27 @@ const RULES: RedactionRule[] = [
     // `--password=x` is an assignment above; this is the same with a space.
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:password|passwd|pass|passphrase)\s+)(?!-)${ARGUMENT}`,
+      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:password|passwd|pass|passphrase)${OPTION_GAP})(?!-)`,
       'gi',
     ),
-    stops: ARGUMENT_STOPS,
-    replacement: (match, prefix, argument) => redactArgument(match, prefix, argument),
+    endOfValue: endOfArgument,
+    replacement: redactArgument,
+    // lpass has a flag by this name.
+    exempt: (_match, before) => /\blpass\s+show\s[^\n|;&]*$/.test(before),
   },
   {
     class: 'command_credential',
     pattern: new RegExp(
-      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:token|secret|api-?key|access-key|secret-key)[ =]\s*)(?!-)${ARGUMENT}`,
+      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:token|secret|api-?key|access-key|secret-key)[ =]\s*)(?!-)`,
       'gi',
     ),
-    stops: ARGUMENT_STOPS,
+    endOfValue: endOfArgument,
     replacement: (match, prefix, argument) =>
       holdsOpaque(unquote(argument).value) ? redactArgument(match, prefix, argument) : match,
   },
   {
     class: 'command_credential',
-    pattern: new RegExp(
-      String.raw`((?:\bsshpass(?:\.exe)?(?:[\s"',]+-(?:v|P\s*\S+)){0,4}[\s"',]+-p(?:${OPTION_GAP})?|(?:${programOption('redis-cli', '-a')}|\b(?:docker|podman)(?:\.exe)?\\?["']?(?:\s+-[\w-]+(?:[ =][^\s-]\S*)?){0,4}\s+login\b${SAME_COMMAND}\s-p|${programOption('mongo(?:sh|dump|restore|export|import|stat|top|files)?', '-p')})${OPTION_GAP}(?!--[a-z])))${ARGUMENT}`,
-      'g',
-    ),
-    stops: ARGUMENT_STOPS,
-    replacement: redactArgument,
-  },
-  {
-    // MySQL clients take the password attached: -pSECRET. A bare -p prompts.
-    class: 'command_credential',
-    pattern: new RegExp(
-      String.raw`(${programOption(String.raw`mysql\w*|mariadb(?:-\w+)?`, '-p')})${ARGUMENT}`,
-      'g',
-    ),
-    stops: ARGUMENT_STOPS,
-    replacement: redactArgument,
-  },
-  {
-    // -u can end a group of short options that take no value, as in -sSu.
-    class: 'command_credential',
-    pattern: new RegExp(
-      String.raw`(${programOption('curl', String.raw`(?:-[#0-46afgijklnpqsvBGIJLMNORSZ]*[uU](?:${OPTION_GAP})?|--(?:proxy-)?user(?:${OPTION_GAP}|=))`)})(?=(?:\\?["'])?[^\s:]*:)${ARGUMENT}`,
-      'g',
-    ),
-    stops: ARGUMENT_STOPS,
-    replacement: (match, prefix, argument) => {
-      const { open, value, close } = unquote(argument);
-      const colon = value.indexOf(':');
-      const password = value.slice(colon + 1);
-      if (colon === -1 || isPasswordPlaceholder(password, open !== "'")) return match;
-      return `${prefix}${open}${value.slice(0, colon)}:[REDACTED:command_credential]${close}`;
-    },
+    find: redactCommandPasswords,
   },
   {
     // Independent of looksLikeWordIdentifier: catches space-separated BIP39
@@ -1070,7 +1080,7 @@ const NEARBY = 200;
 /** Replaces what a rule matches, with the value after it for a rule that takes one. */
 function replaceMatches(
   text: string,
-  { pattern, stops }: RedactionRule,
+  { pattern, endOfValue }: PatternRule,
   replace: (match: string, groups: string[], before: string, after: string) => string,
 ): string {
   let result = '';
@@ -1079,9 +1089,10 @@ function replaceMatches(
   for (let found = pattern.exec(text); found; found = pattern.exec(text)) {
     const [name, ...groups] = found;
     let end = found.index + name.length;
-    if (stops !== undefined) {
+    if (endOfValue) {
       const start = end;
-      end = endOfValue(text, start, stops);
+      end = endOfValue(text, start, found.index);
+      if (end === -1) continue;
       groups.push(text.slice(start, end));
     }
     const match = text.slice(found.index, end);
@@ -1103,11 +1114,20 @@ export function redact(input: string): RedactionResult {
   const markers = new MarkerSymbols(input);
   let text = markers.hide(input);
 
+  const count = (name: RedactionClass) => counts.set(name, (counts.get(name) ?? 0) + 1);
+
   for (const rule of RULES) {
+    if ('find' in rule) {
+      text = rule.find(text, () => {
+        count(rule.class);
+        return markers.hide(`[REDACTED:${rule.class}]`);
+      });
+      continue;
+    }
     text = replaceMatches(text, rule, (match, groups, before, after) => {
       const replaced = rule.replacement(match, ...groups);
       if (replaced === match || rule.exempt?.(match, before, after)) return match;
-      counts.set(rule.class, (counts.get(rule.class) ?? 0) + 1);
+      count(rule.class);
       return markers.hide(replaced);
     });
   }
@@ -1162,13 +1182,19 @@ function isNumericPassword(key: string, digits: string): boolean {
 
 // The kinds of token a lexer has. {"type":"bearer","token":…} is not one.
 const LEXER_TYPE =
-  /"type\\*"\s*:\s*\\*"(?:punct|ident|keyword|string|num|literal|operator|name|comment|template|reg|bool|null|jsx|eof|newline|indent|dedent|white|space|word|symbol|paren|brac|comma|colon|semi|tag|attr|delim|separator|int|float|char|var|func|const)/i;
-// What a language model reports next to a token of text.
-const MODEL_OUTPUT = /\btoken_(?:str|id)\b|\blogprobs?\b/;
+  /"type\\*"\s*:\s*\\*"(?:punct(?:uat(?:or|ion))?|ident(?:ifier)?|keyword|string|num(?:ber|eric)?|literal|operator|name|comment|template|reg(?:ex|exp|ular)|bool(?:ean)?|null|jsx\w*|eof|newline|indent|dedent|white_?space|space|word|symbol|paren(?:s|thesis)?|bracket|brace|comma|colon|semi(?:colon)?|tag|attr(?:ibute)?|delim(?:iter)?|separator|int(?:eger)?|float|char(?:acter)?|var(?:iable)?|func(?:tion)?|const(?:ant)?)(?:Literal|Token|Expression|Element)?(?:[._][\w.]*)?\\*"/i;
+// What a language model reports next to a token of text. A token_id is no sign
+// of one: it names the token of an API too.
+const MODEL_OUTPUT = /\btoken_str\b|\blogprobs?\b/;
 
-/** What shares an object with a match, out of the text on both sides of it. */
+/** What shares an object with a match, or a line where there are no braces. */
 function siblings(before: string, after: string): string {
-  return `${/[^{}]*$/.exec(before)?.[0] ?? ''} ${/^[^{}]*/.exec(after)?.[0] ?? ''}`;
+  const open = Math.max(before.lastIndexOf('{'), before.lastIndexOf('}'));
+  const close = after.search(/[{}]/);
+  if (before.charAt(open) === '{' && after.charAt(close) !== '{') {
+    return `${before.slice(open + 1)} ${close === -1 ? after : after.slice(0, close)}`;
+  }
+  return `${/[^{}\n]*$/.exec(before)?.[0] ?? ''} ${/^[^{}\n]*/.exec(after)?.[0] ?? ''}`;
 }
 
 /** One lowercase word that can be said aloud, which a random string rarely is. */
@@ -1191,9 +1217,29 @@ function isTextToken(match: string, before: string, after: string): boolean {
   return LEXER_TYPE.test(nearby);
 }
 
-/** The same for a token a language model reports by its number. */
+/** The same for a token a language model reports by its number, or a short one. */
 function isModelToken(match: string, before: string, after: string): boolean {
-  return /^\W*token\W/.test(match) && MODEL_OUTPUT.test(siblings(before, after));
+  return (
+    /^\W*token\W+(?:\d{1,7}|(?!\d+\W*$)[^\s"']{1,15})["']?$/.test(match) &&
+    MODEL_OUTPUT.test(siblings(before, after))
+  );
+}
+
+/**
+ * Whether a token is assigned a variable with a number in its name, or is the
+ * first part of a count: "token: 1234 / 4096". Only the spaces of code, and a
+ * name that code gives, tell token1 from a password.
+ */
+function isNumberedName(match: string, before: string, after: string): boolean {
+  if (/\s\d+$/.test(match)) return /^\s*\/\s*\d/.test(after);
+  const [, name] = /(?:\s[:=]|:)\s([A-Za-z_]+)\d{1,2}$/.exec(match) ?? [];
+  if (name === undefined) return false;
+  return (
+    /\b(?:const|let|var|final|auto)\s+\w*$/.test(before) ||
+    /^(?:\w*_)?(?:access|arg|item|key|match|param|part|refresh|res|result|str|text|tok|token|val|value)_?$/i.test(
+      name,
+    )
+  );
 }
 
 function redactJsonField(

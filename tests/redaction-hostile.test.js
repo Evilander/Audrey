@@ -23,6 +23,23 @@ const CASES = {
   'operands of a command that runs nothing': ['find ', 'a -name mysql ', ''],
   'names of managed services': ['', 'brew services start mysql ', ''],
   'sshpass options': ['sshpass ', '-v -P a ', ''],
+  'sshpass options joined by commas': ['sshpass -P,', ',-P,', ''],
+  'sshpass options in quotes': ['sshpass ', '"-P","x",', ''],
+  'sshpass with an open quote': ['', "sshpass'-P", ''],
+  'commas after an sshpass option': ['sshpass -P ', ',', ''],
+  'names in a list': ['["mysql",', '"mysql","-pa",', ''],
+  'names in a list of lines': ['', '- mysql\n- -pa\n', ''],
+  'names in open quotes': ['mysql "', `'curl',"$(a "`, ''],
+  'names in escaped quotes': ['mysql ', raw`\"/mysql,`, ''],
+  'names in open brackets': ['docker run --name ', '(mongosh -p', ''],
+  'options that many names share': ['', 'curl -u a ', ''],
+  'passwords that many names share': ['', 'mongosh -p a ', ''],
+  'a held single quote': ['curl ', raw`'\''a`, ''],
+  'escaped quotes after a name': ['mysql ', raw`\"`, ''],
+  'quotes that close nothing': ['find ', 'mysql a", ', ''],
+  'backslashes after a name': ['mysql ', '\\', ''],
+  'backticks between spaces': ['password=', '` a `', ''],
+  'open brackets after an option': ['', 'sshpass -p$(', ''],
   'an open substitution': ['password=$(', raw`a "b" 'c' (d) \e `, ''],
   'substitutions that never close': ['', 'password=$(a ', ''],
   'nested parentheses': ['password=$', '(', ''],
@@ -63,6 +80,12 @@ function milliseconds(run) {
 }
 
 describe('hostile input', () => {
+  it('is scanned in time that grows with its length and not faster', () => {
+    // At 1,000 characters this once took seconds, and at 1,600 a minute.
+    const text = `rm -rf build # sshpass -P,${',-P,'.repeat(2_500)}`;
+    expect(milliseconds(() => redact(text))).toBeLessThan(500);
+  });
+
   it.each(Object.keys(CASES))('is scanned in reasonable time: %s', name => {
     const text = build(CASES[name], 20_000);
     expect(milliseconds(() => redact(text))).toBeLessThan(1000);
@@ -75,7 +98,7 @@ describe('hostile input', () => {
       expect(
         milliseconds(() => redact(text)),
         name,
-      ).toBeLessThan(4000);
+      ).toBeLessThan(2000);
     }
   }, 60_000);
 

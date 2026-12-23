@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, normalize, resolve } from 'node:path';
-import { redact } from './redact.js';
 
 export interface GuardActionFingerprintInput {
   tool?: string;
@@ -10,11 +9,6 @@ export interface GuardActionFingerprintInput {
   actionDigest?: string;
   cwd?: string;
   files?: string[];
-}
-
-function redactedText(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  return redact(value).text;
 }
 
 function normalizePathForKey(value: string | undefined, base?: string): string {
@@ -38,6 +32,9 @@ function normalizePathForKey(value: string | undefined, base?: string): string {
 export function guardActionKey(action: GuardActionFingerprintInput): string {
   const tool = action.tool ?? 'unknown';
   const commandOrAction = action.command ?? action.action;
+  // The text goes into the hash as it was given. Its redacted form would give
+  // one key to two commands that differ only in what is redacted, and Guard
+  // would block the corrected one for the failure of the other.
   // Exact action identity must preserve case and whitespace (including quoted
   // shell arguments). Legacy non-digest keys folded both irreversibly; events
   // normally retain only input hashes, so those keys cannot be safely migrated
@@ -45,7 +42,7 @@ export function guardActionKey(action: GuardActionFingerprintInput): string {
   // Digest-based Autopilot keys retain their existing identity.
   const actionIdentity = action.actionDigest
     ? `digest:${action.actionDigest.trim().toLowerCase()}`
-    : (redactedText(commandOrAction) ?? commandOrAction);
+    : commandOrAction;
   const cwd = normalizePathForKey(action.cwd);
   const files = [...(action.files ?? [])]
     .map(file => file.trim())
