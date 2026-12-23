@@ -975,7 +975,7 @@ export class Audrey extends EventEmitter {
 
     const principles = this.db
       .prepare(
-        `SELECT id, content, salience, created_at FROM semantics WHERE state = ? ${agentClause} ORDER BY salience DESC LIMIT ?`,
+        `SELECT id, content, salience, created_at FROM semantics WHERE state = ? AND derived_from IS NULL ${agentClause} ORDER BY salience DESC LIMIT ?`,
       )
       .all('active', ...agentParam, principleLimit) as GreetingPrincipleRow[];
 

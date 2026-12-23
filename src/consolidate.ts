@@ -13,8 +13,22 @@ import { insertFTSSemantic, insertFTSProcedure } from './fts.js';
 import { buildPrincipleExtractionPrompt } from './prompts.js';
 import { safeJsonParse } from './utils.js';
 import type { ConsolidationUndo } from './rollback.js';
+import { isAutopilotFailureEpisode } from './capsule.js';
 
 const DEFAULT_MERGE_SIMILARITY_THRESHOLD = 0.92;
+
+/**
+ * Stored on a derived row whose evidence was nothing but recorded tool
+ * failures. Its text came from a failing command's output, which nobody
+ * stated as a fact, and rewording that output does not change where it came
+ * from. The value is set when the row is written and never cleared: later
+ * evidence can agree with the text but did not produce it.
+ */
+export const TOOL_FAILURE_PROVENANCE = 'tool-failure';
+
+export function isToolFailureEvidence(episode: { source: string; tags: string[] }): boolean {
+  return isAutopilotFailureEpisode(episode.source, episode.tags);
+}
 
 interface VecEmbeddingRow {
   embedding: Buffer;
@@ -29,6 +43,14 @@ interface CountRow {
   count: number;
 }
 
+function isToolFailureRow(episode: EpisodeRow): boolean {
+  const tags = safeJsonParse<unknown>(episode.tags, []);
+  return isToolFailureEvidence({
+    source: episode.source,
+    tags: Array.isArray(tags) ? tags.map(String) : [],
+  });
+}
+
 function clusterViaKNN(
   db: Database,
   episodes: EpisodeRow[],
@@ -39,6 +61,7 @@ function clusterViaKNN(
   const n = episodes.length;
   const k = Math.min(50, n);
   const idToIndex = new Map<string, number>(episodes.map((ep, i) => [ep.id, i]));
+  const failures = episodes.map(isToolFailureRow);
 
   const parent = new Array<number>(n);
   for (let i = 0; i < n; i++) parent[i] = i;
@@ -83,6 +106,10 @@ function clusterViaKNN(
       if (neighbor.id === ep.id) continue;
       const j = idToIndex.get(neighbor.id);
       if (j === undefined) continue;
+      // Failure text never shares a cluster with anything else. One mixed
+      // cluster would turn command output into a fact with a person's
+      // statement as its evidence.
+      if (failures[i] !== failures[j]) continue;
       const similarity = 1.0 - neighbor.distance;
       if (similarity >= similarityThreshold) {
         union(i, j);
@@ -176,6 +203,8 @@ interface PreparedCluster {
   consolidationModel: string | null;
   /** True when any evidence episode is private — the derived row inherits the flag. */
   isPrivate: boolean;
+  /** Set when every evidence episode is a recorded tool failure. */
+  derivedFrom: typeof TOOL_FAILURE_PROVENANCE | null;
 }
 
 async function buildPreparedCluster(
@@ -196,6 +225,7 @@ async function buildPreparedCluster(
     maxSalience: Math.max(...cluster.map(ep => ep.salience ?? 0.5)),
     consolidationModel,
     isPrivate: cluster.some(ep => ep.private === 1),
+    derivedFrom: cluster.every(isToolFailureRow) ? TOOL_FAILURE_PROVENANCE : null,
   };
 }
 
@@ -225,6 +255,9 @@ interface MergeMatch {
  * out to be inactive the lookup reports no match and the principle is
  * inserted fresh, which is what happened for all of them before merging
  * existed.
+ *
+ * A row only merges with rows of the same provenance, so failure text cannot
+ * reinforce a stated fact and a stated fact cannot vanish into failure text.
  */
 const MERGE_CANDIDATE_K = 20;
 
@@ -232,6 +265,7 @@ function findActiveSemanticMatch(
   db: Database,
   agent: string,
   embeddingBuffer: Buffer,
+  derivedFrom: string | null,
 ): MergeMatch | null {
   const row = db
     .prepare(
@@ -242,12 +276,13 @@ function findActiveSemanticMatch(
     WHERE v.embedding MATCH ? AND k = ?
       AND v.agent = ?
       AND s.agent = ?
+      AND s.derived_from IS ?
       AND (s.state = 'active' OR s.state = 'context_dependent')
     ORDER BY v.distance ASC
     LIMIT 1
   `,
     )
-    .get(embeddingBuffer, MERGE_CANDIDATE_K, agent, agent) as MergeMatch | undefined;
+    .get(embeddingBuffer, MERGE_CANDIDATE_K, agent, agent, derivedFrom) as MergeMatch | undefined;
   return row ?? null;
 }
 
@@ -255,6 +290,7 @@ function findActiveProceduralMatch(
   db: Database,
   agent: string,
   embeddingBuffer: Buffer,
+  derivedFrom: string | null,
 ): MergeMatch | null {
   const row = db
     .prepare(
@@ -265,12 +301,13 @@ function findActiveProceduralMatch(
     WHERE v.embedding MATCH ? AND k = ?
       AND v.agent = ?
       AND p.agent = ?
+      AND p.derived_from IS ?
       AND (p.state = 'active' OR p.state = 'context_dependent')
     ORDER BY v.distance ASC
     LIMIT 1
   `,
     )
-    .get(embeddingBuffer, MERGE_CANDIDATE_K, agent, agent) as MergeMatch | undefined;
+    .get(embeddingBuffer, MERGE_CANDIDATE_K, agent, agent, derivedFrom) as MergeMatch | undefined;
   return row ?? null;
 }
 
@@ -448,8 +485,8 @@ export async function runConsolidation(
       INSERT INTO procedures (
         id, content, agent, embedding, state, trigger_conditions,
         evidence_episode_ids, success_count, failure_count,
-        embedding_model, embedding_version, created_at, salience, "private"
-      ) VALUES (?, ?, ?, ?, 'active', ?, ?, 0, 0, ?, ?, ?, ?, ?)
+        embedding_model, embedding_version, created_at, salience, "private", derived_from
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
     `);
     const insertVecProcedure = db.prepare(
       'INSERT INTO vec_procedures(id, agent, embedding, state) VALUES (?, ?, ?, ?)',
@@ -459,8 +496,8 @@ export async function runConsolidation(
         id, content, agent, embedding, state, evidence_episode_ids,
         evidence_count, supporting_count, source_type_diversity,
         consolidation_checkpoint, embedding_model, embedding_version,
-        consolidation_model, created_at, salience, "private"
-      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        consolidation_model, created_at, salience, "private", derived_from
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertVecSemantic = db.prepare(
       'INSERT INTO vec_semantics(id, agent, embedding, state) VALUES (?, ?, ?, ?)',
@@ -543,8 +580,8 @@ export async function runConsolidation(
 
         const isProcedural = prepared.principle.type === 'procedural';
         const mergeMatch = isProcedural
-          ? findActiveProceduralMatch(db, agent, prepared.embeddingBuffer)
-          : findActiveSemanticMatch(db, agent, prepared.embeddingBuffer);
+          ? findActiveProceduralMatch(db, agent, prepared.embeddingBuffer, prepared.derivedFrom)
+          : findActiveSemanticMatch(db, agent, prepared.embeddingBuffer, prepared.derivedFrom);
         const shouldMerge =
           mergeMatch !== null && mergeMatch.similarity >= mergeSimilarityThreshold;
 
@@ -600,6 +637,7 @@ export async function runConsolidation(
               prepared.createdAt,
               prepared.maxSalience,
               prepared.isPrivate ? 1 : 0,
+              prepared.derivedFrom,
             );
             insertVecProcedure.run(prepared.memoryId, agent, prepared.embeddingBuffer, 'active');
             insertFTSProcedure(db, prepared.memoryId, prepared.principle.content);
@@ -621,6 +659,7 @@ export async function runConsolidation(
               prepared.createdAt,
               prepared.maxSalience,
               prepared.isPrivate ? 1 : 0,
+              prepared.derivedFrom,
             );
             insertVecSemantic.run(prepared.memoryId, agent, prepared.embeddingBuffer, 'active');
             insertFTSSemantic(db, prepared.memoryId, prepared.principle.content);

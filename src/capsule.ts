@@ -99,6 +99,8 @@ export interface CapsuleEntry {
   grounding?: 'grounded' | 'broken';
   /** Present only on tool_failure entries; the pattern the entry summarizes. */
   failure_pattern?: FailurePattern;
+  /** Set when consolidation wrote this memory from recorded tool failures alone. */
+  derived_from?: 'tool-failure';
 }
 
 export function capsuleEntryKey(entry: CapsuleEntry): string {
@@ -256,6 +258,7 @@ function buildRecallEntry(
     created_at: result.createdAt,
     trust,
     grounding: result.grounding,
+    ...(result.derivedFrom ? { derived_from: result.derivedFrom } : {}),
   };
 }
 
@@ -627,6 +630,16 @@ export async function buildCapsule(
         reason: options.actionSignatures
           ? 'Autopilot recorded a failure of the same command.'
           : 'Autopilot recorded a related tool failure.',
+      });
+      continue;
+    }
+    // Consolidation rewords failure records but adds no source of its own, so
+    // the result is never a project fact, a procedure or news. It stays
+    // readable in the one section that says to verify it first.
+    if (result.derivedFrom === 'tool-failure') {
+      push('uncertain_or_disputed', {
+        ...entry,
+        reason: 'Derived from recorded tool failures only; nobody stated it.',
       });
       continue;
     }

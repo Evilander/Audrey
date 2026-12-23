@@ -131,6 +131,11 @@ export interface RecallResult {
   grounding?: 'grounded' | 'broken';
   /** Plain statement of what a 'broken' memory still refers to. */
   groundingNote?: string;
+  /**
+   * Present on a consolidated memory whose evidence was nothing but recorded
+   * tool failures. Its text came from command output, not from a person.
+   */
+  derivedFrom?: 'tool-failure';
 }
 
 export interface RecallError {
@@ -496,6 +501,7 @@ export interface SemanticRow {
   interference_count: number;
   salience: number;
   private: number;
+  derived_from: string | null;
 }
 
 export interface ProceduralRow {
@@ -516,6 +522,7 @@ export interface ProceduralRow {
   interference_count: number;
   salience: number;
   private: number;
+  derived_from: string | null;
 }
 
 export interface CausalLinkRow {

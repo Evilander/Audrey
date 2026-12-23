@@ -7,6 +7,8 @@
  *   - low contradiction (active state, not disputed)
  *   - durable (not recently superseded)
  *   - not already promoted to this target
+ *   - not derived from tool failures alone: a rule file is an instruction, and
+ *     no command's error output should be able to write one
  *
  * Tool-failure context also boosts candidates: if the Bash tool has failed
  * 3 times this week with errors mentioning "sqlite extension", a procedural
@@ -150,7 +152,7 @@ export function findPromotionCandidates(
       `SELECT id, content, state, success_count, failure_count, retrieval_count,
             usage_count, salience, created_at, last_reinforced_at, trigger_conditions
      FROM procedures
-     WHERE state = 'active'
+     WHERE state = 'active' AND derived_from IS NULL
        ${options.agent ? 'AND agent = ?' : ''}`,
     )
     .all(...(options.agent ? [options.agent] : [])) as ProceduralRow[];
@@ -215,7 +217,7 @@ export function findPromotionCandidates(
       `SELECT id, content, state, evidence_count, supporting_count, contradicting_count,
             retrieval_count, usage_count, salience, created_at, last_reinforced_at
      FROM semantics
-     WHERE state = 'active'
+     WHERE state = 'active' AND derived_from IS NULL
        ${options.agent ? 'AND agent = ?' : ''}`,
     )
     .all(...(options.agent ? [options.agent] : [])) as SemanticRow[];

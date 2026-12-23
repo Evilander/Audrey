@@ -57,6 +57,7 @@ interface SemanticExportRow {
   private: number;
   usage_count: number;
   last_used_at: string | null;
+  derived_from: string | null;
 }
 
 interface ProcedureExportRow {
@@ -78,6 +79,7 @@ interface ProcedureExportRow {
   private: number;
   usage_count: number;
   last_used_at: string | null;
+  derived_from: string | null;
 }
 
 interface ConsolidationRunExportRow {
@@ -141,7 +143,7 @@ function readSnapshot(db: Database): object {
   const semantics = (
     db
       .prepare(
-        'SELECT id, content, agent, state, conditions, evidence_episode_ids, evidence_count, supporting_count, contradicting_count, source_type_diversity, consolidation_checkpoint, embedding_model, embedding_version, consolidation_model, consolidation_prompt_hash, created_at, last_reinforced_at, retrieval_count, challenge_count, interference_count, salience, "private", usage_count, last_used_at FROM semantics',
+        'SELECT id, content, agent, state, conditions, evidence_episode_ids, evidence_count, supporting_count, contradicting_count, source_type_diversity, consolidation_checkpoint, embedding_model, embedding_version, consolidation_model, consolidation_prompt_hash, created_at, last_reinforced_at, retrieval_count, challenge_count, interference_count, salience, "private", usage_count, last_used_at, derived_from FROM semantics',
       )
       .all() as SemanticExportRow[]
   ).map(sem => ({
@@ -152,7 +154,7 @@ function readSnapshot(db: Database): object {
   const procedures = (
     db
       .prepare(
-        'SELECT id, content, agent, state, trigger_conditions, evidence_episode_ids, success_count, failure_count, embedding_model, embedding_version, created_at, last_reinforced_at, retrieval_count, interference_count, salience, "private", usage_count, last_used_at FROM procedures',
+        'SELECT id, content, agent, state, trigger_conditions, evidence_episode_ids, success_count, failure_count, embedding_model, embedding_version, created_at, last_reinforced_at, retrieval_count, interference_count, salience, "private", usage_count, last_used_at, derived_from FROM procedures',
       )
       .all() as ProcedureExportRow[]
   ).map(proc => ({

@@ -655,7 +655,7 @@ function addColumnIfMissing(db: Database, table: string, column: string, definit
   }
 }
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 
 const MIGRATIONS: { version: number; up(db: Database): void }[] = [
   {
@@ -927,6 +927,32 @@ const MIGRATIONS: { version: number; up(db: Database): void }[] = [
         } catch {
           /* An unavailable checkout keeps its last known anchor. */
         }
+      }
+    },
+  },
+  {
+    version: 18,
+    up(db) {
+      // Provenance taint, the same shape as the private flag above: a row
+      // whose evidence is nothing but recorded tool failures says so. Evidence
+      // that no longer exists cannot vouch for a row, so it is ignored.
+      addColumnIfMissing(db, 'semantics', 'derived_from', 'TEXT');
+      addColumnIfMissing(db, 'procedures', 'derived_from', 'TEXT');
+      for (const table of ['semantics', 'procedures']) {
+        db.exec(`
+          UPDATE ${table}
+          SET derived_from = 'tool-failure'
+          WHERE derived_from IS NULL
+            AND json_valid(evidence_episode_ids)
+            AND (
+              SELECT COUNT(*) > 0
+                AND COUNT(*) = COUNT(*) FILTER (
+                  WHERE e.source = 'tool-result' AND e.tags LIKE '%"tool-failure"%'
+                )
+              FROM json_each(${table}.evidence_episode_ids) je
+              JOIN episodes e ON e.id = je.value
+            );
+        `);
       }
     },
   },
