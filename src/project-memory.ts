@@ -1,6 +1,6 @@
 import type { Audrey } from './audrey.js';
 import type { CapsuleEntry, MemoryCapsule } from './capsule.js';
-import { projectNamespace } from './project.js';
+import { recordedNamespace } from './project.js';
 
 // Classification tags such as 'preference' do not imply shared scope. Only
 // an explicit global-preference tag or autopilotScope marker bypasses isolation.
@@ -45,7 +45,7 @@ export function contextBelongsToProject(context: JsonRecord, namespace: string):
   const storedNamespace = text(context.projectNamespace);
   if (storedNamespace) return storedNamespace === namespace;
   const cwd = text(context.cwd);
-  return cwd ? projectNamespace(cwd) === namespace : false;
+  return cwd ? recordedNamespace(cwd) === namespace : false;
 }
 
 export function memoryIdBelongsToProject(
@@ -71,7 +71,7 @@ export function memoryIdBelongsToProject(
       'SELECT cwd FROM memory_events WHERE id = ? AND (actor_agent IS NULL OR actor_agent = ?)',
     )
     .get(memoryId, agent) as { cwd: string | null } | undefined;
-  if (event) return Boolean(event.cwd && projectNamespace(event.cwd) === namespace);
+  if (event) return Boolean(event.cwd && recordedNamespace(event.cwd) === namespace);
 
   for (const table of ['semantics', 'procedures'] as const) {
     const derived = audrey.db
@@ -113,7 +113,7 @@ function failureEntryBelongsToProject(
   `,
     )
     .all(entry.created_at, agent) as Array<{ cwd: string | null }>;
-  return rows.some(row => Boolean(row.cwd && projectNamespace(row.cwd) === namespace));
+  return rows.some(row => Boolean(row.cwd && recordedNamespace(row.cwd) === namespace));
 }
 
 export function entryBelongsToProject(

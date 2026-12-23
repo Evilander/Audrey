@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -20,7 +20,12 @@ function sha256(value: string): string {
 export function canonicalDirectory(value: string): string {
   const absolute = resolve(value);
   try {
-    return realpathSync(absolute).replace(/^\\\\\?\\/, '');
+    // A macOS disk usually ignores case, and only the native call returns the
+    // spelling on disk. Without it, ~/Projects/app and ~/projects/app hash to
+    // two projects.
+    const real =
+      process.platform === 'darwin' ? realpathSync.native(absolute) : realpathSync(absolute);
+    return real.replace(/^\\\\\?\\/, '');
   } catch {
     return absolute;
   }
@@ -101,6 +106,25 @@ export function projectNamespace(cwd: string): string {
   return `project:${sha256(stableRoot)}`;
 }
 
+/**
+ * Makes a relative directory absolute. A path that is absolute on another
+ * platform is returned unchanged: joining it onto a local directory would turn
+ * it into a different path.
+ */
+export function absoluteDirectory(value: string, base = process.cwd()): string {
+  return isAbsolute(value) || win32.isAbsolute(value) ? value : resolve(base, value);
+}
+
+/**
+ * Namespace of a directory that was recorded earlier or named by a client.
+ * '.' and, on macOS or Linux, 'B:\\work' resolve inside whatever directory is
+ * current, so hashing them as they stand would match every project in turn.
+ * They identify no project here.
+ */
+export function recordedNamespace(cwd: string): string | undefined {
+  return isAbsolute(cwd) ? projectNamespace(cwd) : undefined;
+}
+
 /** Physical checkout root, kept separate from the shared worktree identity. */
 export function checkoutRoot(cwd: string): string {
   let current = canonicalDirectory(cwd);
@@ -123,7 +147,7 @@ export function namespaceMatcher(cwd: string): (candidate: string) => boolean {
   return (candidate: string) => {
     let match = cache.get(candidate);
     if (match === undefined) {
-      match = projectNamespace(candidate) === target;
+      match = recordedNamespace(candidate) === target;
       cache.set(candidate, match);
     }
     return match;

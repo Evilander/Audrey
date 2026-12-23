@@ -112,7 +112,7 @@ import {
   type GroundingReport,
   type VerifyAnchorsOptions,
 } from './grounding.js';
-import { checkoutRoot } from './project.js';
+import { absoluteDirectory, checkoutRoot } from './project.js';
 
 export type ValidateErrorCode =
   'PREFLIGHT_NOT_FOUND' | 'PREFLIGHT_WRONG_TYPE' | 'LINEAGE_REJECTED' | 'ACTION_KEY_MISMATCH';
@@ -1309,6 +1309,7 @@ export class Audrey extends EventEmitter {
   ): ObserveToolResult {
     const result = observeTool(this.db, {
       ...input,
+      cwd: input.cwd && absoluteDirectory(input.cwd),
       actorAgent: requireAgent(input.actorAgent, this.agent),
     });
     const notify = () => {
