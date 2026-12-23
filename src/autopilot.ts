@@ -1025,7 +1025,8 @@ function guardSentence(value: string, maxChars: number): string {
  * What a denial or a caution tells the agent. A warning quotes memory, and
  * memory includes whatever a failing command printed, so it is shown the way a
  * packet shows it: as a quoted JSON string with its markup escaped. A denial
- * lists only the warnings that caused it. The rest often repeat one error.
+ * lists only the warnings that caused it, and only their advice. The rest often
+ * repeat one error.
  */
 function guardExplanation(result: ControllerGuardResult): string {
   const blocking = result.warnings.filter(warning => warning.severity === 'high');
@@ -1041,10 +1042,15 @@ function guardExplanation(result: ControllerGuardResult): string {
       `- ${warning.type} (${warning.severity}): ${quotedMemoryText(warning.message, 220)}`,
     );
   }
-  if (result.recommendedActions.length > 0) {
-    lines.push(
-      `Recommended: ${guardSentence(result.recommendedActions.slice(0, 3).join(' '), 600)}`,
-    );
+  const listedAdvice = new Set(listed.map(warning => warning.recommended_action));
+  const otherAdvice = new Set(
+    result.warnings
+      .map(warning => warning.recommended_action)
+      .filter(advice => !listedAdvice.has(advice)),
+  );
+  const advice = result.recommendedActions.filter(action => !otherAdvice.has(action));
+  if (advice.length > 0) {
+    lines.push(`Recommended: ${guardSentence(advice.slice(0, 3).join(' '), 600)}`);
   }
   if (result.evidenceIds.length > 0)
     lines.push(`Evidence: ${result.evidenceIds.slice(0, 6).map(safeMemoryId).join(', ')}`);

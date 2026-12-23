@@ -133,6 +133,8 @@ function warningFromEntry(
 }
 
 function toolFromFailureEntry(entry: CapsuleEntry): string | undefined {
+  // As recorded. The id and the text hold a shortened form fit for printing.
+  if (entry.failure_pattern?.tool_name) return entry.failure_pattern.tool_name;
   const fromId = entry.memory_id.match(/^failure:([^:]+):/)?.[1];
   if (fromId) return fromId;
   return (

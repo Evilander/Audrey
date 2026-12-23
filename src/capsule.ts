@@ -324,9 +324,16 @@ function shortenError(value: string, max = 240): string {
   return `${text.slice(0, max - 1)}…`;
 }
 
-function buildFailureEntry(f: FailurePattern, reason: string): CapsuleEntry {
-  const toolLabel = f.tool_name || 'unknown tool';
-  const idLabel = f.tool_name || 'unknown';
+// Whoever records an event chooses the tool name in it, and it is printed in
+// Audrey's own sentences. Kept to the characters and length of a name, it
+// cannot become a sentence there.
+function safeToolName(name: string): string {
+  return name.replace(/[^\w.:@/-]+/g, '_').slice(0, 100);
+}
+
+function buildFailureEntry(f: FailurePattern): CapsuleEntry {
+  const toolLabel = f.tool_name ? safeToolName(f.tool_name) : 'unknown tool';
+  const idLabel = f.tool_name ? toolLabel : 'unknown';
   // The full error lives in the memory_events row; the capsule only needs
   // enough to recognize the failure, not the whole stack trace.
   const summary = f.last_error_summary
@@ -338,7 +345,7 @@ function buildFailureEntry(f: FailurePattern, reason: string): CapsuleEntry {
     content: summary,
     confidence: Math.min(0.5 + (f.failure_count - 1) * 0.1, 0.95),
     relevance: 0,
-    reason,
+    reason: `Tool ${toolLabel} failed recently; treat as preflight warning.`,
     created_at: f.last_failed_at,
     recommended_action: `Before re-running ${toolLabel}, check preflight conditions from the last failure.`,
     // Synthetic — not derived from a claimed source, so never must-follow eligible.
@@ -739,13 +746,7 @@ export async function buildCapsule(
       ...(memoryScope === 'agent' ? { actorAgent: memoryAgent } : {}),
     });
     for (const failure of failures) {
-      push(
-        'risks',
-        buildFailureEntry(
-          failure,
-          `Tool ${failure.tool_name ?? '(unknown)'} failed recently; treat as preflight warning.`,
-        ),
-      );
+      push('risks', buildFailureEntry(failure));
     }
   }
 
