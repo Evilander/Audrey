@@ -122,6 +122,33 @@ classifies('an option the text does not show', {
   ],
 });
 
+classifies('a space that is not one to the shell', {
+  looks: [
+    'ls missing 2>&1',
+    'ls missing 2>& 1 | head',
+    'ls missing 2>&1; ls',
+    '(ls missing 2>&1)',
+    'ls >/dev/null 2>&1\nls',
+    'ls\r\ncat f\r\n# done\r\n',
+    'grep "\u00a0" f',
+  ],
+  acts: [
+    'echo hi >&\u00a01',
+    'echo hi >&1\u00a0foo',
+    'echo hi >&\u20281',
+    'echo hi >&1\ffoo',
+    'echo hi >&\u000b1',
+    'printf x >&1\u3000y',
+    'echo hi >/dev/null\u00a0x',
+    'echo hi >&1\rls',
+    'echo hi >&1\r\nls',
+    'echo hi >/dev/null\r\nls',
+    'echo a\r#b; touch marker',
+    'echo a\u00a0#b; touch marker',
+    'ls\rrm x',
+  ],
+});
+
 describe('segments of a command split over lines', () => {
   const verbs = command => shellCommandSegments(command).map(({ words }) => words[0]?.text);
 
@@ -135,6 +162,10 @@ describe('segments of a command split over lines', () => {
 
   it('ends a quoted heredoc at its delimiter after a line ending in a backslash', () => {
     expect(verbs("cat <<'EOF'\nfoo\\\nEOF\nrm x")).toEqual(['cat', 'rm']);
+  });
+
+  it('reads on after a "#" that follows a no-break space', () => {
+    expect(verbs('echo a\u00a0#$(rm x)')).toEqual(['rm', 'echo']);
   });
 
   it('still joins a continued command', () => {

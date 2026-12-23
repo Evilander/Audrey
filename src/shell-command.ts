@@ -221,7 +221,7 @@ function tokenize(command: string): Token[] {
         wasQuoted = found = true;
         continue;
       }
-      if (/[\s;&|<>()]/.test(ch)) break;
+      if (/[ \t\n;&|<>()]/.test(ch)) break;
       if (ch === '`' || (ch === '$' && expansionRuns(command, i))) tokens.push({ kind: 'subst' });
       if (ch === '$' || ch === '*' || ch === '?' || ch === '[') wordExpands = true;
       text += ch;
@@ -338,6 +338,9 @@ function tokenize(command: string): Token[] {
     }
 
     if (ch === '\n' || ch === '\r') {
+      // Alone, a carriage return is one more character of the word, so a `#`
+      // after it starts no comment.
+      if (ch === '\r' && next !== '\n' && next !== undefined) tokens.push({ kind: 'subst' });
       flush();
       i++;
       if (ch === '\r' && next === '\n') i++;
@@ -399,8 +402,10 @@ function tokenize(command: string): Token[] {
       const op = rest.match(/^(?:<<<|&>>|&>|>>|>\||>&|<&|<>|>|<)/)?.[0] ?? ch;
       i += op.length;
       if (op === '>&' || op === '<&') {
-        // Descriptor duplication (`2>&1`, `>&2`) touches no file.
-        const dup = command.slice(i).match(/^\s*(?:\d+|-)(?![^\s;&|<>()])/);
+        // Descriptor duplication (`2>&1`, `>&2`) touches no file. JavaScript's
+        // `\s` also covers a carriage return and a no-break space, which are
+        // part of a file name to the shell.
+        const dup = command.slice(i).match(/^[ \t]*(?:\d+|-)(?![^ \t\n;&|<>()])/);
         if (dup) {
           i += dup[0].length;
           continue;
@@ -432,7 +437,11 @@ function tokenize(command: string): Token[] {
       continue;
     }
 
-    if ((ch === '{' || ch === '}') && !hasWord && (next === undefined || /[\s;&|]/.test(next))) {
+    if (
+      (ch === '{' || ch === '}') &&
+      !hasWord &&
+      (next === undefined || /[ \t\r\n;&|]/.test(next))
+    ) {
       tokens.push({ kind: 'sep', pipe: false });
       i++;
       continue;
@@ -2569,7 +2578,7 @@ function joinContinuedLines(command: string): string {
     else if (ch === "'") copyTo(indexOrEnd(command, "'", i + 1) + 1);
     else if (command.startsWith("$'", i)) copyTo(ansiQuoteEnd(command, i + 2) + 1);
     else if (command.startsWith('$$', i)) copyTo(i + 2);
-    else if (ch === '#' && /[\s;&|()]/.test(joined.at(-1) ?? ' ')) {
+    else if (ch === '#' && /[ \t\n;&|()]/.test(joined.at(-1) ?? ' ')) {
       copyTo(indexOrEnd(command, '\n', i));
     } else if (command.startsWith('<<<', i)) copyTo(i + 3);
     else if (command.startsWith('<<', i)) {
@@ -2640,7 +2649,7 @@ function scanShell(
     else if (ch === "'") i = indexOrEnd(text, "'", i + 1) + 1;
     else if (ch === '"') i = scanShell(text, i + 1, '"', found, depth + 1) + 1;
     else if (ch === '(') i = scanShell(text, i + 1, ')', found, depth + 1) + 1;
-    else if (ch === '#' && /[\s;&|(]/.test(text[i - 1] ?? ' ')) i = indexOrEnd(text, '\n', i);
+    else if (ch === '#' && /[ \t\n;&|(]/.test(text[i - 1] ?? ' ')) i = indexOrEnd(text, '\n', i);
     else if (text.startsWith('<<<', i)) i += 3;
     else if (text.startsWith('<<', i)) {
       HEREDOC_OPERATOR.lastIndex = i;
