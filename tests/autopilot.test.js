@@ -61,8 +61,7 @@ describe('Audrey Autopilot', () => {
       extractExplicitMemories('Please remember that staging runs in us-east-2.')[0].content,
     ).toBe('staging runs in us-east-2.');
     const durableIntent = extractExplicitMemories('From now on, run npm test before release.')[0];
-    expect(durableIntent.tags).toContain('durable-intent');
-    expect(durableIntent.tags).not.toContain('must-follow');
+    expect(durableIntent.tags).toEqual(expect.arrayContaining(['durable-intent', 'must-follow']));
     expect(durableIntent.scope).toBe('project');
     expect(extractExplicitMemories('I prefer concise pull request descriptions.')[0].scope).toBe(
       'global',

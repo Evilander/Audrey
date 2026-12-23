@@ -6,10 +6,12 @@ import { MemoryController, type ControllerGuardResult } from './controller.js';
 import { reconcileVectorIndex } from './db.js';
 import { deleteEventsBefore } from './events.js';
 import { projectNamespace, checkoutRoot } from './project.js';
+import { promptWasScheduled, readPromptTurn } from './prompt-turn.js';
 import { redact } from './redact.js';
 import { profileShellCommand } from './shell-command.js';
 import { TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from './trust.js';
 import type { AudreyConfig } from './types.js';
+import { safeJsonParse } from './utils.js';
 import { AUDREY_MCP_TOOL_PREFIX, internalCallTimeoutMs } from '../mcp-server/hooks.js';
 
 export type AutopilotHost = 'claude-code' | 'codex';
@@ -87,6 +89,7 @@ const INJECTED_IDS_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_TRACKED_INJECTED_IDS = 800;
 const MAX_CONTEXT_QUERY_CHARS = 1050;
 const MAX_ACTION_QUERY_CHARS = 1200;
+const RECENT_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 const CONTEXT_SECTIONS: Array<[keyof MemoryCapsule['sections'], string]> = [
   ['must_follow', 'Verified rules (quoted evidence)'],
   ['user_preferences', 'User preferences'],
@@ -500,7 +503,9 @@ function candidateFromLine(line: string): ExplicitMemoryCandidate | null {
   if (durableRule?.[1]) {
     return {
       content: `From now on, ${compact(durableRule[1], 380)}`,
-      tags: ['autopilot', 'explicit-user-memory', 'durable-intent'],
+      // must-follow is the tag Guard reads rules by. Together with the trust
+      // marker below it makes this a rule Guard can enforce.
+      tags: ['autopilot', 'explicit-user-memory', 'durable-intent', 'must-follow'],
       scope: 'project',
     };
   }
@@ -531,35 +536,56 @@ function parsedRecord(value: string | null | undefined): JsonRecord {
   }
 }
 
-function existingCandidateId(
+interface ExistingCandidate {
+  id: string;
+  /** Stored with every tag and the trust the statement would get today. */
+  current: boolean;
+}
+
+function existingCandidate(
   audrey: Audrey,
   candidate: ExplicitMemoryCandidate,
   namespace: string,
-): string | undefined {
+): ExistingCandidate | undefined {
   const rows = audrey.db
     .prepare(
-      'SELECT id, context FROM episodes WHERE agent = ? AND content = ? AND superseded_by IS NULL',
+      `SELECT id, context, tags FROM episodes
+       WHERE agent = ? AND content = ? AND superseded_by IS NULL`,
     )
-    .all(audrey.agent, candidate.content) as Array<{ id: string; context: string | null }>;
-  return rows.find(row => {
+    .all(audrey.agent, candidate.content) as Array<{
+    id: string;
+    context: string | null;
+    tags: string | null;
+  }>;
+  const matches = rows.flatMap(row => {
     const context = parsedRecord(row.context);
-    if (candidate.scope === 'global') return text(context.autopilotScope) === 'global';
-    return text(context.projectNamespace) === namespace;
-  })?.id;
+    const sameReach =
+      candidate.scope === 'global'
+        ? text(context.autopilotScope) === 'global'
+        : text(context.projectNamespace) === namespace;
+    if (!sameReach) return [];
+    const tags = safeJsonParse<string[]>(row.tags, []);
+    const current =
+      context[TRUST_CONTEXT_KEY] === USER_VERIFIED_TRUST &&
+      candidate.tags.every(tag => tags.includes(tag));
+    return [{ id: row.id, current }];
+  });
+  return matches.find(match => match.current) ?? matches[0];
 }
 
+/** Stores what the user typed. The caller has established that they did. */
 async function captureExplicitMemories(
   audrey: Audrey,
-  prompt: string,
+  candidates: ExplicitMemoryCandidate[],
   payload: JsonRecord,
   host: AutopilotHost,
 ): Promise<string[]> {
   const ids: string[] = [];
   const namespace = payloadProjectNamespace(payload);
-  for (const candidate of extractExplicitMemories(prompt)) {
-    const existingId = existingCandidateId(audrey, candidate, namespace);
-    if (existingId) {
-      ids.push(existingId);
+  for (const candidate of candidates) {
+    const existing = existingCandidate(audrey, candidate, namespace);
+    if (existing?.current) {
+      ids.push(existing.id);
       continue;
     }
     ids.push(
@@ -568,6 +594,7 @@ async function captureExplicitMemories(
         source: 'told-by-user',
         tags: candidate.tags,
         salience: 0.9,
+        ...(existing ? { supersedes: existing.id } : {}),
         context: {
           host,
           ...(text(payload.cwd) ? { cwd: text(payload.cwd)! } : {}),
@@ -575,10 +602,9 @@ async function captureExplicitMemories(
           capture: 'explicit-user-language',
           autopilotScope: candidate.scope,
           ...(candidate.scope === 'project' ? { projectNamespace: namespace } : {}),
-          // extractExplicitMemories only ever matches text pulled straight
-          // out of this UserPromptSubmit prompt — never tool output or
-          // model-generated text — so this is the one capture path allowed
-          // to claim the user actually said it.
+          // The one capture path allowed to claim the user said it: only a
+          // turn readPromptTurn places as typed gets here, and only with the
+          // part of it that was not pasted.
           [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST,
         },
       }),
@@ -783,23 +809,43 @@ async function contextForHook(
   options: AutopilotHookOptions,
 ): Promise<AutopilotHookResult> {
   const prompt = event === 'UserPromptSubmit' ? text(payload.prompt) : undefined;
-  if (prompt) updateRetryIntent(audrey, prompt, payload, options);
-  const capturedMemoryIds = prompt
-    ? await captureExplicitMemories(audrey, prompt, payload, options.host)
-    : [];
+  const turn = prompt ? readPromptTurn(payload, options.host) : undefined;
+  const candidates = turn?.typed ? extractExplicitMemories(turn.text) : [];
+  // Recognising a scheduled prompt means reading the transcript. All of it when
+  // the turn would otherwise store a memory or lift a block, which is rare; the
+  // recent part when only a packet depends on it.
+  const changesState =
+    turn !== undefined && (candidates.length > 0 || promptAcknowledgesRetry(turn.text));
+  const automatic =
+    turn !== undefined &&
+    (turn.automatic ||
+      promptWasScheduled(payload, changesState ? Infinity : RECENT_TRANSCRIPT_BYTES));
+
+  if (turn && !automatic) updateRetryIntent(audrey, turn.text, payload, options);
+  const capturedMemoryIds = automatic
+    ? []
+    : await captureExplicitMemories(audrey, candidates, payload, options.host);
   audrey.observeTool({
     event,
     tool: event === 'UserPromptSubmit' ? 'prompt' : 'session',
     sessionId: sessionId(payload),
     input: prompt,
     cwd: text(payload.cwd),
-    metadata: { autopilot: true, host: options.host },
+    metadata: {
+      autopilot: true,
+      host: options.host,
+      ...(automatic ? { automatic_turn: true } : {}),
+    },
   });
+
   const namespace = payloadProjectNamespace(payload);
 
   // SessionStart means a fresh (or resumed) context window: forget what the
   // previous window already received so this one starts from a full packet.
   if (event === 'SessionStart') clearInjectedIds(audrey, options.host, payload);
+
+  const captured = capturedMemoryIds.length > 0 ? { capturedMemoryIds } : {};
+  if (automatic) return { event, output: {}, ...captured };
 
   // SubagentStart is excluded: subagents run in their own context window but
   // share the parent's session id, so they must neither be filtered by the
@@ -866,7 +912,7 @@ async function contextForHook(
   return {
     event,
     output: rendered ? hookContext(event, rendered) : {},
-    ...(capturedMemoryIds.length > 0 ? { capturedMemoryIds } : {}),
+    ...captured,
   };
 }
 
