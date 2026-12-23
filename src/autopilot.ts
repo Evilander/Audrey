@@ -11,7 +11,7 @@ import { scopeCapsuleToProject, contextBelongsToProject } from './project-memory
 import { MemoryController, type ControllerGuardResult } from './controller.js';
 import { reconcileVectorIndex } from './db.js';
 import { deleteEventsBefore } from './events.js';
-import { commandsInArguments } from './mcp-arguments.js';
+import { commandsInArguments, filesInArguments } from './mcp-arguments.js';
 import { READING_TOOLS, type RuleAction } from './command-steps.js';
 import { ruleStopsLook } from './preflight.js';
 import { projectNamespace, checkoutRoot } from './project.js';
@@ -227,7 +227,7 @@ function toolOutput(payload: JsonRecord): unknown {
   return payload.tool_response ?? payload.tool_output ?? payload.output;
 }
 
-function filesFromInput(input: JsonRecord): string[] {
+function filesFromInput(input: JsonRecord, isMcp: boolean): string[] {
   const paths = ['file_path', 'path', 'notebook_path']
     .map(key => text(input[key]))
     .filter((path): path is string => Boolean(path));
@@ -242,7 +242,8 @@ function filesFromInput(input: JsonRecord): string[] {
   const extra = Array.isArray(input.files)
     ? input.files.map(text).filter((path): path is string => Boolean(path))
     : [];
-  return [...new Set([...paths, ...nestedPaths, ...extra])]
+  const named = isMcp ? filesInArguments(input) : [];
+  return [...new Set([...paths, ...nestedPaths, ...extra, ...named])]
     .map(path => compact(path, 1000))
     .slice(0, 50);
 }
@@ -281,7 +282,8 @@ function canonicalInput(value: unknown): unknown {
 function summarizeAction(payload: JsonRecord): ActionSummary {
   const tool = toolName(payload);
   const input = toolInput(payload);
-  const files = filesFromInput(input);
+  const isMcp = tool.toLowerCase().startsWith('mcp__');
+  const files = filesFromInput(input, isMcp);
   const identityInput = text(input.command)
     ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'description'))
     : input;
@@ -289,7 +291,6 @@ function summarizeAction(payload: JsonRecord): ActionSummary {
   const rawActionHash = sha256(`${tool}\n${serialized}`);
   const identity = `input_chars=${serialized.length}`;
   const command = text(input.command);
-  const isMcp = tool.toLowerCase().startsWith('mcp__');
   const given = isMcp ? commandsInArguments(tool, input) : undefined;
   if (command) {
     const commandSummary = compact(

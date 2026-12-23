@@ -2272,8 +2272,15 @@ function mcpSteps(action: RuleAction, files: string[]): Step[] {
     paths: files,
     ...(verb ? { [sure ? 'looks' : 'mayLook']: stem(verb) } : {}),
   };
-  const writes = !verb && names.at(-1)?.some(part => EDIT_STEMS.includes(part));
-  return writes && files.length > 0 ? [step, editStep(files, 'write')] : [step];
+  if (files.length === 0 || sure) return [step];
+  if (names.at(-1)?.some(part => EDIT_STEMS.includes(part)))
+    return [step, editStep(files, 'write')];
+  // What another tool does with a file its name does not say.
+  return [
+    step,
+    { ...editStep(files, 'write'), writes: 'maybe' },
+    readStep({ paths: files, reads: 'maybe' }),
+  ];
 }
 
 /**

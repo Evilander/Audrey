@@ -5,7 +5,8 @@
  * or `text`. Each server names its arguments as it likes, so what a tool is
  * called and what an argument is called both say whether a text is there to be
  * run or to be read by somebody. The commands come back as one shell script,
- * to be matched the way a shell call is.
+ * to be matched the way a shell call is. The files it works on are found by the
+ * names of their arguments as well.
  */
 
 import { INTERPRETERS, programName, PROGRAMS, words } from './command-steps.js';
@@ -14,7 +15,8 @@ import { mcpOperation, mcpReadingVerb } from './tool-names.js';
 type Arguments = Record<string, unknown>;
 
 const RUNS_THINGS = words(
-  'run exec execute shell terminal command cmd bash zsh sh powershell ssh eval evaluate script ' +
+  'run exec execute shell terminal term tty pty tmux iterm command cmd bash zsh sh powershell ssh ' +
+    'eval evaluate script ' +
     'process spawn repl console invoke job keys type sandbox kernel notebook code',
 );
 const HOLDS_COMMAND =
@@ -30,6 +32,9 @@ const HOLDS_TEXT =
 const NAMES_PROGRAM = /^(?:command|cmd|program|executable|binary|bin|tool)$/i;
 const HOLDS_WORDS = /^(?:args?|argv|arguments|params|parameters|options|flags)$/i;
 
+const HOLDS_FILES =
+  /(?:^|_)(?:path|paths|uri)$|[a-z]Paths?$|^(?:files?|file_?names?|filepaths?|source|destination|src|dest|dst)$/;
+const MAX_FILE_CHARS = 1000;
 const MAX_COMMANDS = 50;
 const MAX_NESTING = 6;
 
@@ -52,6 +57,39 @@ function parsed(text: string): unknown {
   }
 }
 
+/** The files an MCP tool is given, wherever they stand in its arguments. */
+export function filesInArguments(input: Arguments): string[] {
+  const files: string[] = [];
+  const walk = (key: string, value: unknown, depth: number): void => {
+    if (depth > MAX_NESTING || files.length >= MAX_COMMANDS) return;
+    if (isText(value)) {
+      const path = value.replace(/^file:\/\//i, '');
+      const isElsewhere = /^[a-z][\w+.-]+:\/\//i.test(path);
+      const isPath = path.length <= MAX_FILE_CHARS && !path.includes('\n') && !isElsewhere;
+      if (HOLDS_FILES.test(key) && isPath) files.push(path);
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(key, item, depth + 1);
+    } else if (value && typeof value === 'object') {
+      for (const [name, item] of Object.entries(value)) walk(name, item, depth + 1);
+    }
+  };
+  walk('', input, 0);
+  return files;
+}
+
+/** Where a push goes, as `git push` is told: the remote and then the branches. */
+function pushTarget(input: Arguments): string[] {
+  const valuesOf = (keys: RegExp): string[] =>
+    Object.entries(input)
+      .filter(([key]) => keys.test(key))
+      .flatMap(([, value]) => value)
+      .filter(isText)
+      .map(inQuotes);
+  const branches = valuesOf(/^(?:branch|branch_?name|branches|ref|refs|refspecs?|target_branch)$/i);
+  if (branches.length === 0) return [];
+  return [valuesOf(/^remote(?:_?name)?$/i)[0] ?? 'origin', ...branches];
+}
+
 /** The git command that `git_push` stands for, with the switches that are on. */
 function namedCommand(tool: string, input: Arguments): string | undefined {
   const switches = Object.entries(input)
@@ -68,6 +106,8 @@ function namedCommand(tool: string, input: Arguments): string | undefined {
   const operation = mcpOperation(tool);
   const named = [...server.toLowerCase().split(/[^a-z0-9]+/), ...operation];
   const program = Math.max(...named.map((word, index) => (PROGRAMS.has(word) ? index : -1)));
+  const target = operation.includes('push') ? pushTarget(input) : [];
+  if (target.length > 0) return ['git push', ...switches, ...target].join(' ');
   if (program !== -1) return [...named.slice(program), ...switches].join(' ');
   return switches.length > 0 ? [operation.join('-'), ...switches].join(' ') : undefined;
 }

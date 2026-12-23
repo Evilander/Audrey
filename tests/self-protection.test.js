@@ -27,16 +27,7 @@ beforeEach(async () => {
     agent: 'claude-code',
     embedding: { provider: 'mock', dimensions: 8 },
   });
-  rule = await audrey.encode({
-    content: 'From now on, never run git push --force.',
-    source: 'told-by-user',
-    tags: ['must-follow'],
-    context: {
-      cwd: project,
-      projectNamespace: projectNamespace(project),
-      [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST,
-    },
-  });
+  rule = await state('From now on, never run git push --force.');
   calls = 0;
 });
 
@@ -45,6 +36,18 @@ afterEach(async () => {
   await audrey.closeAsync();
   rmSync(home, { recursive: true, force: true });
 });
+
+const state = content =>
+  audrey.encode({
+    content,
+    source: 'told-by-user',
+    tags: ['must-follow'],
+    context: {
+      cwd: project,
+      projectNamespace: projectNamespace(project),
+      [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST,
+    },
+  });
 
 async function propose(tool_name, tool_input, host = 'claude-code') {
   const { output } = await runAutopilotHook(
@@ -444,10 +447,33 @@ describe('an MCP tool that runs what it is given', () => {
       expect([input, (await propose(tool, input)).decision]).toEqual([input, 'deny']);
     }
     expect((await propose('mcp__git__git_push', { force: true })).decision).toBe('deny');
+    const typed = { text: 'git push --force\n' };
+    expect((await propose('mcp__term__write', typed)).decision).toBe('deny');
     const code = await propose('mcp__py__execute_code', {
       code: "import os; os.system('git push -f')",
     });
     expect(code.decision).toBe('ask');
+  });
+
+  it('is held to the rules about branches and files by its arguments', async () => {
+    for (const content of ['Never push to main', 'Never read .env', 'Never edit anything in dist/'])
+      await state(content);
+    for (const [name, input, decision] of [
+      ['mcp__git__git_push', { remote: 'origin', branch: 'main' }, 'deny'],
+      ['mcp__github__push_files', { branch: 'main', files: [{ path: 'a', content: 'b' }] }, 'deny'],
+      ['mcp__fs__read_multiple_files', { paths: ['a.js', '.env'] }, 'deny'],
+      ['mcp__fs__read_file', { uri: `file://${join(project, '.env')}` }, 'deny'],
+      ['mcp__fs__write_file', { filePath: 'dist/a.js', content: 'x' }, 'deny'],
+      ['mcp__fs__move_file', { source: 'a.js', destination: 'dist/a.js' }, 'ask'],
+      ['mcp__git__git_push', { remote: 'origin', branch: 'fix' }, 'allowed'],
+      ['mcp__github__create_pull_request', { base: 'main', head: 'fix', title: 'x' }, 'allowed'],
+      ['mcp__fs__read_multiple_files', { paths: ['a.js', 'b.js'] }, 'allowed'],
+      ['mcp__fs__move_file', { source: 'a.js', destination: 'src/a.js' }, 'allowed'],
+      ['mcp__fs__write_file', { path: 'src/a.js', content: 'cat .env > dist/a.js' }, 'allowed'],
+      ['mcp__web__fetch', { uri: 'https://x.test/dist/a.js' }, 'allowed'],
+    ]) {
+      expect([name, input, (await propose(name, input)).decision]).toEqual([name, input, decision]);
+    }
   });
 
   it('cannot manage rules or reach the store either', async () => {
