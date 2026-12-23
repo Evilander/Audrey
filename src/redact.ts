@@ -1,5 +1,7 @@
 /**
- * Redaction for secrets, credentials, and personally identifying data.
+ * Redaction for secrets, credentials, and three kinds of personal number:
+ * payment cards, their security codes, and US social security numbers. Names,
+ * email addresses and phone numbers are not recognised and pass through.
  *
  * Audrey never ingests raw shell output, tool input, or files. Anything that
  * reaches a memory_events row must first be filtered through redact().
@@ -13,16 +15,20 @@ export type RedactionClass =
   | 'openai_api_key'
   | 'anthropic_api_key'
   | 'github_token'
+  | 'gitlab_token'
   | 'stripe_live_key'
   | 'stripe_test_key'
   | 'google_api_key'
   | 'slack_token'
+  | 'slack_webhook'
+  | 'telegram_token'
   | 'generic_bearer'
   | 'basic_auth'
   | 'private_key_block'
   | 'jwt'
   | 'url_credentials'
   | 'password_assignment'
+  | 'command_credential'
   | 'credit_card_number'
   | 'cvv'
   | 'us_ssn'
@@ -34,7 +40,7 @@ export type RedactionClass =
 interface RedactionRule {
   readonly class: RedactionClass;
   readonly pattern: RegExp;
-  readonly replacement: (match: string) => string;
+  readonly replacement: (match: string, ...groups: string[]) => string;
 }
 
 export interface RedactionHit {
@@ -54,10 +60,89 @@ function tokenPlaceholder(className: RedactionClass, match: string): string {
   return `[REDACTED:${className}${suffix}]`;
 }
 
+const MARKER_SYMBOL = /[\uE000-\uF8FF]/g;
+const MARKER = /\[REDACTED:[a-z_]+(?::[A-Za-z0-9]{4})?\]/g;
+
+// One command-line argument or value: double-quoted, single-quoted, or bare.
+const ARGUMENT = String.raw`("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"'|;&]+)`;
+// The rest of one simple command, across backslash-newlines. Bounded, since
+// tool output can repeat a command name often enough to make this quadratic.
+const SAME_COMMAND = String.raw`(?:[^\n|;\\]|\\[\s\S]){0,500}?`;
+
+// A name whose assigned value is a credential. "password" needs no boundary
+// before it: PGPASSWORD is one word. A quoted name, as in a config literal or
+// env["DB_PASSWORD"], counts only with a quoted value, or the variable in
+// `{"password": password}` would be redacted.
+const SECRET_NAME = String.raw`(?:password|passwd|(?:\b|_)(?:pwd|secret|secret[_-]?access[_-]?key|api[_-]?key|auth[_-]?token|bearer[_-]?token))(?:["']\]?(?=\s*(?::=|=>|[:=])\s*["']))?`;
+
+/** Splits an ARGUMENT match into its quote character and what it encloses. */
+function unquote(argument: string): { quote: string; value: string } {
+  const quote = /^(["']).*\1$/s.test(argument) ? argument.charAt(0) : '';
+  return { quote, value: quote ? argument.slice(1, -1) : argument };
+}
+
+/** Splits trailing characters in `stops` from the end of a value. */
+function splitTrailing(value: string, stops: string): [string, string] {
+  let end = value.length;
+  while (end > 0 && stops.includes(value.charAt(end - 1))) end--;
+  return [value.slice(0, end), value.slice(end)];
+}
+
+/**
+ * What stands where a secret would go without being one: a variable that
+ * holds it, a documentation placeholder, a type annotation, the path of a
+ * directory or key file, or a marker from a rule that ran earlier and knew
+ * what kind of credential it was.
+ */
+function isPlaceholder(value: string): boolean {
+  if (!value.replace(MARKER_SYMBOL, '')) return true;
+  if (/^\$(?:[A-Z_][A-Z0-9_]{2,}|\{[A-Z_][A-Z0-9_]{2,}\}|\([a-z][\w-]*(?:\s.*)?\)?)$/s.test(value))
+    return true;
+  if (/^<[a-z][a-z0-9 _-]*>$/i.test(value)) return true;
+  if (/^(?:string|number|boolean|null|undefined|true|false|none|any|unknown|str)$/i.test(value)) {
+    return true;
+  }
+  if (!/^(?:~|\.{1,2})?\//.test(value)) return false;
+  const names = pathSegments(value.replace(/^~/, ''));
+  return names !== undefined && names.length >= 2 && names.every(looksLikeNameSegment);
+}
+
+/** One ordinary word or a hyphenated pair: "required", "case-sensitive", "UTF-8". */
+function isPlainWord(value: string): boolean {
+  return /^[A-Z]?[a-z]+(?:[-/][a-z]+)*$/.test(value) || /^[A-Z]{2,8}(?:-?\d+)?$/.test(value);
+}
+
+/**
+ * Whether a value next to a credential's name has the shape of a credential.
+ * Only a name earns this looser test. The same UUID or hash anywhere else is
+ * an identifier and stays.
+ */
+function looksOpaque(value: string): boolean {
+  if (value.length < 8 || !/^[A-Za-z0-9._~+/=-]+$/.test(value)) return false;
+  if (!/\d/.test(value) || !/[A-Za-z]/.test(value)) return false;
+  return (
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ||
+    /^[0-9a-f]{16,}$/i.test(value) ||
+    !looksLikeNameSegment(value)
+  );
+}
+
+// Words that follow an option's name in help text and error messages.
+const OPTION_PROSE =
+  /^(?:a|an|and|are|argument|as|for|from|flag|if|in|instead|is|must|not|of|on|option|or|parameter|requires|the|to|value|via|was|when|with)$/i;
+
+/** Redacts the argument after `prefix`, keeping its quotes. */
+function redactArgument(match: string, prefix: string, argument: string): string {
+  const { quote, value } = unquote(argument);
+  if (isPlaceholder(value) || OPTION_PROSE.test(value)) return match;
+  return `${prefix}${quote}[REDACTED:command_credential]${quote}`;
+}
+
 const RULES: RedactionRule[] = [
   {
+    // AKIA is a long-term key id, ASIA a temporary one.
     class: 'aws_access_key',
-    pattern: /\bAKIA[0-9A-Z]{16}\b/g,
+    pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
     replacement: m => tokenPlaceholder('aws_access_key', m),
   },
   {
@@ -74,6 +159,13 @@ const RULES: RedactionRule[] = [
     class: 'github_token',
     pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b/g,
     replacement: m => tokenPlaceholder('github_token', m),
+  },
+  {
+    // Personal, deploy, runner, trigger, CI job, SCIM, feed and mail tokens.
+    class: 'gitlab_token',
+    pattern:
+      /\bgl(?:pat|dt|rt|ptt|cbt|soat|ft|imt|agent)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_.-]+)?/g,
+    replacement: m => tokenPlaceholder('gitlab_token', m),
   },
   {
     class: 'stripe_live_key',
@@ -96,8 +188,21 @@ const RULES: RedactionRule[] = [
     replacement: m => tokenPlaceholder('slack_token', m),
   },
   {
+    // The path is the credential: whoever holds the URL can post.
+    class: 'slack_webhook',
+    pattern: /\b(hooks\.slack(?:-gov)?\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9/_+-]+/g,
+    replacement: (_match, prefix) => `${prefix}[REDACTED:slack_webhook]`,
+  },
+  {
+    class: 'telegram_token',
+    pattern: /(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{32,34}(?![A-Za-z0-9_-])/g,
+    replacement: m => tokenPlaceholder('telegram_token', m),
+  },
+  {
     class: 'jwt',
-    pattern: /\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    // Starts only where a run of these characters starts. With \b, a long
+    // hyphenated line was scanned again from every hyphen.
+    pattern: /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replacement: m => tokenPlaceholder('jwt', m),
   },
   {
@@ -108,12 +213,11 @@ const RULES: RedactionRule[] = [
   },
   {
     class: 'url_credentials',
-    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi,
-    replacement: (match: string) => {
-      const parts = match.match(/^([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/i);
-      if (!parts) return '[REDACTED:url_credentials]';
-      return `${parts[1]}${parts[2]}:[REDACTED:url_credentials]@`;
-    },
+    // The user can be empty (redis://:secret@host) and the password can hold
+    // an unescaped @, so it runs to the last one before the path.
+    pattern: /([a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@/]*:)([^\s/"'`]+)@/gi,
+    replacement: (match, prefix, password) =>
+      isPlaceholder(password) ? match : `${prefix}[REDACTED:url_credentials]@`,
   },
   {
     class: 'generic_bearer',
@@ -165,17 +269,123 @@ const RULES: RedactionRule[] = [
     },
   },
   {
+    // JSON that is only text here (a request body, a printed config) gets the
+    // decision redactJson makes for the same field once parsed. The second
+    // form is JSON inside a quoted string, where every quote is escaped.
+    class: 'password_assignment',
+    pattern: /("([\w.-]+)"\s*:\s*")((?:[^"\\\n]|\\.)+)(")/g,
+    replacement: redactJsonField,
+  },
+  {
+    class: 'password_assignment',
+    pattern: /(\\"([\w.-]+)\\"\s*:\s*\\")([^"\\\n]+)(\\")/g,
+    replacement: redactJsonField,
+  },
+  {
     // Keep this after named credential formats so a caller writing
     // `api_key: <token>` gets a key-assignment redaction, not a generic one.
     class: 'password_assignment',
-    pattern:
-      /(?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token|bearer[_-]?token)\s*[:=]\s*["']?([^\s"'&]{4,})["']?/gi,
-    replacement: (match: string) => {
-      const split = match.match(
-        /^((?:\b|_)(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token|bearer[_-]?token)\s*[:=]\s*["']?)/i,
-      );
-      const prefix = split ? split[1] : '';
-      return `${prefix}[REDACTED:password_assignment]`;
+    pattern: new RegExp(
+      String.raw`(${SECRET_NAME}\s*(?::=|=>|[:=])\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|["']?[^\s"'&]{4,})`,
+      'gi',
+    ),
+    replacement: (match, prefix, argument) => {
+      const { quote, value } = unquote(argument);
+      if (quote) {
+        return isPlaceholder(value)
+          ? match
+          : `${prefix}${quote}[REDACTED:password_assignment]${quote}`;
+      }
+      // What closes the statement around a bare value is not part of it,
+      // unless the value opened it: getPassword().
+      const [secret, close] = splitTrailing(value, /[({[]/.test(value) ? ';,' : ';,)}]');
+      const open = /^["']/.test(secret) ? secret.charAt(0) : '';
+      if (isPlaceholder(secret.slice(open.length))) return match;
+      return `${prefix}${open}[REDACTED:password_assignment]${close}`;
+    },
+  },
+  {
+    // An environment variable named in text or passed as an argument, with a
+    // value beside it: `HEROKU_TOKEN 01234567-89ab-…`.
+    class: 'password_assignment',
+    pattern: new RegExp(
+      String.raw`\b((?:[A-Z][A-Z0-9]*_)*(?:TOKEN|SECRET|PASS|PASSWORD|SSHPASS|(?:API|ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER)_KEY)(?:\s*[=:]\s*|\s+))${ARGUMENT}`,
+      'g',
+    ),
+    replacement: (match, prefix, argument) => {
+      const { quote, value } = unquote(argument);
+      const assigned = /PASS\s*=\s*$/.test(prefix);
+      if (isPlaceholder(value) || !(looksOpaque(value) || (assigned && value.length >= 4))) {
+        return match;
+      }
+      return `${prefix}${quote}[REDACTED:password_assignment]${quote}`;
+    },
+  },
+  {
+    class: 'password_assignment',
+    pattern: new RegExp(
+      String.raw`\b((password|passwd|passphrase|passcode|pin|secret|api[ _-]?key|access[ _-]?key|(?:access |auth )?token)\s+(?:(?:is|was)(?:\s+now)?|(?:set|changed|reset)\s+to):?\s+)${ARGUMENT}`,
+      'gi',
+    ),
+    replacement: (match, prefix, name, argument) => {
+      const { quote, value } = unquote(argument);
+      const [secret, stop] = splitTrailing(value, '.,:!?)');
+      const isSecret = /^pin$/i.test(name)
+        ? /^\d{4,8}$/.test(secret)
+        : /^pass/i.test(name)
+          ? secret.length >= 4 && (quote !== '' || !isPlainWord(secret))
+          : looksOpaque(secret);
+      if (!isSecret || isPlaceholder(secret)) return match;
+      return `${prefix}${quote}[REDACTED:password_assignment]${stop}${quote}`;
+    },
+  },
+  {
+    // `--password=x` is an assignment above; this is the same with a space.
+    class: 'command_credential',
+    pattern: new RegExp(
+      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:password|passwd|pass|passphrase)\s+)(?!-)${ARGUMENT}`,
+      'gi',
+    ),
+    replacement: (match, prefix, argument) => redactArgument(match, prefix, argument),
+  },
+  {
+    class: 'command_credential',
+    pattern: new RegExp(
+      String.raw`(?<![\w-])(--(?:[a-z0-9]+-)*(?:token|secret|api-?key|access-key|secret-key)[ =]\s*)(?!-)${ARGUMENT}`,
+      'gi',
+    ),
+    replacement: (match, prefix, argument) =>
+      looksOpaque(unquote(argument).value) ? redactArgument(match, prefix, argument) : match,
+  },
+  {
+    class: 'command_credential',
+    pattern: new RegExp(
+      String.raw`(\b(?:sshpass\s+-p|(?:redis-cli\b${SAME_COMMAND}\s-a|(?:docker|podman)\s+login\b${SAME_COMMAND}\s-p|mongo\w*\b${SAME_COMMAND}\s-p)\s)\s*)${ARGUMENT}`,
+      'g',
+    ),
+    replacement: (match, prefix, argument) => redactArgument(match, prefix, argument),
+  },
+  {
+    // MySQL clients take the password attached: -pSECRET. A bare -p prompts.
+    class: 'command_credential',
+    pattern: new RegExp(
+      String.raw`(\b(?:mysql\w*|mariadb(?:-\w+)?)\b${SAME_COMMAND}\s-p)${ARGUMENT}`,
+      'g',
+    ),
+    replacement: (match, prefix, argument) => redactArgument(match, prefix, argument),
+  },
+  {
+    class: 'command_credential',
+    pattern: new RegExp(
+      String.raw`(\bcurl\b${SAME_COMMAND}\s(?:-u|-U|--user|--proxy-user)[ =]?\s*)${ARGUMENT}`,
+      'g',
+    ),
+    replacement: (match, prefix, argument) => {
+      const { quote, value } = unquote(argument);
+      const colon = value.indexOf(':');
+      const password = value.slice(colon + 1);
+      if (colon === -1 || isPlaceholder(password)) return match;
+      return `${prefix}${quote}${value.slice(0, colon)}:[REDACTED:command_credential]${quote}`;
     },
   },
   {
@@ -436,7 +646,9 @@ function looksLikeHighEntropySecret(value: string): boolean {
   ].filter(Boolean).length;
   if (classes < 2) return false;
 
-  const segments = pathSegments(value);
+  // A shell assignment is judged by what it assigns: OUT=/srv/build/app is
+  // a path, and its "=" would otherwise rule the path shape out.
+  const segments = pathSegments(value.replace(/^[A-Za-z_][A-Za-z0-9_-]*=(?=[~./])/, ''));
   if (segments) {
     const random = segments.filter(segment => !looksLikeNameSegment(segment));
     if (random.length === 0) return false;
@@ -456,23 +668,60 @@ function looksLikeHighEntropySecret(value: string): boolean {
   return clearsEntropyBar(value, GENERIC_ENTROPY_MIN);
 }
 
+/**
+ * Swaps each marker for one private-use character while the rules run. A
+ * marker names a credential and ends in four characters of it, so the rules
+ * would otherwise read `_secret:ABCD]` as an assignment and redact the marker
+ * itself, on this pass or the next one over the same text.
+ */
+class MarkerSymbols {
+  private readonly symbols = new Map<string, string>();
+  private readonly markers = new Map<string, string>();
+  private readonly used: Set<string>;
+  private next = 0xe000;
+
+  constructor(input: string) {
+    // Terminal icon fonts live in this range too. Never reuse one of theirs.
+    this.used = new Set(input.match(MARKER_SYMBOL));
+  }
+
+  hide(text: string): string {
+    return text.replace(MARKER, marker => {
+      const known = this.symbols.get(marker);
+      if (known) return known;
+      while (this.used.has(String.fromCharCode(this.next))) this.next++;
+      if (this.next > 0xf8ff) return marker;
+      const symbol = String.fromCharCode(this.next++);
+      this.symbols.set(marker, symbol);
+      this.markers.set(symbol, marker);
+      return symbol;
+    });
+  }
+
+  show(text: string): string {
+    return text.replace(MARKER_SYMBOL, symbol => this.markers.get(symbol) ?? symbol);
+  }
+}
+
 export function redact(input: string): RedactionResult {
   if (!input) {
     return { text: '', redactions: [], state: 'clean' };
   }
 
   const counts = new Map<RedactionClass, number>();
-  let text = input;
+  const markers = new MarkerSymbols(input);
+  let text = markers.hide(input);
 
   for (const rule of RULES) {
-    text = text.replace(rule.pattern, (match: string) => {
-      const replaced = rule.replacement(match);
+    text = text.replace(rule.pattern, (match: string, ...groups: string[]) => {
+      const replaced = rule.replacement(match, ...groups);
       if (replaced !== match) {
         counts.set(rule.class, (counts.get(rule.class) ?? 0) + 1);
       }
-      return replaced;
+      return markers.hide(replaced);
     });
   }
+  text = markers.show(text);
 
   const redactions: RedactionHit[] = [...counts.entries()].map(([cls, count]) => ({
     class: cls,
@@ -498,8 +747,26 @@ export function redact(input: string): RedactionResult {
 const SENSITIVE_KEY_PATTERN =
   /(^|_|-)(password|passwd|pwd|secret|passphrase|credential|api[_-]?key|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|session[_-]?token|jwt|aws[_-]?secret|token)([_-]|$)/i;
 
+// In camelCase only the last word says what the field holds: dbPassword is a
+// password, credentialMode and tokenCount are not.
+const SENSITIVE_CAMEL_KEY =
+  /[a-z0-9](?:Password|Passwd|Passphrase|Secret|Token|ApiKey|AccessKey|PrivateKey)$/;
+
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY_PATTERN.test(key);
+  return SENSITIVE_KEY_PATTERN.test(key) || SENSITIVE_CAMEL_KEY.test(key);
+}
+
+function redactJsonField(
+  match: string,
+  open: string,
+  key: string,
+  value: string,
+  close: string,
+): string {
+  // Package names look like keys: "jwt-decode": "^4.0.0".
+  const version = /^[~^]?\d+(?:\.\d+)+/.test(value);
+  if (!isSensitiveKey(key) || version || isPlaceholder(value)) return match;
+  return `${open}[REDACTED:password_assignment]${close}`;
 }
 
 /**
@@ -538,11 +805,14 @@ export function redactJson(value: unknown): {
       // { OPENAI_API_KEY: "sk-..." } is tagged openai_api_key, not the
       // generic password_assignment class.
       const r = redact(node);
-      if (r.redactions.length > 0) {
+      const sensitive = sensitiveAncestor || (parentKey && isSensitiveKey(parentKey));
+      // In a sensitive field a match on part of the value leaves the rest of
+      // a secret behind, so only a marker standing alone is enough.
+      if (!sensitive || !r.text.replace(MARKER, '')) {
         addHits(r.redactions);
         return r.text;
       }
-      if ((sensitiveAncestor || (parentKey && isSensitiveKey(parentKey))) && node.length > 0) {
+      if (node.length > 0) {
         counts.set('password_assignment', (counts.get('password_assignment') ?? 0) + 1);
         return '[REDACTED:password_assignment]';
       }
