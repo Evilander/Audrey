@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { profileShellCommand } from '../dist/src/shell-command.js';
 
-// The kind of looking an agent does all day. None of it may be held up.
+// Everyday inspection commands. None of them may be held up.
 const EVERYDAY = [
   'git status -sb',
   'git status --porcelain=v1 --untracked-files=no',

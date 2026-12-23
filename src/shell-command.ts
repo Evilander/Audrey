@@ -71,11 +71,11 @@ const EXPANSION_MARK = '\uE002';
 const ANSI_MARK = '\uE003';
 
 // `${name}` and the forms that only default, slice or trim it. The others
-// assign (`${x:=y}`), look up another name (`${!x}`) or run what x holds
+// assign (`${x:=y}`, `${x:y++}`), look up another name (`${!x}`) or run what x holds
 // (`${x@P}`, zsh's `${(e)x}`), and quotes or braces inside one move the end of
 // the word.
 const PLAIN_PARAMETER =
-  /\$\{#?(?:\w+|[@*#?$-])(?:\[[\w@*$]+\])?(?::?[-+?][^{}'"\\`()]*|:[\w\s:$+*-]+|[#%/^,][^{}'"\\`()]*)?\}/y;
+  /\$\{#?(?:\w+|[@*#?$-])(?:\[[\w@*$]+\])?(?::?[-+?][^{}'"\\`()]*|:(?:[\w\s:$*]|\+(?!\+)|-(?!-))+|[#%/^,][^{}'"\\`()]*)?\}/y;
 
 function plainParameterAt(command: string, at: number): string | undefined {
   PLAIN_PARAMETER.lastIndex = at;
@@ -2011,7 +2011,8 @@ function allowsOptions(args: string[], { short, long }: OptionList): boolean {
 }
 
 // `"${x:---pager}"`, `"$unset--pager"` and `$'\x2d-pager'`.
-const HIDDEN_LONG_OPTION = /^\$(?:-|\{\w+:?[-+]-|\\(?:x2d|0?55|u0*2d))|^(?:\$\w+|\$\{\w+\})+--/i;
+const HIDDEN_LONG_OPTION =
+  /^\$(?:-|\{\w+:?[-+]-|\\(?:x2d|0?55|u0*2d))|^(?:\$\w+|\$\{\w+\})+(?:[:[]\S*)?--/i;
 
 // GNU and BSD grep only read. ugrep, which some setups install as grep, can
 // filter its input through a command and save its options to a file. A search
@@ -2450,14 +2451,24 @@ function printsNumbers(args: string[]): boolean {
   return args.some(arg => /%[-+ #$0-9.'hlLjzt]*[*diouxXeEfFgGaA]/.test(arg));
 }
 
+// Where printf wants a number zsh takes an expression, which may assign or
+// name a variable that holds another expression.
+function printedNumbersFit(args: Word[], values: Values): boolean {
+  const [format = '', ...rest] = args.map(asPassed);
+  // `"%$f"` may be `%d`.
+  if (!format.includes('$') && !printsNumbers([format, ...rest])) return true;
+  const named = rest.flatMap(text => text.match(/[A-Za-z_]\w*/g) ?? []);
+  return (
+    !rest.some(text => /[=[]|\+\+|--/.test(text)) &&
+    (values.plain || named.length === 0) &&
+    !named.some(name => SHELL_VARIABLE.test(name))
+  );
+}
+
 // Whether the verb still only reads with what the command itself put in the
 // variables among its arguments.
 function valuesFit(verb: string, args: Word[], values: Values): boolean {
-  // zsh takes a bare name for the variable where printf wants a number.
-  const names = args.map(word => word.text).filter(text => /^[A-Za-z_]\w*$/.test(text));
-  if (verb === 'printf' && names.length > 0 && printsNumbers(args.map(word => word.text))) {
-    if (!values.plain || names.some(name => SHELL_VARIABLE.test(name))) return false;
-  }
+  if (verb === 'printf' && !printedNumbersFit(args, values)) return false;
   if (!args.some(usesExpansion)) return true;
   const marked = args.map(markedExpansions);
   // Whatever it is, echo prints it, and `[[ "$x" = y ]]` compares it. Unlike
@@ -2736,8 +2747,8 @@ function profileJoinedCommand(command: string, options: ShellProfileOptions): Sh
   const readings =
     values.texts.length *
     parsed.segments
-      .filter(({ words }) => words.some(usesExpansion))
-      .reduce((total, { words }) => total + words.length, 0);
+      .filter(({ words, sources }) => sources.length > 0 || words.some(usesExpansion))
+      .reduce((total, { words, sources }) => total + words.length + sources.length, 0);
   let readOnly =
     !parsed.substitution &&
     parsed.segments.some(({ words, writes }) => words.length > 0 || writes) &&
