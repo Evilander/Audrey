@@ -771,6 +771,14 @@ interface ReadAction {
   context: ActionContext;
 }
 
+/**
+ * What is left of a rule when something it names is gone: a command that no
+ * longer exists cannot be asked for first, but what was forbidden still is.
+ */
+export function withoutPrerequisites(rule: CompiledRule): CompiledRule {
+  return { constraints: rule.constraints.filter(({ condition }) => condition.kind !== 'commands') };
+}
+
 // Every rule in force is applied to the same action.
 const readActions = new WeakMap<RuleAction, ReadAction>();
 

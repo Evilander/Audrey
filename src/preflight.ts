@@ -7,14 +7,28 @@ import {
   type CapsuleMode,
   type MemoryCapsule,
 } from './capsule.js';
+import { sourceReliability } from './confidence.js';
+import { refreshVectorRow } from './db.js';
 import { recordedCommands, type FailurePattern } from './events.js';
 import { groundingForMemories } from './grounding.js';
 import { projectNamespace } from './project.js';
 import { redact } from './redact.js';
-import { applyRule, compileRule, type CommandHistory, type RuleAction } from './rule-match.js';
-import { controlTrustFor, type ControlTrust } from './trust.js';
+import {
+  applyRule,
+  compileRule,
+  withoutPrerequisites,
+  type CommandHistory,
+  type RuleAction,
+} from './rule-match.js';
+import {
+  controlTrustFor,
+  STATED_IN_CONTEXT_KEY,
+  TRUST_CONTEXT_KEY,
+  USER_VERIFIED_TRUST,
+  type ControlTrust,
+} from './trust.js';
 import type { MemoryStatusResult, RecallOptions } from './types.js';
-import { requireAgent, resolveMemoryScope } from './utils.js';
+import { requireAgent, resolveMemoryScope, safeJsonParse } from './utils.js';
 
 export type PreflightDecision = 'go' | 'caution' | 'block';
 export type PreflightSeverity = 'info' | 'low' | 'medium' | 'high';
@@ -64,6 +78,8 @@ export interface PreflightWarning {
   recommended_action?: string;
   /** The rule holds only until the user agrees to the action. */
   needs_approval?: boolean;
+  /** Whether the rule forbids the action is not known: part of it could not be read. */
+  unread?: boolean;
 }
 
 /** A must-follow rule Guard cannot tie to any action, so it is never enforced. */
@@ -188,6 +204,10 @@ interface ControlRule {
   id: string;
   content: string;
   trust: ControlTrust;
+  /** Something it names is gone, so what it asks for first cannot be done. */
+  broken: boolean;
+  /** Where it was stated, if the user may not have typed it. */
+  statedIn?: string;
 }
 
 /**
@@ -202,7 +222,9 @@ function applyControlRules(
   const warnings: PreflightWarning[] = [];
   const unenforceable: UnenforceableRule[] = [];
   for (const rule of rules) {
-    const compiled = compileRule(rule.content);
+    const whole = compileRule(rule.content);
+    const compiled = rule.broken ? withoutPrerequisites(whole) : whole;
+    if (rule.broken && compiled.constraints.length === 0) continue;
     if (compiled.constraints.length === 0) {
       unenforceable.push({
         memory_id: rule.id,
@@ -217,10 +239,11 @@ function applyControlRules(
       type: 'must_follow',
       severity: verdict.outcome !== 'reminds' && rule.trust === 'verified' ? 'high' : 'medium',
       message: shorten(rule.content),
-      reason: `This must-follow rule applies to the action. ${trustNote(rule.trust)}`,
+      reason: `This must-follow rule ${verdict.unread ? 'may apply' : 'applies'} to the action. ${trustNote(rule.trust)}`,
       evidence_id: rule.id,
       recommended_action: verdict.advice ?? 'Apply this must-follow rule before acting.',
       ...(verdict.outcome === 'asks' ? { needs_approval: true } : {}),
+      ...(verdict.unread ? { unread: true } : {}),
     });
   }
   return { warnings, unenforceable };
@@ -249,6 +272,13 @@ function belongsToOtherProject(rawContext: string | null, cwd: string | undefine
   }
 }
 
+interface RuleScope extends Pick<PreflightOptions, 'projectNamespace' | 'cwd'> {
+  agent: string;
+  shared: boolean;
+  /** Include the rules nobody has confirmed, which are never enforced. */
+  unconfirmed?: boolean;
+}
+
 /**
  * Every trusted must-follow rule in force here. They are read by tag rather
  * than recalled: recall ranks by similarity and then cuts off, so a rule about
@@ -257,11 +287,7 @@ function belongsToOtherProject(rawContext: string | null, cwd: string | undefine
  * the partial index that makes it cheap. `capsuleIds` adds the rules under the
  * capsule's other control tags (`never`, `policy`, …) that recall returned.
  */
-function loadControlRules(
-  audrey: Audrey,
-  capsuleIds: string[],
-  options: Pick<PreflightOptions, 'projectNamespace' | 'cwd'> & { agent: string; shared: boolean },
-): ControlRule[] {
+function loadControlRules(audrey: Audrey, capsuleIds: string[], options: RuleScope): ControlRule[] {
   const rows = audrey.db
     .prepare(
       // The unary plus keeps the planner off the agent index, which would walk
@@ -285,43 +311,98 @@ function loadControlRules(
     rows.map(row => row.id),
   );
   return rows.flatMap(row => {
-    // An untrusted tag is a claim, not a control directive, and a rule that
-    // names something which no longer exists cannot be followed.
+    // An untrusted tag is a claim, not a control directive.
     const trust = controlTrustFor({
       source: row.source,
       context: row.context,
       createdAt: row.created_at,
     });
-    if (trust === 'untrusted' || grounding.get(row.id)?.state === 'broken') return [];
+    if (trust === 'untrusted' && !options.unconfirmed) return [];
     const inScope = options.projectNamespace
       ? memoryIdBelongsToProject(audrey, row.id, options.projectNamespace, new Set(), options.agent)
       : !belongsToOtherProject(row.context, options.cwd);
-    return inScope ? [{ id: row.id, content: row.content, trust }] : [];
+    if (!inScope) return [];
+    const broken = grounding.get(row.id)?.state === 'broken';
+    const statedIn = parsedContext(row.context)[STATED_IN_CONTEXT_KEY];
+    return [
+      {
+        id: row.id,
+        content: row.content,
+        trust,
+        broken,
+        ...(typeof statedIn === 'string' ? { statedIn } : {}),
+      },
+    ];
   });
 }
 
-export interface RuleInForce {
+function parsedContext(context: string | null): Record<string, unknown> {
+  const parsed = safeJsonParse<unknown>(context, {});
+  return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+}
+
+export interface StatedRule {
   memory_id: string;
   content: string;
   agent: string;
-  /** False when the rule names nothing Guard can check an action against. */
+  /** Guard holds actions to it. False until it is confirmed, or if it names nothing to check. */
   enforced: boolean;
+  /** The user typed it where that shows, or has confirmed it. */
+  confirmed: boolean;
+  /** Where an unconfirmed rule was found. Written by whoever saved it. */
+  stated_in?: string;
 }
 
-/** The must-follow rules that apply in the project at `cwd`, whichever agent holds them. */
-export function rulesInForce(audrey: Audrey, cwd: string): RuleInForce[] {
+/** The must-follow rules of the project at `cwd`, confirmed or not, whichever agent holds them. */
+export function statedRules(audrey: Audrey, cwd: string): StatedRule[] {
   const agents = audrey.db
     .prepare(`SELECT DISTINCT agent FROM episodes WHERE tags LIKE '%"must-follow"%' ORDER BY agent`)
     .all() as Array<{ agent: string }>;
-  const scope = { projectNamespace: projectNamespace(cwd), cwd, shared: false };
+  const scope = {
+    projectNamespace: projectNamespace(cwd),
+    cwd,
+    shared: false,
+    unconfirmed: true,
+  };
   return agents.flatMap(({ agent }) =>
-    loadControlRules(audrey, [], { ...scope, agent }).map(({ id, content }) => ({
-      memory_id: id,
-      content,
-      agent,
-      enforced: compileRule(content).constraints.length > 0,
-    })),
+    loadControlRules(audrey, [], { ...scope, agent }).map(rule => {
+      const confirmed = rule.trust === 'verified';
+      const compiled = compileRule(rule.content);
+      const { constraints } = rule.broken ? withoutPrerequisites(compiled) : compiled;
+      return {
+        memory_id: rule.id,
+        content: rule.content,
+        agent,
+        enforced: confirmed && constraints.length > 0,
+        confirmed,
+        ...(!confirmed && rule.statedIn ? { stated_in: rule.statedIn } : {}),
+      };
+    }),
   );
+}
+
+/**
+ * Makes a stated rule one Guard enforces, on the word of the person who asked
+ * for it. The caller has established that there is one.
+ */
+export function confirmRule(audrey: Audrey, id: string, now = new Date()): void {
+  audrey.db.transaction(() => {
+    const row = audrey.db.prepare('SELECT context FROM episodes WHERE id = ?').get(id) as
+      { context: string | null } | undefined;
+    const context = {
+      ...parsedContext(row?.context ?? null),
+      [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST,
+      confirmedAt: now.toISOString(),
+    };
+    audrey.db
+      .prepare(
+        `UPDATE episodes SET context = ?, source = 'told-by-user', source_reliability = ?
+         WHERE id = ?`,
+      )
+      .run(JSON.stringify(context), sourceReliability('told-by-user'), id);
+    // The vector index keeps a copy of the source.
+    refreshVectorRow(audrey.db, 'episodes', id);
+  })();
 }
 
 function recommendationFromWarning(warning: PreflightWarning): string {

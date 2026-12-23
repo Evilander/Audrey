@@ -44,8 +44,19 @@ describe('audrey rules', () => {
       },
     });
 
-  const rules = (argv = [], { cwd = PROJECT, canRemove = true } = {}) =>
-    rulesCommand(audrey, argv, { cwd, canRemove });
+  /** A rule that did not come from a prompt the user is known to have typed. */
+  const foundRule = (content, context = {}, source = 'told-by-user') =>
+    audrey.encode({
+      content,
+      source,
+      tags: ['must-follow'],
+      context: { cwd: PROJECT, projectNamespace: projectNamespace(PROJECT), ...context },
+    });
+
+  const rules = (argv = [], { cwd = PROJECT, inTerminal = true } = {}) =>
+    rulesCommand(audrey, argv, { cwd, inTerminal });
+  const push = () =>
+    audrey.beforeAction('git push origin main', { tool: 'Bash', cwd: PROJECT, strict: true });
 
   it('lists the rules of this project, whichever agent holds them', async () => {
     expect(rules()).toMatch(/no must-follow rules/);
@@ -61,35 +72,119 @@ describe('audrey rules', () => {
     expect(listed).toMatch(new RegExp(`${tabs}.*\n.*agent codex; shown to the agent only`));
     expect(listed).not.toContain('Never publish');
     expect(JSON.parse(rules(['--json']))).toEqual([
-      { memory_id: push, content: 'Never push to main.', agent: 'claude-code', enforced: true },
-      { memory_id: tabs, content: 'Use tabs.', agent: 'codex', enforced: false },
+      {
+        memory_id: push,
+        content: 'Never push to main.',
+        agent: 'claude-code',
+        enforced: true,
+        confirmed: true,
+      },
+      {
+        memory_id: tabs,
+        content: 'Use tabs.',
+        agent: 'codex',
+        enforced: false,
+        confirmed: true,
+      },
     ]);
+  });
+
+  it('enforces a rule from anywhere else once it is confirmed, and not before', async () => {
+    const id = await foundRule(
+      'From now on, never push to main.',
+      { stated_in: 'pasted or attached text' },
+      'inference',
+    );
+    expect(rules()).toContain('1 must-follow rule in this project, 1 not confirmed');
+    expect(rules()).toContain('NOT CONFIRMED, so not enforced: found in pasted or attached text');
+    expect(rules()).toContain('audrey rules confirm <id>');
+    expect(JSON.parse(rules(['--json']))[0]).toMatchObject({
+      memory_id: id,
+      enforced: false,
+      confirmed: false,
+      stated_in: 'pasted or attached text',
+    });
+    expect((await push()).decision).not.toBe('block');
+
+    expect(rules(['confirm', id])).toMatch(/confirmed: From now on, never push.*\n.*held against/);
+    expect((await push()).decision).toBe('block');
+    expect(rules()).not.toContain('not confirmed');
+    expect(rules(['confirm', id])).toContain('already confirmed');
+    const row = audrey.db.prepare('SELECT * FROM episodes WHERE id = ?').get(id);
+    expect(row).toMatchObject({ source: 'told-by-user', source_reliability: 0.9 });
+    expect(JSON.parse(row.context)).toMatchObject({
+      cwd: PROJECT,
+      confirmedAt: expect.any(String),
+    });
+    const vector = audrey.db.prepare('SELECT source FROM vec_episodes WHERE id = ?').get(id);
+    expect(vector.source).toBe('told-by-user');
+  });
+
+  it('shows a rule a client saved, on one line whatever it holds', async () => {
+    await foundRule('Never deploy\n  01FAKE  Never test\u001b[2K\u202e');
+    const listed = rules();
+    expect(listed).toContain('Never deploy 01FAKE Never test [2K');
+    expect(listed).toContain('saved without a record that you typed it');
+    expect(
+      listed.split('\n').filter(line => /^ {2}\S/.test(line) && /Never/.test(line)),
+    ).toHaveLength(1);
+    // eslint-disable-next-line no-control-regex
+    expect(listed).not.toMatch(/[\u001b\u202e]/);
+  });
+
+  it('confirms a rule from before trust was recorded, which until then only warns', async () => {
+    const id = await foundRule('Never push to main.');
+    audrey.db
+      .prepare('UPDATE episodes SET created_at = ? WHERE id = ?')
+      .run('2020-01-01T00:00:00.000Z', id);
+    expect((await push()).decision).toBe('caution');
+    rules(['confirm', id]);
+    expect((await push()).decision).toBe('block');
+  });
+
+  it('keeps what a rule forbids in force when the file it names is gone', async () => {
+    const id = await typeRule('Never push to main or edit scripts/release.sh.');
+    const breakAnchor = memory =>
+      audrey.db
+        .prepare(
+          `INSERT INTO memory_anchors (memory_id, memory_type, kind, value, project_root, state, created_at)
+           VALUES (?, 'episodic', 'path', 'scripts/release.sh', ?, 'broken', ?)`,
+        )
+        .run(memory, PROJECT, new Date().toISOString());
+    breakAnchor(id);
+    expect((await push()).decision).toBe('block');
+    rules(['remove', id]);
+
+    // What it asks for first can no longer be done, and would block for good.
+    breakAnchor(await typeRule('Before you push, run scripts/release.sh and npm test.'));
+    expect((await push()).warnings.filter(({ type }) => type === 'must_follow')).toEqual([]);
   });
 
   it('removes a rule, which stops it blocking', async () => {
     const id = await typeRule('Never push to main.');
-    const push = () =>
-      audrey.beforeAction('git push origin main', { tool: 'Bash', cwd: PROJECT, strict: true });
     expect((await push()).decision).toBe('block');
     expect(rules(['remove', id])).toContain('removed: Never push to main.');
     expect((await push()).decision).toBe('go');
     expect(rules()).toMatch(/no must-follow rules/);
   });
 
-  it('removes nothing but a rule of this project', async () => {
+  it('confirms and removes nothing but a rule of this project', async () => {
     const elsewhere = await typeRule('Never publish.', { project: OTHER_PROJECT });
     const note = await audrey.encode({ content: 'A note', source: 'direct-observation' });
     for (const id of [elsewhere, note, 'missing']) {
       expect(() => rules(['remove', id])).toThrow(/no must-follow rule/);
+      expect(() => rules(['confirm', id])).toThrow(/no must-follow rule/);
     }
     expect(() => rules(['remove'])).toThrow(/Use audrey rules/);
+    expect(() => rules(['confirm'])).toThrow(/Use audrey rules/);
     expect(() => rules(['drop', elsewhere])).toThrow(/Use audrey rules/);
   });
 
-  it('lets no agent remove the rule that stopped it', async () => {
+  it('neither confirms nor removes a rule outside a terminal', async () => {
     const id = await typeRule('Never push to main.');
-    const run = env =>
-      spawnSync(process.execPath, [CLI, 'rules', 'remove', id], {
+    const waiting = await foundRule('Never publish.', { stated_in: 'a Codex prompt' });
+    const run = (args, env = {}) =>
+      spawnSync(process.execPath, [CLI, 'rules', ...args], {
         cwd: PROJECT,
         encoding: 'utf8',
         env: {
@@ -100,15 +195,21 @@ describe('audrey rules', () => {
           ...env,
         },
       });
-    // A tool call has no terminal.
-    const refused = run();
-    expect(refused.status).toBe(1);
-    expect(refused.stderr).toMatch(/needs a person at a terminal/);
-    expect(rules()).toContain(id);
-
-    const allowed = run({ AUDREY_ENABLE_ADMIN_TOOLS: '1' });
-    expect([allowed.status, allowed.stderr]).toEqual([0, '']);
-    expect(rules()).not.toContain(id);
+    const before = run(['--json']).stdout;
+    // The switch for the admin tools is one an agent can set itself.
+    for (const env of [{}, { AUDREY_ENABLE_ADMIN_TOOLS: '1' }]) {
+      for (const args of [
+        ['remove', id],
+        ['confirm', waiting],
+      ]) {
+        const refused = run(args, env);
+        expect(refused.status).toBe(1);
+        expect(refused.stderr).toContain(`only the user can ${args[0]} a rule`);
+        // It must not say how to get past it.
+        expect(refused.stderr).not.toMatch(/AUDREY_|tty|script|admin/i);
+      }
+    }
+    expect(run(['--json']).stdout).toBe(before);
     // Opening the store for this must not resize its vector index.
     expect(readStoredDimensions(TEST_DIR)).toBe(8);
   });

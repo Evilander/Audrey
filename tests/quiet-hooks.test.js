@@ -25,6 +25,7 @@ let calls;
 
 beforeEach(() => {
   for (const name of SETTINGS) vi.stubEnv(name, undefined);
+  vi.stubEnv('CLAUDE_CODE_ENTRYPOINT', 'cli');
   directory = mkdtempSync(join(tmpdir(), 'audrey-quiet-hooks-'));
   project = join(directory, 'project');
   otherProject = join(directory, 'other');

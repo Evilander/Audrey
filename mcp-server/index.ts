@@ -4964,7 +4964,7 @@ async function rulesCli(): Promise<void> {
   try {
     const output = rulesCommand(audrey, process.argv.slice(3), {
       cwd: process.cwd(),
-      canRemove: process.stdin.isTTY === true || isAdminToolsEnabled(process.env),
+      inTerminal: process.stdin.isTTY === true && process.stdout.isTTY === true,
     });
     process.stdout.write(`${output}\n`);
   } finally {
@@ -5084,7 +5084,7 @@ Commands:
   guard-after                   Record a guarded action outcome (--receipt, --outcome, --override-reason)
   impact                        Show closed-loop feedback metrics (--window N, --limit N, --json)
   promote                       Write this project's memories as rules (--dry-run, --yes, --all-projects)
-  rules                         List the must-follow rules in this project (rules remove <id> to drop one)
+  rules                         List this project's must-follow rules (rules confirm <id>, rules remove <id>)
 
   mcp, or no command            Start the MCP stdio server (used by MCP hosts)
 

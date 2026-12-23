@@ -41,6 +41,7 @@ import { requireAgent, resolveMemoryScope } from './utils.js';
 import {
   controlTrustFor,
   isAutopilotFailureEpisode,
+  STATED_IN_CONTEXT_KEY,
   TRUST_CONTEXT_KEY,
   type ControlTrust,
 } from './trust.js';
@@ -225,6 +226,7 @@ const ONE_SECTION_ORDER: readonly (keyof MemoryCapsule['sections'])[] = [
 const DEFAULT_PRIORITY_SECTIONS: readonly (keyof MemoryCapsule['sections'])[] = ['must_follow'];
 
 const MUST_FOLLOW_REASON = 'Tagged as a must-follow rule.';
+const UNCONFIRMED_REASON = 'Stated as a rule; the user has not confirmed it.';
 const USER_STATED_REASON = 'User-stated preference.';
 
 interface EpisodeTagRow {
@@ -851,15 +853,17 @@ export interface UserRulesOptions {
  * The rules and preferences the user stated in their own words, for one
  * project and for every project. A session start has no question to rank
  * memories against, so these are read by who said them, newest first, and
- * nothing is recalled: no embedding model has to load.
+ * nothing is recalled: no embedding model has to load. A rule that waits for
+ * the user to confirm it comes last, as something uncertain.
  */
 export function buildUserRulesCapsule(audrey: Audrey, options: UserRulesOptions): MemoryCapsule {
   const shared = resolveMemoryScope(options.scope, 'agent') === 'shared';
   const rows = audrey.db
     .prepare(
       `SELECT * FROM episodes
-       WHERE source = 'told-by-user' AND superseded_by IS NULL AND "private" = 0
-         AND context LIKE '%"${TRUST_CONTEXT_KEY}"%'
+       WHERE superseded_by IS NULL AND "private" = 0
+         AND ((source = 'told-by-user' AND context LIKE '%"${TRUST_CONTEXT_KEY}"%')
+           OR (tags LIKE '%"must-follow"%' AND context LIKE '%"${STATED_IN_CONTEXT_KEY}"%'))
          ${shared ? '' : 'AND agent = ?'}
        ORDER BY created_at DESC, id DESC`,
     )
@@ -900,22 +904,30 @@ export function buildUserRulesCapsule(audrey: Audrey, options: UserRulesOptions)
       createdAt: row.created_at,
     });
     const state = grounding.get(row.id)?.state;
-    if (trust !== 'verified' || state === 'broken') return [];
+    if (state === 'broken') return [];
     const mustFollow = hashMatchesAny(lowerTags, MUST_FOLLOW_TAGS);
+    const waits = trust !== 'verified';
+    const asksToBeConfirmed = row.context?.includes(`"${STATED_IN_CONTEXT_KEY}"`);
+    if (waits && !(mustFollow && asksToBeConfirmed)) return [];
     const entry = buildRecallEntry(
       { ...scoreEpisodicRow(row, 0), ...(state ? { grounding: state } : {}) },
       { tags, evidence: [], scope: row.agent ? `agent:${row.agent}` : undefined },
-      mustFollow ? MUST_FOLLOW_REASON : USER_STATED_REASON,
+      waits ? UNCONFIRMED_REASON : mustFollow ? MUST_FOLLOW_REASON : USER_STATED_REASON,
       trust,
     );
-    const section = mustFollow ? 'must_follow' : 'user_preferences';
+    const section = waits
+      ? 'uncertain_or_disputed'
+      : mustFollow
+        ? 'must_follow'
+        : 'user_preferences';
+    const rank = waits ? 2 : isRule ? 0 : 1;
     return entryBelongsToProject(audrey, entry, options.projectNamespace, row.agent)
-      ? [{ entry, section, isRule } as const]
+      ? [{ entry, section, rank } as const]
       : [];
   });
 
   // Rules first: a preference left out costs less than a rule left out.
-  for (const { entry, section } of stated.sort((a, b) => Number(b.isRule) - Number(a.isRule))) {
+  for (const { entry, section } of stated.sort((a, b) => a.rank - b.rank)) {
     const cost = charsOf(entry, options.maxEntryChars);
     if (capsule.used_chars + cost > options.budgetChars) {
       capsule.truncated = true;

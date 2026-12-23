@@ -1,26 +1,36 @@
 /**
  * Working out what the user typed.
  *
- * What Autopilot captures from a prompt is marked user-verified, and a typed
- * rule can make Guard deny an action, so it has to come from the user. The
- * prompt hook alone does not show that. Both hosts also run it on turns nobody
- * typed: a background task or another session reporting back, a scheduled
- * prompt firing, a continuation after compaction, a parent agent briefing a
- * subagent. The payload mostly has the same fields each time, so this reads the
- * few that do tell and then the text. A turn it cannot place counts as
- * automatic. That costs one turn's memory work; the other mistake would let a
- * log line speak for the user.
+ * A rule captured from a prompt can make Guard deny an action, so it has to
+ * come from the user. The prompt hook alone does not show that. Both hosts also
+ * run it on turns nobody typed: a background task or another session reporting
+ * back, a scheduled prompt firing, a continuation after compaction, a parent
+ * agent briefing a subagent. The payload mostly has the same fields each time,
+ * so this reads the few that do tell and then the text.
+ *
+ * Only a prompt with evidence that a person wrote it counts as typed. A rule
+ * from any other waits until the user confirms it, which costs them one
+ * command; the other mistake would let a log line speak for them.
  */
 
 import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 
+/**
+ * Where a prompt came from:
+ *
+ * - `typed`: an interactive Claude Code session, and nothing says otherwise.
+ * - `unproven`: most likely the user, but nothing shows it. Codex does not say
+ *   whether a person or `codex exec` is behind a prompt.
+ * - `headless`: a run whose prompt comes from a program.
+ * - `automatic`: the host or another agent started the turn.
+ */
+export type PromptOrigin = 'typed' | 'unproven' | 'headless' | 'automatic';
+
 export interface PromptTurn {
+  origin: PromptOrigin;
   /** The host or another agent started this turn, not the user or a caller. */
   automatic: boolean;
-  /**
-   * Whether a person can have typed it. False for an automatic turn and for a
-   * headless run, whose prompt comes from a program.
-   */
+  /** There is evidence that a person typed `text`. */
   typed: boolean;
   /** The prompt without what was pasted, piped in or attached by an editor. */
   text: string;
@@ -31,9 +41,15 @@ export interface PromptTurn {
 // An app built on the Agent SDK is among them even when a person types into it,
 // because nothing in the payload tells it from a script.
 const HEADLESS_ENTRYPOINT = /^(?:sdk-|claude-code-github-action$)|_trigger$/;
+// The ones a person sits in front of. A name that is new is not among them.
+const INTERACTIVE_ENTRYPOINTS = new Set(['cli', 'claude-vscode', 'claude-desktop', 'remote']);
 
 // The id is random, so text inside a paste cannot close its own block.
 const PASTED_TEXT = /<pasted_content id="([^"]*)">[\s\S]*?(?:<\/pasted_content id="\1">|$)/g;
+// Claude Code marks a paste of more than this, but not in every session. A
+// text this long may be a paste that came without its mark.
+const MAX_UNMARKED_CHARS = 800;
+const MAX_UNMARKED_LINES = 3;
 const EDITOR_TAG = /<\/?ide_(?:opened_file|selection)\b[^<>]*>/g;
 
 // Codex ends whatever it puts in front of a request with this heading.
@@ -106,10 +122,24 @@ export function readPromptTurn(
     HOST_OPENING.test(own) ||
     // An envelope that quotes the heading has lost its opening tag by now.
     (host === 'codex' && LEADING_MARKUP.test(prompt));
-  const headless =
-    host === 'claude-code' &&
-    (source ? source === 'sdk' : HEADLESS_ENTRYPOINT.test(env['CLAUDE_CODE_ENTRYPOINT'] ?? ''));
-  return { automatic, typed: !automatic && !headless, text: own };
+  const origin = automatic ? 'automatic' : personOrigin(host, source, env, own);
+  return { origin, automatic, typed: origin === 'typed', text: own };
+}
+
+/** Who is behind a turn that nothing marks as automatic. */
+function personOrigin(
+  host: 'claude-code' | 'codex',
+  source: string,
+  env: NodeJS.ProcessEnv,
+  own: string,
+): PromptOrigin {
+  if (host !== 'claude-code') return 'unproven';
+  const entrypoint = env['CLAUDE_CODE_ENTRYPOINT'] ?? '';
+  if (source ? source === 'sdk' : HEADLESS_ENTRYPOINT.test(entrypoint)) return 'headless';
+  const mayBePasted =
+    own.length > MAX_UNMARKED_CHARS || own.split('\n').length > MAX_UNMARKED_LINES;
+  const interactive = source === 'user' || INTERACTIVE_ENTRYPOINTS.has(entrypoint);
+  return interactive && !mayBePasted ? 'typed' : 'unproven';
 }
 
 function schedulesPrompt(line: string, tool: string, prompt: string): boolean {

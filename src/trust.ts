@@ -31,6 +31,19 @@ export const TRUSTED_CONTROL_SOURCES: ReadonlySet<string> = new Set<string>(TRUS
 export const TRUST_CONTEXT_KEY = 'audrey_trust';
 export const USER_VERIFIED_TRUST = 'user-verified';
 
+/**
+ * Where Autopilot found a rule it cannot credit to the user. It marks a rule
+ * that waits to be confirmed and is shown with it; it grants nothing, so a
+ * client that writes it itself gains nothing.
+ */
+export const STATED_IN_CONTEXT_KEY = 'stated_in';
+export type StatedIn =
+  | 'a Codex prompt'
+  | 'a prompt that may not have been typed'
+  | 'pasted or attached text'
+  | 'the prompt of a headless run'
+  | 'a message that was not typed';
+
 const DEFAULT_LEGACY_TRUST_CUTOFF_ISO = '2026-08-02T00:00:00.000Z';
 
 export const LEGACY_TRUST_CUTOFF_ISO: string =

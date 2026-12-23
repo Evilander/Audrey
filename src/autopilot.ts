@@ -11,10 +11,15 @@ import { MemoryController, type ControllerGuardResult } from './controller.js';
 import { reconcileVectorIndex } from './db.js';
 import { deleteEventsBefore } from './events.js';
 import { projectNamespace, checkoutRoot } from './project.js';
-import { promptWasScheduled, readPromptTurn } from './prompt-turn.js';
+import { promptWasScheduled, readPromptTurn, type PromptTurn } from './prompt-turn.js';
 import { redact } from './redact.js';
 import { profileShellCommand } from './shell-command.js';
-import { TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from './trust.js';
+import {
+  STATED_IN_CONTEXT_KEY,
+  TRUST_CONTEXT_KEY,
+  USER_VERIFIED_TRUST,
+  type StatedIn,
+} from './trust.js';
 import type { AudreyConfig } from './types.js';
 import { safeJsonParse } from './utils.js';
 import { AUDREY_MCP_TOOL_PREFIX, internalCallTimeoutMs } from '../mcp-server/hooks.js';
@@ -590,6 +595,43 @@ function parsedRecord(value: string | null | undefined): JsonRecord {
   }
 }
 
+const isRule = ({ tags }: ExplicitMemoryCandidate): boolean => tags.includes('must-follow');
+
+/** A statement from a prompt, and where it stood if the user may not have typed it. */
+interface Statement {
+  candidate: ExplicitMemoryCandidate;
+  /** Set on a rule that waits for the user to confirm it. */
+  unconfirmed?: StatedIn;
+}
+
+/**
+ * What to remember of a prompt. A rule is enforced from the start only where
+ * there is evidence that the user typed it. Anywhere else, in a paste, in a
+ * program's prompt or in a notification, it is kept for the user to confirm.
+ * Other statements enforce nothing, and are taken from what the user most
+ * likely wrote and from nowhere else.
+ */
+function statementsIn(turn: PromptTurn, prompt: string, host: AutopilotHost): Statement[] {
+  const byUser = turn.origin === 'typed' || turn.origin === 'unproven';
+  const own = byUser ? extractExplicitMemories(turn.text) : [];
+  const ownPlace: StatedIn =
+    host === 'codex' ? 'a Codex prompt' : 'a prompt that may not have been typed';
+  const seen = new Set(own.map(candidate => candidate.content.toLowerCase()));
+  const elsewhere: StatedIn = byUser
+    ? 'pasted or attached text'
+    : turn.origin === 'headless'
+      ? 'the prompt of a headless run'
+      : 'a message that was not typed';
+  return [
+    ...own.map(candidate =>
+      turn.typed || !isRule(candidate) ? { candidate } : { candidate, unconfirmed: ownPlace },
+    ),
+    ...extractExplicitMemories(prompt.replace(/<\/?[a-z][^<>]*>/gi, '\n'))
+      .filter(candidate => isRule(candidate) && !seen.has(candidate.content.toLowerCase()))
+      .map((candidate): Statement => ({ candidate, unconfirmed: elsewhere })),
+  ];
+}
+
 interface ExistingCandidate {
   id: string;
   /** Stored with every tag and the trust the statement would get today. */
@@ -627,27 +669,30 @@ function existingCandidate(
   return matches.find(match => match.current) ?? matches[0];
 }
 
-/** Stores what the user typed. The caller has established that they did. */
-async function captureExplicitMemories(
+/** Stores what a prompt states. */
+async function captureStatements(
   audrey: Audrey,
-  candidates: ExplicitMemoryCandidate[],
+  statements: Statement[],
   payload: JsonRecord,
   host: AutopilotHost,
 ): Promise<string[]> {
   const ids: string[] = [];
   const namespace = payloadProjectNamespace(payload);
-  for (const candidate of candidates) {
+  for (const { candidate, unconfirmed } of statements) {
     const existing = existingCandidate(audrey, candidate, namespace);
-    if (existing?.current) {
+    // An unconfirmed copy never takes the place of what is there already.
+    if (existing && (existing.current || unconfirmed)) {
       ids.push(existing.id);
       continue;
     }
+    // Only a Codex prompt is most likely the user's own among these.
+    const said = !unconfirmed || unconfirmed === 'a Codex prompt';
     ids.push(
       await audrey.encode({
         content: candidate.content,
-        source: 'told-by-user',
+        source: said ? 'told-by-user' : 'inference',
         tags: candidate.tags,
-        salience: 0.9,
+        salience: unconfirmed ? 0.5 : 0.9,
         ...(existing ? { supersedes: existing.id } : {}),
         context: {
           host,
@@ -656,10 +701,12 @@ async function captureExplicitMemories(
           capture: 'explicit-user-language',
           autopilotScope: candidate.scope,
           ...(candidate.scope === 'project' ? { projectNamespace: namespace } : {}),
-          // The one capture path allowed to claim the user said it: only a
-          // turn readPromptTurn places as typed gets here, and only with the
-          // part of it that was not pasted.
-          [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST,
+          // The one capture path allowed to claim the user said it: a rule
+          // gets here only from a turn readPromptTurn places as typed, and
+          // only from the part of it that was not pasted.
+          ...(unconfirmed
+            ? { [STATED_IN_CONTEXT_KEY]: unconfirmed }
+            : { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST }),
         },
       }),
     );
@@ -933,22 +980,28 @@ async function contextForHook(
   const mode = resolvePacketMode();
   const prompt = event === 'UserPromptSubmit' ? text(payload.prompt) : undefined;
   const turn = prompt ? readPromptTurn(payload, options.host) : undefined;
-  const candidates = turn?.typed ? extractExplicitMemories(turn.text) : [];
+  let statements = turn && prompt ? statementsIn(turn, prompt, options.host) : [];
   // Recognising a scheduled prompt means reading the transcript. All of it when
   // the turn would otherwise store a memory or lift a block, which is rare; the
   // recent part when only a packet depends on it; none of it otherwise.
   const changesState =
-    turn !== undefined && (candidates.length > 0 || promptAcknowledgesRetry(turn.text));
-  const automatic =
+    turn !== undefined && (statements.length > 0 || promptAcknowledgesRetry(turn.text));
+  const scheduled =
     turn !== undefined &&
-    (turn.automatic ||
-      ((changesState || mode !== 'off') &&
-        promptWasScheduled(payload, changesState ? Infinity : RECENT_TRANSCRIPT_BYTES)));
+    !turn.automatic &&
+    (changesState || mode !== 'off') &&
+    promptWasScheduled(payload, changesState ? Infinity : RECENT_TRANSCRIPT_BYTES);
+  const automatic = turn !== undefined && (turn.automatic || scheduled);
+  if (turn && prompt && scheduled) {
+    statements = statementsIn(
+      { ...turn, origin: 'automatic', automatic: true, typed: false },
+      prompt,
+      options.host,
+    );
+  }
 
   if (turn && !automatic) updateRetryIntent(audrey, turn.text, payload, options);
-  const capturedMemoryIds = automatic
-    ? []
-    : await captureExplicitMemories(audrey, candidates, payload, options.host);
+  const capturedMemoryIds = await captureStatements(audrey, statements, payload, options.host);
   audrey.observeTool({
     event,
     tool: event === 'UserPromptSubmit' ? 'prompt' : 'session',
