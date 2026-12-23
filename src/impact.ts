@@ -83,14 +83,24 @@ function topAcrossTables(
   limit: number,
   agent?: string,
 ): ImpactRow[] {
+  // These lists print what a memory says, so they leave out hidden ones. The
+  // counts in the report include them.
   const all: ImpactRow[] = [
-    ...rowsFromTable(db, 'episodes', 'episodic', orderBy, whereClause, limit, agent),
+    ...rowsFromTable(
+      db,
+      'episodes',
+      'episodic',
+      orderBy,
+      whereClause + ' AND superseded_by IS NULL',
+      limit,
+      agent,
+    ),
     ...rowsFromTable(
       db,
       'semantics',
       'semantic',
       orderBy,
-      whereClause + " AND state != 'rolled_back'",
+      whereClause + " AND state NOT IN ('superseded', 'rolled_back')",
       limit,
       agent,
     ),
@@ -99,7 +109,7 @@ function topAcrossTables(
       'procedures',
       'procedural',
       orderBy,
-      whereClause + " AND state != 'rolled_back'",
+      whereClause + " AND state NOT IN ('superseded', 'rolled_back')",
       limit,
       agent,
     ),

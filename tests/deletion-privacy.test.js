@@ -486,6 +486,20 @@ describe('deleting a memory', () => {
       ).toContain('MARIGOLD-7');
     });
 
+    it('leaves the memory out of the impact report', async () => {
+      const kept = await audrey.encode({ content: 'kept note', source: 'told-by-user' });
+      const forgotten = await audrey.encode({ content: PRIVATE_NOTE, source: 'told-by-user' });
+      for (const id of [kept, forgotten]) audrey.validate({ id, outcome: 'used' });
+      expect(audrey.impact().topUsed).toHaveLength(2);
+
+      audrey.forget(forgotten);
+
+      const { topUsed, weakest, recentActivity } = audrey.impact();
+      for (const list of [topUsed, weakest, recentActivity]) {
+        expect(list.map(row => row.id)).toEqual([kept]);
+      }
+    });
+
     it('retires a consolidated memory that quotes the forgotten text', async () => {
       const { ids, semantic } = await consolidate([
         PRIVATE_NOTE,
