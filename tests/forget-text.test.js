@@ -209,6 +209,17 @@ describe('text of a deleted memory', () => {
       expect(event().metadata.output_summary).toMatch(/xx \[REMOVED\]\.\.\.\[truncated\]$/);
     });
 
+    it('does not count for a cut-off word that any text can end in', async () => {
+      const id = await note('Deployment steps are in the wiki');
+      const event = recordOutput(`${'x'.repeat(216)} deployment is done and there is more`);
+      const before = event();
+      expect(before.metadata.output_summary).toMatch(/x deployme\S*\[truncated\]$/);
+
+      audrey.forget(id, { purge: true });
+
+      expect(event()).toEqual(before);
+    });
+
     it('is recognised as a number or code printed on its own', async () => {
       const id = await note('The gate opens with 77120, and the job is done.');
       const code = recordOutput('77120');
@@ -340,6 +351,29 @@ describe('text of a deleted memory', () => {
       ]);
     });
 
+    it('is purged from a source that was forgotten before', async () => {
+      const { ids, derived } = await consolidate([VAULT, 'note two', 'note three']);
+      audrey.forget(ids[0]);
+      expect(placesHolding(audrey.db)).toContain('episodes');
+
+      audrey.forget(derived.id, { purge: true });
+
+      expect(placesHolding(audrey.db)).toEqual([]);
+    });
+
+    it('goes from events in part when it was forgotten and the store is purged', async () => {
+      const { derived } = await consolidate(
+        ['one', 'two', 'three'],
+        'Open the vault from the back. Ask Ada Sample for the key.',
+      );
+      audrey.forget(derived.id);
+      const event = recordEvent('desk said: open the vault from the back, thanks');
+
+      audrey.purge();
+
+      expect(event().error_summary).toBe('desk said: [REMOVED], thanks');
+    });
+
     it('is gone from the store when the sources are quoted in it', async () => {
       const { derived } = await consolidate([VAULT, 'note two', 'note three']);
       recordEvent(`desk said: ${VAULT}`);
@@ -448,6 +482,25 @@ describe('text of a deleted memory', () => {
       const result = audrey.forget(await note('PIN 209'), { purge: true });
 
       expect(result.alsoHeldBy).toEqual([hidden]);
+    });
+
+    it('can be purged again after a purge of many copies that stopped', async () => {
+      const copies = [];
+      for (let i = 0; i < 60; i++) copies.push(await note(VAULT));
+      for (const copy of copies) audrey.forget(copy);
+      const id = await note(VAULT);
+      audrey.db.exec(
+        `CREATE TRIGGER refuse BEFORE DELETE ON episodes WHEN OLD.id = '${copies.at(-1)}'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+      );
+      vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+
+      expect(() => audrey.forget(id, { purge: true })).toThrow('refused');
+      expect(isLive(id)).toBe(true);
+
+      audrey.db.exec('DROP TRIGGER refuse');
+      audrey.forget(id, { purge: true });
+      expect(placesHolding(audrey.db)).toEqual([]);
     });
 
     it('leaves unrelated hidden memories where they are', async () => {
@@ -587,6 +640,9 @@ describe('text of a deleted memory', () => {
 
       expect(result.promotedFiles).toEqual([applied[0].absolute_path]);
       expect(existsSync(applied[0].absolute_path)).toBe(true);
+
+      rmSync(applied[0].absolute_path);
+      expect(audrey.forget(derived.id, { purge: true })).not.toHaveProperty('promotedFiles');
     });
   });
 
@@ -650,6 +706,42 @@ describe('text of a deleted memory', () => {
         audrey.db.prepare("SELECT error_summary FROM memory_events WHERE id = 'late'").get(),
       ).toEqual({ error_summary: null });
       expect(placesHolding(audrey.db)).toEqual([]);
+    });
+
+    it('events that were numbered anew in between are all read again', async () => {
+      const id = await note(VAULT);
+      const events = [recordEvent('failure one'), recordEvent(`gate: ${VAULT}`)];
+      beforeNextWrite(other =>
+        other.exec(
+          `CREATE TEMP TABLE kept AS SELECT * FROM memory_events;
+           DELETE FROM memory_events;
+           INSERT INTO memory_events (id, event_type, source, outcome, error_summary, created_at)
+           VALUES ('late', 'PostToolUseFailure', 'tool-trace', 'failed', '${VAULT}', '2026-01-01');
+           INSERT INTO memory_events SELECT * FROM kept;`,
+        ),
+      );
+
+      audrey.forget(id, { purge: true });
+
+      expect(events.map(event => event().error_summary)).toEqual([
+        'failure one',
+        'gate: [REMOVED]',
+      ]);
+      expect(placesHolding(audrey.db)).toEqual([]);
+    });
+
+    it('a memory that was changed in between goes as it is now', async () => {
+      const id = await note(VAULT);
+      const event = recordEvent('gate: the shed code is TURNSTONE-9 today');
+      beforeNextWrite(other =>
+        other.exec(
+          `UPDATE episodes SET content = 'The shed code is TURNSTONE-9' WHERE id = '${id}'`,
+        ),
+      );
+
+      audrey.forget(id, { purge: true });
+
+      expect(event().error_summary).toBe('gate: [REMOVED] today');
     });
 
     it('a memory consolidated between the reading and the purge goes too', async () => {

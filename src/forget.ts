@@ -9,7 +9,7 @@ import type {
 } from './types.js';
 import { assertEmbedding, MockEmbeddingProvider } from './embedding.js';
 import { requestLogTruncation, truncateRequestedLog } from './db.js';
-import { EventTextSearch, MemoryText, type DeletedMemory } from './event-text.js';
+import { EventTextSearch, HolderSearch, MemoryText, type DeletedMemory } from './event-text.js';
 import { PROMOTION_LEDGER_PREFIX } from './events.js';
 import { generateId } from './ulid.js';
 import { requireAgent, safeJsonParse } from './utils.js';
@@ -307,7 +307,7 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     for (const source of sources) {
       if (source.hidden && !purge) continue;
       const text = new MemoryText(source);
-      if (named.text.repeatedBy(text)) going.push({ id: source.id, text, causeId: id });
+      if (named.text.resembles(text)) going.push({ id: source.id, text, causeId: id });
       else if (!source.hidden) keptSources.push(source.id);
     }
   }
@@ -320,7 +320,7 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     for (const { id: causeId, text } of going) {
       for (const copy of hidden) {
         if (taken.has(copy.id)) continue;
-        const earlier = copy.superseded_by === causeId && text.repeatedBy(copy.text);
+        const earlier = copy.superseded_by === causeId && text.resembles(copy.text);
         if (!earlier && !text.copiedBy(copy.text)) continue;
         taken.add(copy.id);
         going.push({ id: copy.id, text: copy.text, causeId });
@@ -338,7 +338,6 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     );
   }
   const search = new EventTextSearch(db, texts, !purge);
-  search.find();
   return { table, row, episodes, keptSources, search };
 }
 
@@ -442,7 +441,7 @@ function hideEpisodes(
       const evidence = evidenceIds(row);
       const others = evidence.filter(id => live.get(id));
       const forgotten = evidence.filter(id => texts.has(id));
-      const repeated = forgotten.find(id => texts.get(id)!.repeatedBy(text));
+      const repeated = forgotten.find(id => texts.get(id)!.resembles(text));
       if (others.length > 0 && !repeated) continue;
       recordDeletion(db, table, row.id, 'forget', { causeId: repeated ?? forgotten[0] });
       retired.push(row.id);
@@ -462,12 +461,10 @@ function otherHolders(
   texts: MemoryText[],
   purge: boolean,
 ): Pick<ForgetResult, 'alsoHeldBy' | 'heldByOtherAgents'> {
+  const search = new HolderSearch(texts);
   const holders = MEMORY_TABLES.flatMap(table =>
     memoryRows(db, table, purge ? '1' : `NOT (${HIDDEN_ROW[table]})`),
-  ).filter(other => {
-    const held = new MemoryText(other);
-    return texts.some(text => text.quotedBy(held));
-  });
+  ).filter(other => search.heldBy(new MemoryText(other)) === 'quoted');
   const own = holders.filter(other => other.agent === row.agent).map(other => other.id);
   const foreign = holders.length - own.length;
   return {
@@ -503,6 +500,7 @@ function removeMemory(
   const planned = select();
   if (planned === null) return null;
   let removal = planRemoval(db, planned, purge);
+  removal.search.find();
   let texts = removal.episodes.map(episode => episode.text);
   const taken: Taken = { episodes: 0, semantics: 0, procedures: 0, derived: [] };
 
@@ -627,15 +625,13 @@ export function retireReadOnlyProbeFailures(db: Database): number {
 
 // Bounds the memory one pass over the event log needs for its search index,
 // which has an entry for every character. Notes run from ten to 50,000 of them.
-const EVENT_TEXT_BATCH = 200;
 const EVENT_TEXT_BATCH_CHARS = 500_000;
 
 function* eventTextBatches(memories: Iterable<DeletedMemory>): Generator<DeletedMemory[]> {
   let batch: DeletedMemory[] = [];
   let chars = 0;
   for (const memory of memories) {
-    const full = batch.length >= EVENT_TEXT_BATCH;
-    if (batch.length > 0 && (full || chars + memory.content.length > EVENT_TEXT_BATCH_CHARS)) {
+    if (batch.length > 0 && chars + memory.content.length > EVENT_TEXT_BATCH_CHARS) {
       yield batch;
       batch = [];
       chars = 0;
