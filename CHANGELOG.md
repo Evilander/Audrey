@@ -15,6 +15,82 @@
 
 - Release plans default to the package version. Test setup preserves prior paper builds. Python packaging uses an SPDX license identifier.
 
+### Quiet by default
+
+Three defaults change what an upgraded install does. Each has a setting, read from the environment of the process doing the work, so set it where your host runs hooks; `audrey install` does not write it into the hook commands.
+
+- Changed default: the session, prompt and subagent hooks no longer add memory to the conversation. `AUDREY_PACKET_MODE=always` brings packets back. `relevant` adds only what matches the prompt closely, nothing when nothing does, and at a session start only the rules and preferences you typed.
+- Changed default: Guard no longer attaches warnings to actions it lets through, in the hooks or in `audrey guard --hook`, because the host shows that text after the action has run. `AUDREY_GUARD_CAUTIONS=on` brings them back. Denials and receipts are the same either way.
+- Changed default: a must-follow rule no longer denies an action on its own, whether the check comes from the hooks, `audrey guard`, MCP, REST or the SDK. It is advice until `AUDREY_RULE_ENFORCEMENT=on` is set.
+- `audrey doctor` shows whether packets and cautions are on and warns about a packet mode that does not exist. The MCP server's instructions now ask a connected agent to search memory itself.
+
+### Guard
+
+- A repeat of a failed action is no longer denied once something recorded in the project could change the result: a file edit, a command that is not read-only, or a successful MCP call that may change something. Fixing the code and running the same test again works, and a denial says what releases it.
+- A rule is now held only to the actions it is about. Before, a verified rule that Guard recalled could deny a command that had nothing to do with it. Guard reads prohibitions and prerequisites, matches them against the whole command rather than a shortened summary, and reports the rules it cannot check as `unenforceable_rules`. A prerequisite counts once it has been recorded in the project within 24 hours and since the last file edit.
+- With enforcement on, a rule that needs your approval makes Claude Code ask before the action runs. Codex hooks cannot ask, so there the command runs and the agent only gets a note that approval is required. A rule with a condition Guard cannot check only raises a caution. Matching reads the command as text: it guards against mistakes and drift, and a command worded to get around a rule can get around it.
+- A sentence you type that starts "From now on" is now stored as a rule Guard can check. Rules typed before this release lack the `must-follow` tag, so type them again.
+- `audrey rules` lists the must-follow rules in a project. `audrey rules remove <id>` removes one and needs a terminal, so the agent that was just stopped cannot simply run it.
+- A memory tagged as a risk produces a caution and no longer denies an action.
+- `audrey guard` now considers only global memories and those from the current project, or from `--cwd`, as the hooks do. A rule saved without a project no longer affects it, including under `--strict`.
+- Guard quotes and escapes stored text in its denials and warnings, so output from a failed command is shown as data and cannot open or close a tag.
+
+### Capture and outcomes
+
+- Background task notifications, messages from other sessions, scheduled prompts, compaction summaries and prompts written for subagents are no longer stored as something you said, and can no longer lift a block.
+- Text that Claude Code marks as pasted, editor selections, input piped into `codex exec` alongside a prompt and a `/loop` task file are not captured. Headless runs and apps built on the Claude Agent SDK capture nothing from prompts, since the hook cannot tell a person from a script there. Unmarked pastes, and anything pasted into Codex, still count as typed.
+- A failure is recorded only when the host reports one. A Codex command is no longer marked failed because its output mentions an exit code; Codex shell commands stay `unknown`, while patches and MCP calls are recorded as succeeded or failed when their result says so.
+- A Claude Code command that was interrupted or moved to the background is recorded as `unknown`.
+
+### Recall
+
+- Results are ordered by how well they match the query. Confidence no longer raises a result's position; it breaks ties and still applies to `minConfidence`. `score` is that relevance adjusted for matching context or mood and for claims that no longer hold, and it can exceed 1.
+- Recall results and packet entries carry a `relevance` value from 0 to 1. The Python client declares it.
+- Keyword search matches any word of the query instead of requiring all of them, so a full sentence can find a memory. Large stores skip words that most memories share.
+- Packets fill their budget with the most relevant entries after must-follow rules, not section by section. Capsules accept `maxEntryChars` and `prioritySections`.
+- Hooks search with your prompt alone, without a hash and length appended to it.
+- A long log is no longer treated as a copy of a short note that shares a few words, and automatic failure records no longer rank higher for coming from the current project.
+- A cached local embedding model loads without a network request, so hooks work offline.
+
+### Project scope
+
+- Memories saved with `memory_encode`, `memory_reflect`, `POST /v1/encode`, `POST /v1/reflect` or `audrey reflect` are filed under the project they were saved in, so the hooks can find them there. Before, they reached a project's packets only if the caller passed a directory. Existing memories without a project are not backfilled.
+- MCP and HTTP callers can save a global memory only when `AUDREY_ENABLE_ADMIN_TOOLS=1` is set. Otherwise it goes to the project and the response says why in `notice`; `reach` and `cwd` show where it went. A preference you type yourself still applies everywhere.
+- Tool events and checks sent over MCP or HTTP without a `cwd` are recorded under the server's project. A leading `~` means the home directory, and a relative path, or a Windows path read on macOS or Linux, no longer matches every project.
+- On macOS, spellings of a folder that differ only in case count as one project. Memories saved earlier under a differently cased path can still be recalled but no longer appear in that project's packets.
+- `audrey greeting` shows only global memories and those of the current project, and leaves private ones out; `--all-projects` and `--private` add them.
+- `audrey promote`, `memory_promote` and `POST /v1/promote` write only rules whose evidence comes from the target project and report how many they left out. `--all-projects`, or `all_projects` over MCP and HTTP, includes the rest; the SDK's `promote()` takes `allProjects`.
+- `memory_recall`, `memory_capsule` and `memory_greeting` over MCP still read every project.
+
+### Deletion and redaction
+
+- Forgetting a memory now takes its text out of the error summaries in the event log, so a forgotten failure is not repeated at the next session start. Purging also takes it out of event metadata and retained input and output. Events and their outcomes stay.
+- Forgetting an episode now retires the consolidated memories that quote it, repeat part of it or had no other evidence. Before, they stayed and could still be recalled.
+- A purge now overwrites what it deletes in the database file and empties the write-ahead log. If another connection is reading the log, a later open or purge empties it.
+- The result of a forget names other live memories that still hold the text, in `alsoHeldBy`. A bulk purge leaves event text that a live memory still states.
+- Every forget and purge is recorded without the deleted text. `deletionLog()` reads the records and snapshots include them.
+- Deletion is best effort. Matching is literal, so reworded or partial copies can stay, and so can memories shorter than 8 characters, rule files already written by `promote`, earlier snapshots and backups, and text an earlier release freed inside the database file. Forgetting a consolidated memory by its own id leaves the episodes it came from. The README lists the limits.
+- Memories consolidated only from failed commands are labelled, listed as uncertain, kept out of promoted rules and principles, and capped at the confidence of tool output. Consolidation no longer mixes them with things you or an agent stated, and failures no longer count as evidence for a stated fact. Memories consolidated earlier from a mix of the two are not relabelled.
+- The redactor now also catches JSON password fields, passwords given to `curl -u`, `--password`, `mysql -p`, `mongosh -p`, `redis-cli -a`, `docker login -p` and `sshpass -p`, `PGPASSWORD`, `Authorization: token` headers, GitLab tokens, Slack webhook URLs and temporary AWS key ids. It is still best effort.
+- A path assigned to a shell variable is no longer redacted as a secret, and redacting text a second time no longer damages the markers from the first pass.
+- MCP, REST, SDK and `audrey guard` callers that send no action digest identify an action by its redacted text, so a failure recorded before this release may not match as an exact repeat if it is redacted differently now. The hooks are not affected.
+
+### CLI and install
+
+- `audrey ground`, `greeting`, `guard`, `promote`, `reflect` and `observe-tool` use the agent your installed hooks or MCP registration name, and the first four print it. Before, they read a namespace nothing wrote to unless `AUDREY_AGENT` was set. `guard-after` records under the agent that holds the receipt.
+- `audrey mcp` starts the MCP server, which some client configurations use to launch it.
+- Every MCP tool has a description, so a connected model can tell when to call it and what it changes.
+- On Windows, `audrey install` finds a Claude Code or Codex installed with npm by reading the package's `bin` field, and runs Claude Code's wrapper script when npm skipped its install script. The `bin` lookup builds on a fix by Leezed525.
+
+### Upgrading
+
+- The database schema is now version 18. Existing stores upgrade on first open and older snapshots still import.
+- Restart long-running MCP servers after upgrading: an older process writing to an upgraded store does not label memories consolidated from tool failures.
+- Before going back to 2.1.1, remove typed rules with `audrey rules remove <id>`. 2.1.1 does not check a rule against the action, so a tagged rule can deny unrelated commands.
+- `hono`, `@hono/node-server`, `cross-spawn` and `semver` are updated to patched releases.
+- SQLite's query planner statistics are refreshed once a day so Guard's failure lookup keeps using its index on large stores.
+- The Guard benchmark runs with rule enforcement on.
+
 ## 2.1.1 - 2026-10-28
 
 ### ChatGPT sign-in
