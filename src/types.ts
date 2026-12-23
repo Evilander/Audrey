@@ -618,14 +618,17 @@ export interface ForgetResult {
   id: string;
   type: MemoryType;
   purged: boolean;
-  /** Derived rows purged because the episode was part of their evidence (purge only). */
+  /** Derived rows purged because a purged episode was part of their evidence (purge only). */
   cascadedSemantics?: number;
   cascadedProcedures?: number;
   /**
-   * Live memories that still hold this text and can still show it, such as the
-   * same error from another command. The first 20, absent when there are none.
+   * Memories of the same agent that still hold this text, such as the same
+   * error from another command. After a forget only those that can still show
+   * it. The first 20, absent when there are none.
    */
   alsoHeldBy?: string[];
+  /** How many memories of other agents still hold this text. */
+  heldByOtherAgents?: number;
 }
 
 /** One entry in the deletion log. It never holds any of the deleted text. */

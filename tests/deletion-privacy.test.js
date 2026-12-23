@@ -238,14 +238,14 @@ describe('deleting a memory', () => {
     });
 
     it('clears a short error only where the same action failed', async () => {
-      const { learnedFailureId } = await failingCommand('./report.sh', 'PIN 2096');
-      await failingCommand('./report.sh', 'PIN 2096', { tool_use_id: 'use-again' });
-      await failingCommand('./other.sh', 'PIN 2096');
+      const { learnedFailureId } = await failingCommand('./report.sh', 'Killed: 9');
+      await failingCommand('./report.sh', 'Killed: 9', { tool_use_id: 'use-again' });
+      await failingCommand('./other.sh', 'Killed: 9');
 
       audrey.forget(learnedFailureId, { purge: true });
 
       const errors = eventRows().filter(row => row.outcome === 'failed');
-      expect(errors.map(row => row.error_summary)).toEqual([null, null, 'PIN 2096']);
+      expect(errors.map(row => row.error_summary)).toEqual([null, null, 'Killed: 9']);
     });
 
     it('removes a short memory only where it stands as whole words', async () => {
@@ -325,7 +325,7 @@ describe('deleting a memory', () => {
       expect(await nextSession()).not.toContain('MARIGOLD-7');
     });
 
-    it('keeps text in a bulk purge that a correction still states', async () => {
+    it('clears text in a bulk purge that a correction still states', async () => {
       const old = await audrey.encode({
         content: 'deploys go through jenkins',
         source: 'told-by-user',
@@ -335,11 +335,12 @@ describe('deleting a memory', () => {
         source: 'told-by-user',
         supersedes: old,
       });
-      const policy = 'policy: deploys go through jenkins and then argo, not kubectl';
-      const event = recordEvent(policy);
+      const event = recordEvent('policy: deploys go through jenkins and then argo, not kubectl');
 
       expect(audrey.purge().episodes).toBe(1);
-      expect(event().error).toBe(policy);
+      expect(event().error).toBe('policy: [REMOVED] and then argo, not kubectl');
+      const kept = audrey.db.prepare('SELECT content FROM episodes').all();
+      expect(kept).toEqual([{ content: 'deploys go through jenkins and then argo' }]);
 
       retire(correction);
       audrey.purge();
@@ -569,13 +570,18 @@ describe('deleting a memory', () => {
         ['npm', 'yarn is banned', 'use corepack'],
         'Use pnpm through corepack.',
       ],
-    ])('keeps a principle that shares only %s', async (_name, contents, principle) => {
+    ])('retires a principle that shares %s', async (_name, contents, principle) => {
       const { ids, semantic } = await consolidate(contents, principle);
 
       audrey.forget(ids[0]);
 
       const row = audrey.db.prepare('SELECT state FROM semantics WHERE id = ?').get(semantic.id);
-      expect(row.state).toBe('active');
+      expect(row.state).toBe('superseded');
+      // Nothing else is lost: the evidence that stays is consolidated anew.
+      const waiting = audrey.db
+        .prepare('SELECT id FROM episodes WHERE superseded_by IS NULL AND consolidated = 0')
+        .all();
+      expect(waiting.map(episode => episode.id)).toEqual(ids.slice(1));
     });
 
     it('keeps a principle in its own words until its last evidence is forgotten', async () => {

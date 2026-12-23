@@ -8,28 +8,21 @@ import type {
 } from './types.js';
 import { assertEmbedding, MockEmbeddingProvider } from './embedding.js';
 import { requestLogTruncation, truncateRequestedLog } from './db.js';
-import {
-  clearEventText,
-  holdsPassage,
-  quotesMemory,
-  repeatsExcerpt,
-  type DeletedMemory,
-} from './event-text.js';
+import { EventTextSearch, MemoryText, type DeletedMemory } from './event-text.js';
 import { generateId } from './ulid.js';
 import { requireAgent, safeJsonParse } from './utils.js';
-import { deleteFTSEpisode, deleteFTSSemantic, deleteFTSProcedure } from './fts.js';
 import { commandFromFailureRecord, profileShellCommand } from './shell-command.js';
 
 interface IdRow {
   id: string;
 }
 
-interface ContentRow extends IdRow {
-  content: string;
-}
-
-interface DerivedRow extends ContentRow {
-  evidence_episode_ids: string | null;
+interface MemoryRow extends DeletedMemory {
+  agent: string;
+  /** Not shown by anything, whatever the reason. */
+  hidden: number;
+  superseded_by?: string | null;
+  evidence_episode_ids?: string | null;
 }
 
 interface SimilarityRow {
@@ -38,46 +31,86 @@ interface SimilarityRow {
 }
 
 const MEMORY_TABLES = ['episodes', 'semantics', 'procedures'] as const;
+const DERIVED_TABLES = ['semantics', 'procedures'] as const;
 type MemoryTable = (typeof MEMORY_TABLES)[number];
+type DerivedTable = (typeof DERIVED_TABLES)[number];
 const MEMORY_TYPES: Record<MemoryTable, MemoryType> = {
   episodes: 'episodic',
   semantics: 'semantic',
   procedures: 'procedural',
 };
-const DEAD_ROW: Record<MemoryTable, string> = {
+const HIDDEN_ROW: Record<MemoryTable, string> = {
   episodes: 'superseded_by IS NOT NULL',
+  semantics: "state IN ('superseded', 'rolled_back')",
+  procedures: "state IN ('superseded', 'rolled_back')",
+};
+// A bulk purge also takes dormant rows, which a recall can still ask for.
+const DEAD_ROW: Record<MemoryTable, string> = {
+  episodes: HIDDEN_ROW.episodes,
   semantics: "state IN ('superseded', 'dormant', 'rolled_back')",
   procedures: "state IN ('superseded', 'dormant', 'rolled_back')",
 };
-const REMOVE_TEXT = {
-  episodes: deleteFTSEpisode,
-  semantics: deleteFTSSemantic,
-  procedures: deleteFTSProcedure,
+const TEXT_COLUMNS: Record<MemoryTable, string> = {
+  episodes: 'content, context, causal_trigger, causal_consequence, superseded_by',
+  semantics: 'content, conditions, evidence_episode_ids',
+  procedures: 'content, trigger_conditions AS conditions, evidence_episode_ids',
 };
+const LISTED_IDS = '(SELECT value FROM json_each(?))';
+const MAX_NAMED = 20;
 
-function removeFromIndexes(db: Database, table: MemoryTable, id: string): void {
-  db.prepare(`DELETE FROM vec_${table} WHERE id = ?`).run(id);
-  REMOVE_TEXT[table](db, id);
+function memoryRows(
+  db: Database,
+  table: MemoryTable,
+  where: string,
+  ...params: unknown[]
+): MemoryRow[] {
+  return db
+    .prepare(
+      `SELECT id, COALESCE(agent, 'default') AS agent, ${HIDDEN_ROW[table]} AS hidden,
+         ${TEXT_COLUMNS[table]}
+       FROM ${table} WHERE ${where}`,
+    )
+    .all(...params) as MemoryRow[];
 }
 
-function purgeRow(db: Database, table: MemoryTable, id: string): void {
-  removeFromIndexes(db, table, id);
+function evidenceIds(row: MemoryRow): string[] {
+  const ids = safeJsonParse<unknown>(row.evidence_episode_ids, []);
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+}
+
+// FTS5 cannot look up a row by memory id, so every delete reads the whole
+// table. Taking the ids together reads it once.
+function removeFromIndexes(db: Database, table: MemoryTable, ids: string[]): void {
+  const removeVector = db.prepare(`DELETE FROM vec_${table} WHERE id = ?`);
+  for (const id of ids) removeVector.run(id);
+  db.prepare(`DELETE FROM fts_${table} WHERE id IN ${LISTED_IDS}`).run(JSON.stringify(ids));
+}
+
+function purgeRows(db: Database, table: MemoryTable, ids: string[]): void {
+  if (ids.length === 0) return;
+  const list = JSON.stringify(ids);
+  removeFromIndexes(db, table, ids);
   if (table === 'episodes') {
-    db.prepare('UPDATE episodes SET supersedes = NULL WHERE supersedes = ?').run(id);
+    db.prepare(`UPDATE episodes SET supersedes = NULL WHERE supersedes IN ${LISTED_IDS}`).run(list);
   }
-  db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
-  deleteRelatedRecords(db, id);
+  db.prepare(`DELETE FROM ${table} WHERE id IN ${LISTED_IDS}`).run(list);
+  db.prepare(`DELETE FROM memory_anchors WHERE memory_id IN ${LISTED_IDS}`).run(list);
+  db.prepare(
+    `DELETE FROM causal_links WHERE cause_id IN ${LISTED_IDS} OR effect_id IN ${LISTED_IDS}`,
+  ).run(list, list);
+  db.prepare(
+    `DELETE FROM contradictions
+     WHERE claim_a_id IN ${LISTED_IDS} OR claim_b_id IN ${LISTED_IDS}
+       OR reopen_evidence_id IN ${LISTED_IDS}`,
+  ).run(list, list, list);
 }
 
-function deleteRelatedRecords(db: Database, memoryId: string): void {
-  db.prepare('DELETE FROM memory_anchors WHERE memory_id = ?').run(memoryId);
-  db.prepare('DELETE FROM causal_links WHERE cause_id = ? OR effect_id = ?').run(
-    memoryId,
-    memoryId,
-  );
-  db.prepare(
-    'DELETE FROM contradictions WHERE claim_a_id = ? OR claim_b_id = ? OR reopen_evidence_id = ?',
-  ).run(memoryId, memoryId, memoryId);
+function hideRows(db: Database, table: MemoryTable, ids: string[]): void {
+  if (ids.length === 0) return;
+  const list = JSON.stringify(ids);
+  const change = table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
+  db.prepare(`UPDATE ${table} SET ${change} WHERE id IN ${LISTED_IDS}`).run(list);
+  removeFromIndexes(db, table, ids);
 }
 
 /**
@@ -128,37 +161,15 @@ export function deletionLog(
     .all(...params, Math.max(1, Math.min(limit, 1000))) as MemoryDeletion[];
 }
 
-function loadDeletedMemory(db: Database, table: MemoryTable, id: string): DeletedMemory {
-  const columns =
-    table === 'episodes'
-      ? 'id, content, context, causal_trigger, causal_consequence'
-      : 'id, content, 1 AS derived';
-  return db.prepare(`SELECT ${columns} FROM ${table} WHERE id = ?`).get(id) as DeletedMemory;
-}
-
-function derivedRows(
-  db: Database,
-  table: 'semantics' | 'procedures',
-  episodeId: string,
-): DerivedRow[] {
-  return db
-    .prepare(
-      `
-      SELECT id, content, evidence_episode_ids FROM ${table}
-      WHERE json_valid(evidence_episode_ids)
-        AND EXISTS (
-          SELECT 1 FROM json_each(${table}.evidence_episode_ids) je WHERE je.value = ?
-        )
-    `,
-    )
-    .all(episodeId) as DerivedRow[];
-}
-
-function otherEvidence(row: DerivedRow, episodeId: string): string[] {
-  const ids = safeJsonParse<unknown>(row.evidence_episode_ids, []);
-  return Array.isArray(ids)
-    ? ids.filter((id): id is string => typeof id === 'string' && id !== episodeId)
-    : [];
+function derivedRows(db: Database, table: DerivedTable, episodeIds: string[]): MemoryRow[] {
+  return memoryRows(
+    db,
+    table,
+    `json_valid(evidence_episode_ids) AND EXISTS (
+       SELECT 1 FROM json_each(${table}.evidence_episode_ids) je WHERE je.value IN ${LISTED_IDS}
+     )`,
+    JSON.stringify(episodeIds),
+  );
 }
 
 /**
@@ -186,88 +197,6 @@ function overwritingDeleted<T>(db: Database, run: () => T): T {
   return result;
 }
 
-/**
- * Purge an episode and every semantic/procedural row derived from it. The
- * derived content was extracted from a cluster that included the purged
- * episode, so it can restate what the episode said — deleting the episode
- * alone would leave that text recallable forever. Surviving evidence
- * episodes are marked consolidated = 0 (and their vec rows refreshed) so
- * the next consolidation pass can re-derive a principle without the purged
- * content.
- */
-function purgeEpisode(
-  db: Database,
-  episodeId: string,
-  eventsCleared: number,
-): { semantics: number; procedures: number } {
-  const survivors = new Set<string>();
-  const counts = { semantics: 0, procedures: 0 };
-  for (const table of ['semantics', 'procedures'] as const) {
-    for (const row of derivedRows(db, table, episodeId)) {
-      for (const id of otherEvidence(row, episodeId)) survivors.add(id);
-      recordDeletion(db, table, row.id, 'purge', { causeId: episodeId });
-      purgeRow(db, table, row.id);
-      counts[table]++;
-    }
-  }
-  recordDeletion(db, 'episodes', episodeId, 'purge', { eventsCleared });
-  purgeRow(db, 'episodes', episodeId);
-  requeueEvidence(db, survivors);
-  return counts;
-}
-
-/**
- * Forgetting an episode keeps the row but must stop its text being shown. A
- * derived row that repeats any of it, or that has no other live evidence, is
- * that text under another id, so it is retired the same way. A principle in
- * its own words, or in words the other episodes also use, stays.
- */
-function retireDerivedText(db: Database, episode: DeletedMemory): void {
-  const survivors = new Set<string>();
-  const live = db.prepare(
-    'SELECT id, content FROM episodes WHERE id = ? AND superseded_by IS NULL',
-  );
-  for (const table of ['semantics', 'procedures'] as const) {
-    for (const row of derivedRows(db, table, episode.id)) {
-      const others = otherEvidence(row, episode.id).flatMap(id => live.all(id) as ContentRow[]);
-      const kept = others.map(other => other.content);
-      if (
-        others.length > 0 &&
-        !quotesMemory(row.content, episode) &&
-        !repeatsExcerpt(row.content, episode, kept)
-      ) {
-        continue;
-      }
-      const retired = db
-        .prepare(
-          `UPDATE ${table} SET state = 'superseded'
-           WHERE id = ? AND state NOT IN ('superseded', 'rolled_back')`,
-        )
-        .run(row.id).changes;
-      if (!retired) continue;
-      recordDeletion(db, table, row.id, 'forget', { causeId: episode.id });
-      removeFromIndexes(db, table, row.id);
-      for (const { id } of others) survivors.add(id);
-    }
-  }
-  requeueEvidence(db, survivors);
-}
-
-const MAX_HOLDERS = 20;
-
-/** Live memories that repeat a deleted one, which deleting it did not touch. */
-function otherHolders(db: Database, memory: DeletedMemory): string[] {
-  return MEMORY_TABLES.flatMap(
-    table =>
-      db
-        .prepare(`SELECT id, content FROM ${table} WHERE NOT (${DEAD_ROW[table]})`)
-        .all() as ContentRow[],
-  )
-    .filter(row => quotesMemory(row.content, memory))
-    .slice(0, MAX_HOLDERS)
-    .map(row => row.id);
-}
-
 function requeueEvidence(db: Database, survivors: Set<string>): void {
   if (survivors.size > 0) {
     const ids = [...survivors];
@@ -290,6 +219,278 @@ function requeueEvidence(db: Database, survivors: Set<string>): void {
   }
 }
 
+const EVENTS_PER_TURN = 500;
+const ROWS_PER_TURN = 50;
+const TURN_GAP_MS = 25;
+
+/**
+ * Repeats a short write until it reports that nothing is left. The writer lock
+ * is free in between for long enough that a waiting process, which looks again
+ * within 25 ms at first, finds it so. Without the gap a Guard hook could wait
+ * through all of it and give up.
+ */
+function inTurns(db: Database, work: () => boolean): void {
+  const turn = db.transaction(work);
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  while (turn.immediate()) {
+    if (!db.inTransaction) Atomics.wait(sleeper, 0, 0, TURN_GAP_MS);
+  }
+}
+
+function clearInTurns(db: Database, search: EventTextSearch, purge: boolean): void {
+  if (search.found.length === 0) return;
+  inTurns(db, () => {
+    if (purge) requestLogTruncation(db);
+    search.clear(EVENTS_PER_TURN);
+    return search.found.length > 0;
+  });
+}
+
+interface Going {
+  id: string;
+  text: MemoryText;
+  /** The memory whose deletion takes this one; null for the one asked for. */
+  causeId: string | null;
+}
+
+/** What a forget or purge of one memory takes, worked out before anything changes. */
+interface Removal {
+  table: MemoryTable;
+  row: MemoryRow;
+  episodes: Going[];
+  search: EventTextSearch;
+}
+
+function planRemoval(db: Database, id: string, purge: boolean): Removal {
+  // Older snapshots could reuse an id across types. Reject ambiguous ids
+  // before touching any data, including for a nearest-neighbor match.
+  const matches = MEMORY_TABLES.flatMap(table =>
+    memoryRows(db, table, 'id = ?', id).map(row => ({ table, row })),
+  );
+  const [match] = matches;
+  if (!match) throw new Error(`Memory not found: ${id}`);
+  if (matches.length !== 1) throw new Error(`Ambiguous memory id: ${id}`);
+  const { table, row } = match;
+  const named: Going = { id, text: new MemoryText(row), causeId: null };
+  const going = [named];
+  const episodes = table === 'episodes' ? going : going.slice(1);
+  const texts = going.map(memory => memory.text.memory);
+  if (purge) {
+    const ids = episodes.map(episode => episode.id);
+    texts.push(
+      ...DERIVED_TABLES.flatMap(derived => derivedRows(db, derived, ids))
+        .filter(derived => derived.id !== id)
+        .map(derived => ({ ...derived, wholeOnly: true })),
+    );
+  }
+  const search = new EventTextSearch(db, texts, !purge);
+  search.find();
+  return { table, row, episodes, search };
+}
+
+/** Whether a plan made before the writer lock was taken still describes the memory. */
+function stillStands(db: Database, { table, row }: Removal): boolean {
+  const [now] = memoryRows(db, table, 'id = ?', row.id);
+  return now?.content === row.content && now.evidence_episode_ids === row.evidence_episode_ids;
+}
+
+interface Taken {
+  episodes: number;
+  semantics: number;
+  procedures: number;
+  /** Ids of the consolidated memories among them. */
+  derived: string[];
+}
+
+/**
+ * Purges episodes and every semantic/procedural row derived from them. The
+ * derived content was extracted from a cluster that included a purged
+ * episode, so it can restate what the episode said — deleting the episode
+ * alone would leave that text recallable forever. Surviving evidence
+ * episodes are marked consolidated = 0 (and their vec rows refreshed) so
+ * the next consolidation pass can re-derive a principle without the purged
+ * content.
+ */
+function purgeEpisodes(
+  db: Database,
+  episodes: Pick<Going, 'id' | 'causeId'>[],
+  taken: Taken,
+  search: Pick<EventTextSearch, 'cleared' | 'covers'>,
+  named?: string,
+): void {
+  const ids = new Set(episodes.map(episode => episode.id));
+  const survivors = new Set<string>();
+  const late: DeletedMemory[] = [];
+  for (const table of DERIVED_TABLES) {
+    const rows = derivedRows(db, table, [...ids]).filter(row => row.id !== named);
+    for (const row of rows) {
+      const evidence = evidenceIds(row);
+      for (const id of evidence) if (!ids.has(id)) survivors.add(id);
+      // Consolidated after the event log was read.
+      if (!search.covers(row)) late.push({ ...row, wholeOnly: true });
+      recordDeletion(db, table, row.id, 'purge', { causeId: evidence.find(id => ids.has(id)) });
+      taken.derived.push(row.id);
+    }
+    purgeRows(
+      db,
+      table,
+      rows.map(row => row.id),
+    );
+    taken[table] += rows.length;
+  }
+  for (const { id, causeId } of episodes) {
+    recordDeletion(db, 'episodes', id, 'purge', {
+      causeId,
+      eventsCleared: search.cleared.get(id),
+    });
+  }
+  purgeRows(db, 'episodes', [...ids]);
+  taken.episodes += episodes.length;
+  requeueEvidence(db, survivors);
+  if (late.length > 0) {
+    const lateSearch = new EventTextSearch(db, late);
+    lateSearch.find();
+    lateSearch.clear();
+  }
+}
+
+/**
+ * Forgetting an episode keeps the row but must stop its text being shown. A
+ * derived row that may repeat any of it, or that has no other live evidence,
+ * is that text under another id, so it is hidden the same way. A principle in
+ * its own words stays. Whether other episodes say the same does not count:
+ * they can go later without this row being looked at again. Hiding too much
+ * costs little, because the evidence that is left is consolidated anew.
+ */
+function hideEpisodes(
+  db: Database,
+  episodes: Going[],
+  taken: Taken,
+  search: EventTextSearch,
+  named: string,
+): void {
+  for (const { id, causeId } of episodes) {
+    recordDeletion(db, 'episodes', id, 'forget', {
+      causeId,
+      eventsCleared: search.cleared.get(id),
+    });
+  }
+  const texts = new Map(episodes.map(episode => [episode.id, episode.text]));
+  hideRows(db, 'episodes', [...texts.keys()]);
+  taken.episodes += episodes.length;
+  const live = db.prepare('SELECT 1 FROM episodes WHERE id = ? AND superseded_by IS NULL');
+  const survivors = new Set<string>();
+  for (const table of DERIVED_TABLES) {
+    const retired: string[] = [];
+    for (const row of derivedRows(db, table, [...texts.keys()])) {
+      if (row.hidden || row.id === named) continue;
+      const text = new MemoryText(row);
+      const evidence = evidenceIds(row);
+      const others = evidence.filter(id => live.get(id));
+      const forgotten = evidence.filter(id => texts.has(id));
+      const repeated = forgotten.find(id => texts.get(id)!.repeatedBy(text));
+      if (others.length > 0 && !repeated) continue;
+      recordDeletion(db, table, row.id, 'forget', { causeId: repeated ?? forgotten[0] });
+      retired.push(row.id);
+      for (const id of others) survivors.add(id);
+    }
+    hideRows(db, table, retired);
+    taken[table] += retired.length;
+    taken.derived.push(...retired);
+  }
+  requeueEvidence(db, survivors);
+}
+
+/** Who else still holds the text. After a forget, only rows that can be shown count. */
+function otherHolders(
+  db: Database,
+  row: MemoryRow,
+  texts: MemoryText[],
+  purge: boolean,
+): Pick<ForgetResult, 'alsoHeldBy' | 'heldByOtherAgents'> {
+  const holders = MEMORY_TABLES.flatMap(table =>
+    memoryRows(db, table, purge ? '1' : `NOT (${HIDDEN_ROW[table]})`),
+  ).filter(other => {
+    const held = new MemoryText(other);
+    return texts.some(text => text.quotedBy(held));
+  });
+  const own = holders.filter(other => other.agent === row.agent).map(other => other.id);
+  const foreign = holders.length - own.length;
+  return {
+    ...(own.length > 0 ? { alsoHeldBy: own.slice(0, MAX_NAMED) } : {}),
+    ...(foreign > 0 ? { heldByOtherAgents: foreign } : {}),
+  };
+}
+
+/**
+ * Forgets or purges the memory that `select` picks. Everything that only reads
+ * is done before the writer lock is taken, because reading the event log takes
+ * over a second in a large store and Guard hooks need the lock. `select` runs
+ * again under it, so what goes is still what was asked for.
+ */
+function removeMemory(
+  db: Database,
+  select: () => string | null,
+  purge: boolean,
+): ForgetResult | null {
+  const planned = select();
+  if (planned === null) return null;
+  let removal = planRemoval(db, planned, purge);
+  let texts = removal.episodes.map(episode => episode.text);
+  const taken: Taken = { episodes: 0, semantics: 0, procedures: 0, derived: [] };
+
+  // Most deletions are one short transaction. One that touches a great deal is
+  // not, but the named memory goes last, so it can be repeated if it stops.
+  const sources = removal.episodes.filter(({ id }) => id !== planned);
+  const large = sources.length > ROWS_PER_TURN;
+  if (large || removal.search.found.length > EVENTS_PER_TURN) {
+    clearInTurns(db, removal.search, purge);
+  }
+  if (purge && large) {
+    inTurns(db, () => {
+      requestLogTruncation(db);
+      purgeEpisodes(db, sources.splice(0, ROWS_PER_TURN), taken, removal.search, planned);
+      return sources.length > 0;
+    });
+    removal = { ...removal, episodes: removal.episodes.filter(({ id }) => id === planned) };
+  }
+
+  const finish = db.transaction((): boolean => {
+    const id = select();
+    if (id === null) return false;
+    if (id !== planned || !stillStands(db, removal)) {
+      removal = planRemoval(db, id, purge);
+      texts = removal.episodes.map(episode => episode.text);
+    }
+    const { table, episodes, search } = removal;
+    search.find();
+    search.clear();
+    if (purge) {
+      requestLogTruncation(db);
+      purgeEpisodes(db, episodes, taken, search, id);
+    } else hideEpisodes(db, episodes, taken, search, id);
+    if (table !== 'episodes') {
+      recordDeletion(db, table, id, purge ? 'purge' : 'forget', {
+        eventsCleared: search.cleared.get(id),
+      });
+      (purge ? purgeRows : hideRows)(db, table, [id]);
+    }
+    return true;
+  });
+  if (!finish.immediate()) return null;
+
+  const { table, row } = removal;
+  return {
+    id: row.id,
+    type: MEMORY_TYPES[table],
+    purged: purge,
+    ...(purge && (table === 'episodes' || taken.derived.length > 0)
+      ? { cascadedSemantics: taken.semantics, cascadedProcedures: taken.procedures }
+      : {}),
+    ...otherHolders(db, row, [new MemoryText(row), ...texts], purge),
+  };
+}
+
 export function forgetMemory(
   db: Database,
   id: string,
@@ -297,56 +498,8 @@ export function forgetMemory(
 ): ForgetResult {
   if (typeof id !== 'string' || !id.trim()) throw new Error('id must be a non-empty string');
   if (typeof purge !== 'boolean') throw new Error('purge must be a boolean');
-  const performForget = db.transaction((): ForgetResult => {
-    // Older snapshots could reuse an id across types. Reject ambiguous ids
-    // before touching any data, including for a nearest-neighbor match.
-    const matches = MEMORY_TABLES.filter(table =>
-      db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id),
-    );
-    const [table] = matches;
-    if (!table) throw new Error(`Memory not found: ${id}`);
-    if (matches.length !== 1) throw new Error(`Ambiguous memory id: ${id}`);
-    const type = MEMORY_TYPES[table];
-    const memory = loadDeletedMemory(db, table, id);
-    // A failure memory is a copy of its event's error text. Guard and the
-    // session packets read the event too, so both have to go together.
-    const cleared =
-      clearEventText(db, [memory, ...(purge ? derivedText(db, table, id) : [])], {
-        errorsOnly: !purge,
-      }).get(id) ?? 0;
-    const result: ForgetResult = { id, type, purged: purge };
-    if (purge) requestLogTruncation(db);
-    if (purge && table === 'episodes') {
-      const cascaded = purgeEpisode(db, id, cleared);
-      result.cascadedSemantics = cascaded.semantics;
-      result.cascadedProcedures = cascaded.procedures;
-    } else {
-      recordDeletion(db, table, id, purge ? 'purge' : 'forget', { eventsCleared: cleared });
-      if (purge) {
-        purgeRow(db, table, id);
-      } else {
-        // Soft forget keeps the source row; its text is only stored, not shown.
-        const change =
-          table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
-        db.prepare(`UPDATE ${table} SET ${change} WHERE id = ?`).run(id);
-        removeFromIndexes(db, table, id);
-        if (table === 'episodes') retireDerivedText(db, memory);
-      }
-    }
-    const alsoHeldBy = otherHolders(db, memory);
-    if (alsoHeldBy.length > 0) result.alsoHeldBy = alsoHeldBy;
-    return result;
-  });
-
-  return purge ? overwritingDeleted(db, performForget.immediate) : performForget.immediate();
-}
-
-/** The derived rows a purge of this episode takes with it. */
-function derivedText(db: Database, table: MemoryTable, id: string): DeletedMemory[] {
-  if (table !== 'episodes') return [];
-  return (['semantics', 'procedures'] as const).flatMap(derived =>
-    derivedRows(db, derived, id).map(row => ({ id: row.id, content: row.content, derived: true })),
-  );
+  const run = () => removeMemory(db, () => id, purge)!;
+  return purge ? overwritingDeleted(db, run) : run();
 }
 
 export const READ_ONLY_PROBE_RETIREMENT_KEY = 'read_only_probe_failures_retired_at';
@@ -400,34 +553,6 @@ export function retireReadOnlyProbeFailures(db: Database): number {
   })();
 }
 
-function deadRows(db: Database, table: MemoryTable): IdRow[] {
-  return db.prepare(`SELECT id FROM ${table} WHERE ${DEAD_ROW[table]}`).all() as IdRow[];
-}
-
-/**
- * Whether a memory that is staying states a passage too. A correction usually
- * repeats most of what it replaced, and that part is still true.
- */
-function statedByLiveMemory(db: Database, going: Map<string, unknown>): (text: string) => boolean {
-  const holders = MEMORY_TABLES.map(table =>
-    db.prepare(
-      `SELECT id, content FROM ${table} WHERE NOT (${DEAD_ROW[table]}) AND instr(content, ?) > 0`,
-    ),
-  );
-  const answers = new Map<string, boolean>();
-  return text => {
-    const known = answers.get(text);
-    if (known !== undefined) return known;
-    const stated = holders.some(holder =>
-      (holder.all(text) as ContentRow[]).some(
-        row => !going.has(row.id) && holdsPassage(row.content, text),
-      ),
-    );
-    answers.set(text, stated);
-    return stated;
-  };
-}
-
 // Bounds the memory one pass over the event log needs for its search index,
 // which has an entry for every character. Notes run from ten to 50,000 of them.
 const EVENT_TEXT_BATCH = 200;
@@ -449,50 +574,90 @@ function* eventTextBatches(memories: Iterable<DeletedMemory>): Generator<Deleted
   if (batch.length > 0) yield batch;
 }
 
-function clearDeadEventText(db: Database): Map<string, number> {
+/** Clears the text of dead rows, and of what a purge of them takes along, from the event log. */
+function clearDeadEventText(
+  db: Database,
+  dead: Record<MemoryTable, MemoryRow[]>,
+): Map<string, number> {
+  // A consolidated memory the user named goes for its own sake. Any other
+  // dead one was corrected, retired or decayed, and its sources may be live.
+  const named = new Set(
+    (
+      db
+        .prepare(
+          "SELECT DISTINCT memory_id AS id FROM memory_deletions WHERE kind = 'forget' AND cause_id IS NULL",
+        )
+        .all() as IdRow[]
+    ).map(row => row.id),
+  );
   const memories = new Map<string, DeletedMemory>();
-  for (const table of MEMORY_TABLES) {
-    for (const { id } of deadRows(db, table)) {
-      memories.set(id, loadDeletedMemory(db, table, id));
-      for (const row of derivedText(db, table, id)) memories.set(row.id, row);
+  for (const row of dead.episodes) memories.set(row.id, row);
+  const ids = [...memories.keys()];
+  for (const table of DERIVED_TABLES) {
+    for (const row of [...dead[table], ...derivedRows(db, table, ids)]) {
+      memories.set(row.id, { ...row, wholeOnly: !named.has(row.id) });
     }
   }
-  const cleared = new Map([...memories.keys()].map(id => [id, 0]));
-  const statedElsewhere = statedByLiveMemory(db, memories);
+  const cleared = new Map<string, number>();
   for (const batch of eventTextBatches(memories.values())) {
-    for (const [id, count] of clearEventText(db, batch, { statedElsewhere })) {
-      cleared.set(id, count);
-    }
+    const search = new EventTextSearch(db, batch);
+    search.find();
+    clearInTurns(db, search, true);
+    for (const [id, count] of search.cleared) cleared.set(id, count);
   }
   return cleared;
 }
 
 export function purgeMemories(db: Database): PurgeResult {
-  const performPurge = db.transaction((cleared: Map<string, number>) => {
-    requestLogTruncation(db);
-    // Select dead rows under the same lock as deletion. Episode cascades
-    // run first, so derived rows are counted exactly once. A row that died
-    // after the event pass still has text there, so it waits for the next purge.
-    const ready = (table: MemoryTable) => deadRows(db, table).filter(({ id }) => cleared.has(id));
-    const counts = { episodes: 0, semantics: 0, procedures: 0 };
-    for (const { id } of ready('episodes')) {
-      const cascaded = purgeEpisode(db, id, cleared.get(id) ?? 0);
-      counts.episodes++;
-      counts.semantics += cascaded.semantics;
-      counts.procedures += cascaded.procedures;
+  return overwritingDeleted(db, () => {
+    const dead = {
+      episodes: memoryRows(db, 'episodes', DEAD_ROW.episodes),
+      semantics: memoryRows(db, 'semantics', DEAD_ROW.semantics),
+      procedures: memoryRows(db, 'procedures', DEAD_ROW.procedures),
+    };
+    // Dead rows are already hidden, so they can go a few at a time, and their
+    // event text first. Stopping partway leaves the rest for the next purge,
+    // as it does a row that died after the event log was read.
+    const cleared = clearDeadEventText(db, dead);
+    const search = { cleared, covers: () => true };
+    const taken: Taken = { episodes: 0, semantics: 0, procedures: 0, derived: [] };
+    for (const table of MEMORY_TABLES) {
+      const ids = dead[table].map(row => row.id);
+      if (ids.length === 0) continue;
+      inTurns(db, () => {
+        requestLogTruncation(db);
+        // Episode cascades run first, so derived rows are counted once. A row
+        // that was brought back in the meantime stays.
+        const rows = memoryRows(
+          db,
+          table,
+          `id IN ${LISTED_IDS} AND ${DEAD_ROW[table]}`,
+          JSON.stringify(ids.splice(0, ROWS_PER_TURN)),
+        );
+        if (table === 'episodes') {
+          purgeEpisodes(
+            db,
+            rows.map(({ id }) => ({ id, causeId: null })),
+            taken,
+            search,
+          );
+        } else {
+          for (const { id } of rows) {
+            recordDeletion(db, table, id, 'purge', { eventsCleared: cleared.get(id) });
+          }
+          purgeRows(
+            db,
+            table,
+            rows.map(row => row.id),
+          );
+          taken[table] += rows.length;
+        }
+        return ids.length > 0;
+      });
     }
-    for (const table of ['semantics', 'procedures'] as const) {
-      for (const { id } of ready(table)) {
-        recordDeletion(db, table, id, 'purge', { eventsCleared: cleared.get(id) ?? 0 });
-        purgeRow(db, table, id);
-        counts[table]++;
-      }
-    }
-    return counts;
+    const { episodes, semantics, procedures } = taken;
+    return { episodes, semantics, procedures };
   });
-  // Dead rows are already hidden, so their event text can go first. Stopping
-  // partway leaves the rows for the next purge to find.
-  return overwritingDeleted(db, () => performPurge.immediate(clearDeadEventText(db)));
 }
 
 function eligibleRows(table: MemoryTable, owner?: string): string {
@@ -572,12 +737,10 @@ export async function forgetByQuery(
     assertEmbedding(vector, embeddingProvider.dimensions);
     buffer = embeddingProvider.vectorToBuffer(vector);
   }
-  // Select and forget under the same writer lock.
-  const performForget = db.transaction(() => {
-    const id = buffer
+  const select = (): string | null =>
+    buffer
       ? nearestMatch(db, buffer, minSimilarity, owner)
       : literalMatch(db, query, minSimilarity, owner);
-    return id ? forgetMemory(db, id, { purge }) : null;
-  });
-  return purge ? overwritingDeleted(db, performForget.immediate) : performForget.immediate();
+  const run = () => removeMemory(db, select, purge);
+  return purge ? overwritingDeleted(db, run) : run();
 }

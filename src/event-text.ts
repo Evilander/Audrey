@@ -8,8 +8,11 @@
  *     and any retained input or output;
  *   - elsewhere, a field that is nothing but an excerpt of the memory is
  *     emptied;
- *   - a field that holds the memory's text among other content keeps the
- *     rest, with REMOVED_TEXT where the passage was.
+ *   - a field that holds the memory, or a whole sentence of it, among other
+ *     content keeps the rest, with REMOVED_TEXT where the passage was.
+ *
+ * Nothing is kept because another memory says it too. That memory still has
+ * its own text, and its copy in the log would be missed when it goes.
  */
 
 import Database from './sqlite.js';
@@ -18,17 +21,21 @@ import { safeJsonParse } from './utils.js';
 
 export const REMOVED_TEXT = '[REMOVED]';
 
+// Stands in for REMOVED_TEXT while text is compared, so that a memory about
+// something "removed" does not match the marker itself.
+const GAP = '\uE000';
 // Below this, a shared run of characters is a common phrase, not a quotation.
+// A whole memory is matched at any length, as whole words when it is shorter.
 const EXCERPT_CHARS = 16;
-// A whole memory is matched from a shorter length: "PIN 2096" is one. Below
-// EXCERPT_CHARS it also has to stand as whole words.
-const MEMORY_CHARS = 8;
+// The shortest field that can be a detail: "2096" is one, "ok" is not.
+const DETAIL_CHARS = 4;
+// The least of a passage that is recognised where a field was cut off in it.
+const CUT_OFF_CHARS = 8;
 const EVENT_PAGE = 5000;
 const RETAINED_TEXT_KEYS = ['output_summary', 'redacted_input', 'redacted_output'];
-// Ids, hashes, paths and fixed words Audrey writes itself. Other code joins
-// on them, and reading them as text would be most of the work of a purge.
+// Ids, hashes and fixed words Audrey writes itself. Other code joins on them,
+// and reading them as text would be most of the work of a purge.
 const IDENTIFIER_KEYS = new Set([
-  'absolute_path',
   'audrey_guard_action_key',
   'autopilot_host',
   'autopilot_raw_action_hash',
@@ -45,8 +52,9 @@ const IDENTIFIER_KEYS = new Set([
   'preflight_evidence_ids',
   'receipt_id',
   'reflex_ids',
-  'relative_path',
 ]);
+// Paths other code reads. A memory that mentions one is not quoted by it.
+const PATH_KEYS = new Set(['absolute_path', 'relative_path']);
 
 export interface DeletedMemory {
   id: string;
@@ -55,24 +63,19 @@ export interface DeletedMemory {
   context?: string | null;
   causal_trigger?: string | null;
   causal_consequence?: string | null;
+  /** Consolidated memories only: when the memory applies. */
+  conditions?: string | null;
   /**
-   * Consolidated text also restates episodes that were not deleted, so an
-   * event is cleared for quoting all of it, never for matching a part.
+   * Set for a consolidated memory that goes because an episode did. It also
+   * restates episodes that stay, so an event is cleared for quoting all of it,
+   * never for matching a part.
    */
-  derived?: boolean;
+  wholeOnly?: boolean;
 }
 
 interface Passage {
   memoryId: string;
   text: string;
-}
-
-interface EventTextRow {
-  position: number;
-  receipt_id: string | null;
-  action_key: string | null;
-  error_summary: string | null;
-  metadata: string | null;
 }
 
 interface PlainText {
@@ -82,140 +85,243 @@ interface PlainText {
 
 /**
  * The same text reaches an event and a memory through different truncation,
- * whitespace and redaction passes. Compare what those passes agree on.
+ * whitespace, JSON escaping and redaction passes. Compare what those passes
+ * agree on.
  */
 function plainText(value: string): PlainText {
   // Most fields hold one short line with nothing to normalise.
-  if (!/\s\s|[\n\r\t\f\v…[]|^\s|\s$/.test(value)) return { body: value, suffix: '' };
+  if (!/\s\s|[\n\r\t\f\v…[\\]|^\s|\s$/.test(value)) return { body: value, suffix: '' };
   const text = value
     .replace(/\[REDACTED:([a-z_]+)(?::[^\]]*)?\]/g, '[REDACTED:$1]')
+    .replaceAll(REMOVED_TEXT, GAP)
+    .replace(/\\+[nrt]/g, ' ')
+    .replace(/\\+(")?/g, (_, quote: string | undefined) => quote ?? '\\')
     .replace(/\s+/g, ' ')
     .trim();
-  const cut = text.match(/(?:…|(?:\s*\[REDACTED:[a-z_]+\])*\.\.\.\[truncated\])$/);
+  const cut = text.match(/\\?(?:…|(?:\s*\[REDACTED:[a-z_]+\])*\.\.\.\[truncated\])$/);
   return cut
-    ? { body: text.slice(0, cut.index).trimEnd(), suffix: cut[0] }
+    ? { body: text.slice(0, cut.index).trimEnd(), suffix: cut[0].replace(/^\\/, '') }
     : { body: text, suffix: '' };
 }
 
-/** Pieces of a memory that can turn up in an event without the rest of it. */
-function partsOf(memory: DeletedMemory): string[] {
-  const parts = [memory.causal_trigger, memory.causal_consequence];
-  const error = memory.content.indexOf('. Error: ');
-  if (memory.content.startsWith('Tool failure: ') && error !== -1) {
-    parts.push(memory.content.slice(error + '. Error: '.length));
-    parts.push(commandFromFailureRecord(memory.content));
-  }
-  return parts.flatMap(part => (part ? [plainText(part).body] : [])).filter(Boolean);
+/** Lower case, one character for each, so a position means the same in both. */
+function fold(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) return lower;
+  return Array.from(text, char => {
+    const folded = char.toLowerCase();
+    return folded.length === char.length ? folded : char;
+  }).join('');
 }
+
+const comparable = (text: string | null | undefined): string =>
+  text ? fold(plainText(text).body) : '';
+
+const withoutEndMark = (text: string): string => text.replace(/[.!?;:,\s]+$/, '');
+
+const hasWords = (text: string): boolean => /[\p{L}\p{N}]/u.test(text);
+
+const joins = (a: string, b: string): boolean => /^[\p{L}\p{N}_]{2}$/u.test(a + b);
 
 /** Where a passage starts, or -1. "test run" is not in "latest runner". */
 function findPassage(text: string, passage: string, from = 0): number {
-  const joins = (a: string, b: string) => /^[\p{L}\p{N}_]{2}$/u.test(a + b);
   for (let at = text.indexOf(passage, from); at !== -1; at = text.indexOf(passage, at + 1)) {
     if (passage.length >= EXCERPT_CHARS) return at;
-    const end = at + passage.length;
     const partOfWord =
       joins(text.charAt(at - 1), passage.charAt(0)) ||
-      joins(passage.charAt(passage.length - 1), text.charAt(end));
+      joins(passage.charAt(passage.length - 1), text.charAt(at + passage.length));
     if (!partOfWord) return at;
   }
   return -1;
 }
 
-function removePassage(text: string, passage: string): string {
-  let left = '';
-  let from = 0;
-  for (let at = findPassage(text, passage); at !== -1; at = findPassage(text, passage, from)) {
-    left += text.slice(from, at) + REMOVED_TEXT;
-    from = at + passage.length;
+/** A memory's text in the form it is compared in. */
+export class MemoryText {
+  readonly whole: string;
+  /** The whole without the full stop that a quotation often leaves out. */
+  readonly bare: string;
+  /** Pieces that can turn up elsewhere without the rest, of any length. */
+  readonly parts: string[];
+  /**
+   * The parts, sentences and lines that are this memory's own words: a long
+   * one, or a short one with a number or code in it. "Killed" is anyone's.
+   */
+  readonly quotable: string[];
+  /** Holds failure records, whose words are mostly not this memory's own. */
+  readonly recorded: boolean;
+  /** Everything the memory says, for looking up another memory's text in. */
+  private readonly all: string;
+  private excerpts?: Set<string>;
+  private details?: Set<string>;
+
+  constructor(readonly memory: DeletedMemory) {
+    const { content, causal_trigger, causal_consequence, conditions } = memory;
+    this.whole = comparable(content);
+    this.bare = withoutEndMark(this.whole);
+    this.recorded = content.includes('Tool failure: ');
+    const pieces = [causal_trigger, causal_consequence];
+    const error = content.indexOf('. Error: ');
+    if (content.startsWith('Tool failure: ') && error !== -1) {
+      pieces.push(content.slice(error + '. Error: '.length), commandFromFailureRecord(content));
+    }
+    this.parts = pieces.map(comparable).filter(hasWords);
+    const sentences = this.recorded ? [] : content.split(/(?<=[.!?;])\s+|[\r\n]+/);
+    this.quotable = [
+      ...this.parts,
+      ...sentences.map(sentence => withoutEndMark(comparable(sentence))),
+    ].filter(
+      piece =>
+        piece !== this.bare && (piece.length >= EXCERPT_CHARS || detailsOf(piece).length > 0),
+    );
+    this.all = [content, causal_trigger, causal_consequence, conditions]
+      .map(comparable)
+      .filter(Boolean)
+      .join('\n');
   }
-  return left + text.slice(from);
-}
 
-/** Whether stored text holds a passage that plainText() has normalised. */
-export function holdsPassage(text: string, passage: string): boolean {
-  return findPassage(plainText(text).body, passage) !== -1;
-}
+  /** Whether another memory holds this one or a quotable piece of it. */
+  quotedBy(other: MemoryText): boolean {
+    return [this.bare, ...this.quotable].some(
+      piece => hasWords(piece) && findPassage(other.all, piece) !== -1,
+    );
+  }
 
-/** Whether other text repeats a memory, or a whole piece of one. */
-export function quotesMemory(text: string, memory: DeletedMemory): boolean {
-  const { body } = plainText(text);
-  const whole = plainText(memory.content).body;
-  return (
-    (whole.length >= MEMORY_CHARS && findPassage(body, whole) !== -1) ||
-    partsOf(memory).some(part => part.length >= EXCERPT_CHARS && body.includes(part))
-  );
+  /** Whether another memory holds the whole of this one, as more than a common phrase. */
+  copiedBy(other: MemoryText): boolean {
+    return this.bare.length >= EXCERPT_CHARS && other.all.includes(this.bare);
+  }
+
+  /**
+   * Whether another memory was written from this one, or this one from it, and
+   * may still say some of it. Meant for memories already known to be related,
+   * so any doubt counts: a memory of one word that turns up inside another word,
+   * or a number or code that both hold.
+   */
+  repeatedBy(other: MemoryText): boolean {
+    return (
+      [this.bare, ...this.parts.map(withoutEndMark)].some(piece => other.says(piece)) ||
+      this.says(other.bare) ||
+      this.sharesDetail(other.all) ||
+      this.sharesExcerpt(other.all)
+    );
+  }
+
+  private says(piece: string): boolean {
+    return hasWords(piece) && this.all.includes(piece);
+  }
+
+  private sharesDetail(text: string): boolean {
+    this.details ??= new Set(detailsOf(this.all));
+    return detailsOf(text).some(detail => this.details!.has(detail));
+  }
+
+  private sharesExcerpt(text: string): boolean {
+    this.excerpts ??= new Set(excerptsOf(this.all));
+    for (const run of excerptsOf(text)) if (this.excerpts.has(run)) return true;
+    return false;
+  }
 }
 
 /**
- * Whether other text repeats an excerpt of a memory that none of the kept
- * texts holds. What they say too is not the memory's alone, such as the words
- * every failure record starts with.
+ * Words that carry a detail: a badge number, a date, a code such as "ab-7".
+ * A name that happens to end in a digit, such as python3 or utf8, is not one.
  */
-export function repeatsExcerpt(text: string, memory: DeletedMemory, kept: string[]): boolean {
-  const { body } = plainText(text);
-  const others = kept.map(other => plainText(other).body);
-  const excerpts = new Set<string>();
-  for (const piece of [plainText(memory.content).body, ...partsOf(memory)]) {
-    for (let i = 0; i + EXCERPT_CHARS <= piece.length; i++) {
-      excerpts.add(piece.slice(i, i + EXCERPT_CHARS));
-    }
-  }
-  for (let i = 0; i + EXCERPT_CHARS <= body.length; i++) {
-    const run = body.slice(i, i + EXCERPT_CHARS);
-    if (excerpts.has(run) && !others.some(other => other.includes(run))) return true;
-  }
-  return false;
+function detailsOf(text: string): string[] {
+  const words = text.match(/[^\s"'`,;:()[\]{}<>]+/g) ?? [];
+  return words
+    .map(word => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
+    .filter(word => word.length >= DETAIL_CHARS && /\p{N}/u.test(word))
+    .filter(word => !/^\p{L}+\p{N}{1,2}$/u.test(word));
 }
 
+function* excerptsOf(text: string): Generator<string> {
+  for (let i = 0; i + EXCERPT_CHARS <= text.length; i++) yield text.slice(i, i + EXCERPT_CHARS);
+}
+
+/** How much of the end of `passage` the text starts with, in characters. */
+function continuation(text: string, passage: string): number {
+  for (let size = Math.min(text.length, passage.length - 1); size > 0; size--) {
+    if (passage.endsWith(text.slice(0, size)) && !joins(text.charAt(size - 1), text.charAt(size))) {
+      return size;
+    }
+  }
+  return 0;
+}
+
+/** How much of the start of `passage` the text ends with, in characters. */
+function lead(text: string, passage: string): number {
+  for (let size = Math.min(text.length, passage.length - 1); size > 0; size--) {
+    const at = text.length - size;
+    if (passage.startsWith(text.slice(at)) && !joins(text.charAt(at - 1), text.charAt(at))) {
+      return size;
+    }
+  }
+  return 0;
+}
+
+// Letters or a digit that say something: not the "a" or "of" that any two
+// sentences share.
+const tells = (text: string): boolean => /\p{N}|\p{L}{3}/u.test(text);
+
 class DeletedText {
+  /** Longest first, so that no passage is broken up by a shorter one inside it. */
   private readonly passages: Passage[] = [];
+  /** Passages that a field may also hold a part of. */
+  private readonly partial: Passage[] = [];
+  private readonly notes: Passage[] = [];
+  private readonly wholes: Passage[] = [];
+  private readonly heads = new Map<string, Passage[]>();
   private readonly excerpts = new Map<string, Passage[]>();
   private readonly shortErrors = new Map<string, string>();
   private readonly receipts = new Map<string, string>();
+  private readonly directories = new Map<string, string | undefined>();
   private readonly memoryIds: Set<string>;
 
-  constructor(
-    db: Database,
-    memories: DeletedMemory[],
-    private readonly statedElsewhere: (text: string) => boolean,
-  ) {
+  constructor(db: Database, memories: DeletedMemory[]) {
     this.memoryIds = new Set(memories.map(memory => memory.id));
     const actionsFor = db.prepare(
       'SELECT action_key FROM memory_events WHERE receipt_id = ? AND action_key IS NOT NULL',
     );
     for (const memory of memories) {
+      const { whole, bare, parts, quotable, recorded } = new MemoryText(memory);
+      const passage = (text: string): Passage => ({ memoryId: memory.id, text });
+      this.passages.push(...[...new Set([whole, bare])].filter(hasWords).map(passage));
+      if (bare.length >= EXCERPT_CHARS) this.wholes.push(passage(bare));
+      if (memory.wholeOnly) continue;
+
+      this.passages.push(...quotable.map(passage));
+      this.partial.push(...[whole, ...quotable].filter(hasWords).map(passage));
+      if (!recorded) this.notes.push(passage(whole));
+      for (const text of [whole, ...parts]) this.indexExcerpts(passage(text));
+
       const receipt = safeJsonParse<Record<string, unknown> | null>(
         memory.context,
         null,
       )?.autopilotReceiptId;
-      const whole = plainText(memory.content).body;
-      const parts = memory.derived ? [] : partsOf(memory);
-      if (whole.length >= MEMORY_CHARS) {
-        this.passages.push({ memoryId: memory.id, text: whole });
-      }
-      for (const text of parts) {
-        if (text.length >= EXCERPT_CHARS) this.passages.push({ memoryId: memory.id, text });
-      }
-      if (typeof receipt === 'string' && receipt) {
-        this.receipts.set(receipt, memory.id);
-        // "Killed" says nothing on its own. It is this memory's text only
-        // where the same action failed the same way.
-        for (const { action_key: action } of actionsFor.all(receipt) as { action_key: string }[]) {
-          for (const text of parts) {
-            if (text.length < EXCERPT_CHARS) this.shortErrors.set(`${action}\n${text}`, memory.id);
-          }
+      if (typeof receipt !== 'string' || !receipt) continue;
+      this.receipts.set(receipt, memory.id);
+      // "Killed" says nothing on its own. It is this memory's text only
+      // where the same action failed the same way.
+      for (const { action_key: action } of actionsFor.all(receipt) as { action_key: string }[]) {
+        for (const text of parts) {
+          if (text.length < EXCERPT_CHARS) this.shortErrors.set(`${action}\n${text}`, memory.id);
         }
       }
-      if (memory.derived) continue;
-      for (const text of [whole, ...parts]) this.indexExcerpts({ memoryId: memory.id, text });
     }
-    this.passages.sort((a, b) => a.text.length - b.text.length);
+    for (const list of [this.passages, this.partial]) {
+      list.sort((a, b) => b.text.length - a.text.length);
+    }
+    for (const passage of this.partial) {
+      if (passage.text.length < CUT_OFF_CHARS) continue;
+      const head = passage.text.slice(0, CUT_OFF_CHARS);
+      const found = this.heads.get(head);
+      if (found) found.push(passage);
+      else this.heads.set(head, [passage]);
+    }
   }
 
   private indexExcerpts(passage: Passage): void {
-    for (let i = 0; i + EXCERPT_CHARS <= passage.text.length; i++) {
-      const start = passage.text.slice(i, i + EXCERPT_CHARS);
+    for (const start of excerptsOf(passage.text)) {
       const found = this.excerpts.get(start);
       if (!found) this.excerpts.set(start, [passage]);
       else if (found.at(-1) !== passage) found.push(passage);
@@ -233,13 +339,77 @@ class DeletedText {
   private excerptOf(body: string, action: string | null, captured: boolean): string | undefined {
     const short = action ? this.shortErrors.get(`${action}\n${body}`) : undefined;
     if (short) return short;
+    // A tool that prints only "2096" repeats the note that says so. A word
+    // without a digit, such as "done", is as likely the tool's own.
+    if (body.length < EXCERPT_CHARS) {
+      return captured && body.length >= DETAIL_CHARS && /\p{N}/u.test(body)
+        ? this.notes.find(note => findPassage(note.text, body) !== -1)?.memoryId
+        : undefined;
+    }
     // One word in a caller's metadata is as likely an id or a path that the
     // memory also mentions. In captured output it is what the tool printed.
     if (!captured && !body.includes(' ')) return undefined;
-    const source = this.excerpts
+    return this.excerpts
       .get(body.slice(0, EXCERPT_CHARS))
-      ?.find(passage => passage.text.includes(body));
-    return source && !this.statedElsewhere(body) ? source.memoryId : undefined;
+      ?.find(passage => passage.text.includes(body))?.memoryId;
+  }
+
+  /** Where a truncated field breaks off partway through a passage. */
+  private cutOff(text: string): { at: number; memoryId: string } | undefined {
+    let first: { at: number; memoryId: string } | undefined;
+    for (const [head, passages] of this.heads) {
+      for (
+        let at = text.indexOf(head);
+        at !== -1 && (!first || at < first.at);
+        at = text.indexOf(head, at + 1)
+      ) {
+        const end = text.slice(at);
+        // Any text can end in the word a memory starts with.
+        const short =
+          !/[\p{N} ]/u.test(end.trimEnd()) || joins(text.charAt(at - 1), head.charAt(0));
+        if (end.length < EXCERPT_CHARS && short) continue;
+        const passage = passages.find(({ text: whole }) => whole.startsWith(end));
+        if (passage) first = { at, memoryId: passage.memoryId };
+      }
+    }
+    return first;
+  }
+
+  /**
+   * The parts of a field between its gaps that are to be kept. When a memory
+   * inside this one was deleted first, the log is left with what came before
+   * and after it, and neither matches as a passage any more.
+   */
+  private keptAround(text: string, matched: Set<string>): Array<[number, number]> {
+    const kept: Array<[number, number]> = [];
+    const segments = text.split(GAP);
+    let start = 0;
+    for (const [index, segment] of segments.entries()) {
+      let from = 0;
+      let to = segment.length;
+      for (const { memoryId, text: passage } of this.partial) {
+        const left = segment.slice(from, to);
+        if (!tells(left)) break;
+        if (passage.includes(left)) {
+          to = from;
+          matched.add(memoryId);
+          break;
+        }
+        const after = index > 0 ? continuation(left, passage) : 0;
+        if (tells(left.slice(0, after))) {
+          from += after;
+          matched.add(memoryId);
+        }
+        const before = index < segments.length - 1 ? lead(segment.slice(from, to), passage) : 0;
+        if (tells(segment.slice(to - before, to))) {
+          to -= before;
+          matched.add(memoryId);
+        }
+      }
+      kept.push([start + from, start + to]);
+      start += segment.length + GAP.length;
+    }
+    return kept;
   }
 
   /**
@@ -248,129 +418,215 @@ class DeletedText {
    */
   remove(value: string, action: string | null, captured: boolean, matched: Set<string>): string {
     const { body, suffix } = plainText(value);
-    const excerptOf = this.excerptOf(body, action, captured);
+    let left = body;
+    let folded = fold(body);
+    const excerptOf = this.excerptOf(folded, action, captured);
     if (excerptOf) {
       matched.add(excerptOf);
       return REMOVED_TEXT;
     }
 
-    let left = body;
-    for (const passage of this.passages) {
-      if (passage.text.length > left.length) break;
-      if (findPassage(left, passage.text) === -1 || this.statedElsewhere(passage.text)) continue;
-      matched.add(passage.memoryId);
-      left = removePassage(left, passage.text);
-    }
-    // A truncated field can end partway through the passage.
-    if (suffix) {
-      const end = left.slice(-EXCERPT_CHARS);
-      for (const passage of this.excerpts.get(end) ?? []) {
-        const quoted = passage.text.slice(0, passage.text.indexOf(end) + EXCERPT_CHARS);
-        if (!left.endsWith(quoted) || this.statedElsewhere(quoted)) continue;
-        matched.add(passage.memoryId);
-        left = left.slice(0, -quoted.length) + REMOVED_TEXT;
-        break;
+    const cut = (from: number, to: number, memoryId: string): void => {
+      left = left.slice(0, from) + GAP + left.slice(to);
+      folded = folded.slice(0, from) + GAP + folded.slice(to);
+      matched.add(memoryId);
+    };
+    for (const { memoryId, text } of this.passages) {
+      if (text.length > folded.length) continue;
+      for (let at = findPassage(folded, text); at !== -1; at = findPassage(folded, text, at + 1)) {
+        cut(at, at + text.length, memoryId);
       }
     }
-    return left === body ? value : left + suffix;
+    const end = suffix ? this.cutOff(folded) : undefined;
+    if (end) cut(end.at, folded.length, end.memoryId);
+    if (folded.includes(GAP)) {
+      left = this.keptAround(folded, matched)
+        .map(([from, to]) => left.slice(from, to))
+        .join(GAP);
+    }
+    if (left === body) return value;
+    left = left.replace(/\uE000(?:[^\p{L}\p{N}\uE000]*\uE000)+/gu, GAP);
+    return hasWords(left) ? left.replaceAll(GAP, REMOVED_TEXT) + suffix : REMOVED_TEXT;
+  }
+
+  /**
+   * Returns the path, or REMOVED_TEXT when it holds a whole memory. Only its
+   * whole text counts: a memory that mentions a path does not own it. Code
+   * that reads a directory takes one that is not absolute as no project.
+   */
+  removeFromPath(path: string, matched: Set<string>): string {
+    if (!this.directories.has(path)) {
+      const body = comparable(path);
+      const holds = this.wholes.find(({ text }) => body.includes(text));
+      this.directories.set(path, holds?.memoryId);
+    }
+    const memoryId = this.directories.get(path);
+    if (memoryId === undefined) return path;
+    matched.add(memoryId);
+    return REMOVED_TEXT;
   }
 }
 
-function removeFromJson(
-  node: unknown,
-  remove: (value: string, captured: boolean) => string,
-  captured = false,
-): unknown {
-  if (typeof node === 'string') return remove(node, captured);
+interface TextRemover {
+  text(value: string, captured: boolean): string;
+  path(value: string): string;
+}
+
+function removeFromJson(node: unknown, remove: TextRemover, captured = false): unknown {
+  if (typeof node === 'string') return remove.text(node, captured);
   if (Array.isArray(node)) return node.map(item => removeFromJson(item, remove, captured));
   if (node && typeof node === 'object') {
     return Object.fromEntries(
-      Object.entries(node).map(([key, item]) => [
-        key,
-        !captured && IDENTIFIER_KEYS.has(key)
-          ? item
-          : removeFromJson(item, remove, captured || RETAINED_TEXT_KEYS.includes(key)),
-      ]),
+      Object.entries(node).map(([key, item]) => {
+        if (!captured && IDENTIFIER_KEYS.has(key)) return [key, item];
+        if (!captured && PATH_KEYS.has(key) && typeof item === 'string') {
+          return [key, remove.path(item)];
+        }
+        return [key, removeFromJson(item, remove, captured || RETAINED_TEXT_KEYS.includes(key))];
+      }),
     );
   }
   return node;
 }
 
+interface EventTextColumns {
+  error_summary: string | null;
+  metadata: string | null;
+  cwd: string | null;
+  file_fingerprints: string | null;
+}
+
+interface EventTextRow extends EventTextColumns {
+  id: string;
+  receipt_id: string | null;
+  action_key: string | null;
+}
+
+const EVENT_COLUMNS = 'id, receipt_id, action_key, error_summary, metadata, cwd, file_fingerprints';
+
 /**
- * Clears the text of deleted memories from memory_events in one pass and
- * returns how many events changed for each memory. Call it before the memory
- * rows are deleted. Each page commits on its own unless the caller already
- * holds a transaction, so a long pass does not keep Guard hooks waiting.
+ * Finds the events that hold text of deleted memories, and clears them.
  *
- * errorsOnly limits the pass to error summaries, the one field Guard and the
+ * Reading the whole log takes over a second in a large store, and every Guard
+ * hook needs the writer lock. So find() is meant to run before the lock is
+ * taken. Called again under it, it reads only what was logged since. clear()
+ * reads each event anew, so nothing written in between is lost.
+ *
+ * errorsOnly limits both to error summaries, the one field Guard and the
  * session packets show again. That is enough for a memory that is hidden but
- * still stored; a purge also clears the metadata nothing shows but an export
- * would carry.
- *
- * statedElsewhere tells which passages a memory that is staying also states.
- * Those are left, except in the event a deleted memory was learned from.
+ * still stored; a purge also clears what nothing shows but an export would
+ * carry.
  */
-export function clearEventText(
-  db: Database,
-  memories: DeletedMemory[],
-  {
-    errorsOnly = false,
-    statedElsewhere = () => false,
-  }: { errorsOnly?: boolean; statedElsewhere?: (text: string) => boolean } = {},
-): Map<string, number> {
-  const cleared = new Map<string, number>();
-  if (memories.length === 0) return cleared;
-  const deleted = new DeletedText(db, memories, statedElsewhere);
-  const page = db.prepare(`
-    SELECT rowid AS position, receipt_id, action_key, error_summary, metadata FROM memory_events
-    WHERE rowid > ? AND (error_summary IS NOT NULL ${errorsOnly ? '' : 'OR metadata IS NOT NULL'})
-    ORDER BY rowid LIMIT ${EVENT_PAGE}
-  `);
-  const update = db.prepare(
-    'UPDATE memory_events SET error_summary = ?, metadata = ? WHERE rowid = ?',
-  );
+export class EventTextSearch {
+  /** Ids of the events that are still to be cleared, oldest first. */
+  found: string[] = [];
+  /** How many events were changed for each memory. */
+  readonly cleared = new Map<string, number>();
+  private readonly deleted: DeletedText;
+  private last = { position: 0, id: '' };
 
-  const clearPage = db.transaction((after: number): number | undefined => {
-    const rows = page.all(after) as EventTextRow[];
-    for (const row of rows) {
-      const matched = new Set<string>();
-      const remove = (value: string, captured: boolean) =>
-        deleted.remove(value, row.action_key, captured, matched);
-      const parsed = safeJsonParse<unknown>(row.metadata, null);
-      const metadata =
-        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : {};
-
-      const source = deleted.sourceOf(row, metadata);
-      let error = row.error_summary;
-      if (error) {
-        const left = remove(error, true);
-        error = source || left === REMOVED_TEXT ? null : left;
-        if (source) matched.add(source);
-      }
-
-      let kept = row.metadata;
-      if (!errorsOnly && row.metadata) {
-        if (source && RETAINED_TEXT_KEYS.some(key => key in metadata)) {
-          for (const key of RETAINED_TEXT_KEYS) delete metadata[key];
-          matched.add(source);
-        }
-        if (parsed === null) kept = remove(row.metadata, true);
-        else {
-          const left = removeFromJson(parsed, remove);
-          if (matched.size > 0) kept = JSON.stringify(left);
-        }
-      }
-
-      if (matched.size === 0) continue;
-      update.run(error, kept, row.position);
-      for (const id of matched) cleared.set(id, (cleared.get(id) ?? 0) + 1);
-    }
-    return rows.length < EVENT_PAGE ? undefined : rows.at(-1)!.position;
-  });
-  for (let after: number | undefined = 0; after !== undefined;) {
-    after = clearPage.immediate(after);
+  constructor(
+    private readonly db: Database,
+    private readonly memories: DeletedMemory[],
+    private readonly errorsOnly = false,
+  ) {
+    this.deleted = new DeletedText(db, memories);
   }
-  return cleared;
+
+  covers(memory: DeletedMemory): boolean {
+    return this.memories.some(({ id, content }) => id === memory.id && content === memory.content);
+  }
+
+  find(): void {
+    if (this.memories.length === 0) return;
+    const { position, id } = this.last;
+    const seen = this.db.prepare('SELECT id FROM memory_events WHERE rowid = ?').get(position);
+    // Row numbers change when the file is compacted. Then nothing counts as read.
+    if (id && (seen as { id: string } | undefined)?.id !== id) {
+      this.last = { position: 0, id: '' };
+      this.found = [];
+    }
+    const page = this.db.prepare(`
+      SELECT rowid AS position, ${EVENT_COLUMNS} FROM memory_events
+      WHERE rowid > ? ${this.errorsOnly ? 'AND error_summary IS NOT NULL' : ''}
+      ORDER BY rowid LIMIT ${EVENT_PAGE}
+    `);
+    for (let rows; !rows || rows.length === EVENT_PAGE;) {
+      rows = page.all(this.last.position) as Array<EventTextRow & { position: number }>;
+      for (const row of rows) if (this.without(row)) this.found.push(row.id);
+      const end = rows.at(-1);
+      if (end) this.last = { position: end.position, id: end.id };
+    }
+  }
+
+  /** Clears up to `limit` of the events found. Call it in a transaction. */
+  clear(limit = this.found.length): void {
+    const read = this.db.prepare(`SELECT ${EVENT_COLUMNS} FROM memory_events WHERE id = ?`);
+    const update = this.db.prepare(
+      `UPDATE memory_events SET error_summary = ?, metadata = ?, cwd = ?, file_fingerprints = ?
+       WHERE id = ?`,
+    );
+    for (const id of this.found.slice(0, limit)) {
+      const row = read.get(id) as EventTextRow | undefined;
+      const left = row && this.without(row);
+      if (!left) continue;
+      const { error_summary, metadata, cwd, file_fingerprints } = left.columns;
+      update.run(error_summary, metadata, cwd, file_fingerprints, id);
+      for (const memoryId of left.matched) {
+        this.cleared.set(memoryId, (this.cleared.get(memoryId) ?? 0) + 1);
+      }
+    }
+    this.found = this.found.slice(limit);
+  }
+
+  /** An event's columns without the deleted text, or undefined if it has none. */
+  private without(
+    row: EventTextRow,
+  ): { columns: EventTextColumns; matched: Set<string> } | undefined {
+    const matched = new Set<string>();
+    const remove: TextRemover = {
+      text: (value, captured) => this.deleted.remove(value, row.action_key, captured, matched),
+      path: value => this.deleted.removeFromPath(value, matched),
+    };
+    const parsed = safeJsonParse<unknown>(row.metadata, null);
+    const metadata =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+
+    const source = this.deleted.sourceOf(row, metadata);
+    const columns: EventTextColumns = {
+      error_summary: row.error_summary,
+      metadata: row.metadata,
+      cwd: row.cwd,
+      file_fingerprints: row.file_fingerprints,
+    };
+    if (row.error_summary) {
+      const left = remove.text(row.error_summary, true);
+      columns.error_summary = source || left === REMOVED_TEXT ? null : left;
+      if (source) matched.add(source);
+    }
+    if (this.errorsOnly) return matched.size > 0 ? { columns, matched } : undefined;
+
+    if (row.cwd) columns.cwd = remove.path(row.cwd);
+    const files = safeJsonParse<unknown>(row.file_fingerprints, null);
+    if (Array.isArray(files)) {
+      const left = (files as unknown[]).map(file =>
+        typeof file === 'string' ? remove.path(file) : file,
+      );
+      if (matched.size > 0) columns.file_fingerprints = JSON.stringify(left);
+    }
+    if (row.metadata) {
+      if (source && RETAINED_TEXT_KEYS.some(key => key in metadata)) {
+        for (const key of RETAINED_TEXT_KEYS) delete metadata[key];
+        matched.add(source);
+      }
+      if (parsed === null) columns.metadata = remove.text(row.metadata, true);
+      else {
+        const left = removeFromJson(parsed, remove);
+        if (matched.size > 0) columns.metadata = JSON.stringify(left);
+      }
+    }
+    return matched.size > 0 ? { columns, matched } : undefined;
+  }
 }
