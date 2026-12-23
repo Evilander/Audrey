@@ -462,5 +462,15 @@ describe('prompts and what they may change', () => {
       expect(live.map(row => row.id)).toEqual(again.capturedMemoryIds);
       expect(live[0].supersedes).toBe(first.capturedMemoryIds[0]);
     });
+
+    it('is not stored again while a copy Guard enforces sits next to an older one', async () => {
+      await submit(STATEMENT);
+      audrey.db.prepare("UPDATE episodes SET tags = '[]'").run();
+      const enforced = await submit(STATEMENT);
+      audrey.db.prepare('UPDATE episodes SET superseded_by = NULL').run();
+
+      expect((await submit(STATEMENT)).capturedMemoryIds).toEqual(enforced.capturedMemoryIds);
+      expect(episodes()).toHaveLength(2);
+    });
   });
 });

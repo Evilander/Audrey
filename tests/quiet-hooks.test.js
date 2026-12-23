@@ -395,6 +395,24 @@ describe('memory packets in relevant mode', () => {
       expect(embed).not.toHaveBeenCalled();
     });
 
+    it('leave out a rule that is private, replaced or not from the user', async () => {
+      const typed = async text => (await prompt(`From now on, ${text}`)).capturedMemoryIds[0];
+      const set = (id, column, value) =>
+        audrey.db.prepare(`UPDATE episodes SET "${column}" = ? WHERE id = ?`).run(value, id);
+      const kept = await typed('never edit the generated files.');
+      set(await typed('never mention the merger.'), 'private', 1);
+      set(await typed('always squash before merging.'), 'superseded_by', kept);
+      const claimed = await typed('always push straight to main.');
+      const { context } = audrey.db
+        .prepare('SELECT context FROM episodes WHERE id = ?')
+        .get(claimed);
+      set(claimed, 'context', context.replace('user-verified', 'agent-claimed'));
+
+      const packet = packetOf(await hook('SessionStart'));
+      expect(packet).toContain('never edit the generated files');
+      expect(packet).not.toMatch(/merger|squash|straight to main/);
+    });
+
     it('say nothing when the user has stated nothing', async () => {
       await note('Invoices are archived in the cold storage bucket');
       expect((await hook('SessionStart')).output).toEqual({});
