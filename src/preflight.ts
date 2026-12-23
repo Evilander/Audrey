@@ -191,6 +191,19 @@ interface ControlRule {
 }
 
 /**
+ * Whether a must-follow rule may deny an action or hold it for the user's
+ * approval. Off unless asked for: matching a rule to an action reads a shell
+ * command as text, which stops a mistake and not a command worded to get past
+ * it. With it off, a rule that applies is reported as a warning and stops
+ * nothing.
+ */
+export function ruleEnforcementEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ['on', '1', 'true', 'yes'].includes(
+    (env['AUDREY_RULE_ENFORCEMENT'] ?? '').trim().toLowerCase(),
+  );
+}
+
+/**
  * Turns the rules in force into warnings for the ones this action breaks. A
  * rule about something else says nothing here, however trusted it is.
  */
@@ -201,6 +214,7 @@ function applyControlRules(
 ): { warnings: PreflightWarning[]; unenforceable: UnenforceableRule[] } {
   const warnings: PreflightWarning[] = [];
   const unenforceable: UnenforceableRule[] = [];
+  const enforce = ruleEnforcementEnabled();
   for (const rule of rules) {
     const compiled = compileRule(rule.content);
     if (compiled.constraints.length === 0) {
@@ -215,12 +229,13 @@ function applyControlRules(
     if (verdict.outcome === 'unrelated' || verdict.outcome === 'met') continue;
     warnings.push({
       type: 'must_follow',
-      severity: verdict.outcome !== 'reminds' && rule.trust === 'verified' ? 'high' : 'medium',
+      severity:
+        enforce && verdict.outcome !== 'reminds' && rule.trust === 'verified' ? 'high' : 'medium',
       message: shorten(rule.content),
       reason: `This must-follow rule applies to the action. ${trustNote(rule.trust)}`,
       evidence_id: rule.id,
       recommended_action: verdict.advice ?? 'Apply this must-follow rule before acting.',
-      ...(verdict.outcome === 'asks' ? { needs_approval: true } : {}),
+      ...(enforce && verdict.outcome === 'asks' ? { needs_approval: true } : {}),
     });
   }
   return { warnings, unenforceable };
