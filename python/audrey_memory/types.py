@@ -113,6 +113,7 @@ class RecallResult(AudreyModel):
     content: str
     type: str | None = None
     confidence: float | None = None
+    relevance: float | None = None
     score: float | None = None
     source: str | None = None
     createdAt: str | None = None
