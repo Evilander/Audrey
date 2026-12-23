@@ -1131,14 +1131,41 @@ function dockerProfile(args: string[]): VerbProfile {
   return { readOnly: DOCKER_READ_ONLY.has(sub), signature: `docker ${sub}` };
 }
 
+// kubectl's global options choose the cluster and the credentials: another
+// `--kubeconfig` or `--context` can name an exec plugin that kubectl runs to
+// log in, and `--server`, `--token` and `--as` act elsewhere or as somebody
+// else. `-s` is `--server` and `-k` builds a kustomization, which can fetch
+// remote bases. None of them, nor the options that write a dump or a profile
+// to a file, is listed. A `--raw` path can reach any endpoint behind the API
+// server.
+const KUBECTL_OPTIONS: OptionList = {
+  short: /^-[AfhpRw]*(?:[cLlno].*)?$/,
+  long: wordSet(`
+    --all-containers --all-namespaces --allow-missing-template-keys --api-group --api-version
+    --chunk-size --client --container --containers --field-selector --filename --flatten --follow
+    --for --help --ignore-not-found --label-columns --limit-bytes --list --max-log-requests --merge
+    --minify --namespace --namespaced --no-headers --output --prefix --previous --recursive
+    --selector --show-events --show-kind --show-labels --show-managed-fields --since --since-time
+    --sort-by --subresource --sum --tail --template --timestamps --types --verbs --watch
+    --watch-only
+  `),
+};
+
 function kubectlProfile(args: string[]): VerbProfile {
   const sub = args[0];
   if (!sub) return { readOnly: false, signature: 'kubectl' };
+  // `-f` takes a URL as well as a file.
+  const allowed = allowsOptions(args, KUBECTL_OPTIONS) && !args.some(arg => arg.includes('://'));
   if (sub === 'config') {
-    return { readOnly: KUBECTL_CONFIG_READ_ONLY.has(args[1] ?? ''), signature: 'kubectl config' };
+    return {
+      readOnly: allowed && KUBECTL_CONFIG_READ_ONLY.has(args[1] ?? ''),
+      signature: 'kubectl config',
+    };
   }
-  if (sub === 'auth') return { readOnly: args[1] === 'can-i', signature: 'kubectl auth' };
-  return { readOnly: KUBECTL_READ_ONLY.has(sub), signature: `kubectl ${sub}` };
+  if (sub === 'auth') {
+    return { readOnly: allowed && args[1] === 'can-i', signature: 'kubectl auth' };
+  }
+  return { readOnly: allowed && KUBECTL_READ_ONLY.has(sub), signature: `kubectl ${sub}` };
 }
 
 function ghProfile(args: string[]): VerbProfile {
