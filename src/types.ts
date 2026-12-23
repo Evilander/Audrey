@@ -627,6 +627,11 @@ export interface ForgetResult {
    */
   cascadedEpisodes?: number;
   /**
+   * Consolidated memories that a forget hid as well, because an episode they
+   * were built from was forgotten. The first 20.
+   */
+  retired?: string[];
+  /**
    * Sources of a consolidated memory that were left, because none holds it or a
    * whole sentence of it. They may say the same in other words. The first 20.
    */

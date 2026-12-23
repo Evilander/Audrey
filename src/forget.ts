@@ -111,7 +111,8 @@ function purgeRows(db: Database, table: MemoryTable, ids: string[]): void {
  * Hides rows and takes them out of the search indexes, together with what
  * could still show some of their text. The paths they name are printed when a
  * later check finds one gone. A verdict about a hidden memory explains it, and
- * settling the contradiction again would bring the losing side back.
+ * settling the contradiction again would bring the losing side back. A causal
+ * link explains how one memory led to another.
  */
 function hideRows(db: Database, table: MemoryTable, ids: string[]): void {
   if (ids.length === 0) return;
@@ -123,6 +124,10 @@ function hideRows(db: Database, table: MemoryTable, ids: string[]): void {
   db.prepare(
     `UPDATE contradictions SET resolution = NULL
      WHERE claim_a_id IN ${LISTED_IDS} OR claim_b_id IN ${LISTED_IDS}`,
+  ).run(list, list);
+  db.prepare(
+    `UPDATE causal_links SET mechanism = NULL
+     WHERE cause_id IN ${LISTED_IDS} OR effect_id IN ${LISTED_IDS}`,
   ).run(list, list);
 }
 
@@ -335,15 +340,13 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     }
   }
   const episodes = table === 'episodes' ? going : going.slice(1);
-  const texts = going.map(memory => memory.text.memory);
-  if (purge) {
-    const ids = episodes.map(episode => episode.id);
-    texts.push(
-      ...DERIVED_TABLES.flatMap(derived => derivedRows(db, derived, ids))
-        .filter(derived => derived.id !== id)
-        .map(derived => ({ ...derived, wholeOnly: true })),
-    );
-  }
+  const ids = episodes.map(episode => episode.id);
+  const texts = [
+    ...going.map(memory => memory.text.memory),
+    ...DERIVED_TABLES.flatMap(derived => derivedRows(db, derived, ids))
+      .filter(derived => derived.id !== id)
+      .map(derived => ({ ...derived, wholeOnly: true })),
+  ];
   const search = new EventTextSearch(db, texts, !purge);
   return { table, row, episodes, keptSources, similarSources, search };
 }
@@ -415,12 +418,11 @@ function purgeEpisodes(
 }
 
 /**
- * Forgetting an episode keeps the row but must stop its text being shown. A
- * derived row that may repeat any of it, or that has no other live evidence,
- * is that text under another id, so it is hidden the same way. A principle in
- * its own words stays. Whether other episodes say the same does not count:
- * they can go later without this row being looked at again. Hiding too much
- * costs little, because the evidence that is left is consolidated anew.
+ * Forgetting an episode keeps the row but must stop its text being shown. Any
+ * derived row it is evidence of may say the same, and no comparison finds every
+ * way to put it: "PIN 209" can come back as "the gate opens with 209". So every
+ * one is hidden, as a purge deletes them, and the evidence that is left is
+ * consolidated anew.
  */
 function hideEpisodes(
   db: Database,
@@ -435,24 +437,21 @@ function hideEpisodes(
       eventsCleared: search.cleared.get(id),
     });
   }
-  const texts = new Map(episodes.map(episode => [episode.id, episode.text]));
-  hideRows(db, 'episodes', [...texts.keys()]);
+  const forgotten = new Set(episodes.map(episode => episode.id));
+  hideRows(db, 'episodes', [...forgotten]);
   taken.episodes += episodes.length;
   const live = db.prepare('SELECT 1 FROM episodes WHERE id = ? AND superseded_by IS NULL');
   const survivors = new Set<string>();
   for (const table of DERIVED_TABLES) {
     const retired: string[] = [];
-    for (const row of derivedRows(db, table, [...texts.keys()])) {
+    for (const row of derivedRows(db, table, [...forgotten])) {
       if (row.hidden || row.id === named) continue;
-      const text = new MemoryText(row);
       const evidence = evidenceIds(row);
-      const others = evidence.filter(id => live.get(id));
-      const forgotten = evidence.filter(id => texts.has(id));
-      const repeated = forgotten.find(id => texts.get(id)!.resembles(text));
-      if (others.length > 0 && !repeated) continue;
-      recordDeletion(db, table, row.id, 'forget', { causeId: repeated ?? forgotten[0] });
+      for (const id of evidence) if (!forgotten.has(id) && live.get(id)) survivors.add(id);
+      recordDeletion(db, table, row.id, 'forget', {
+        causeId: evidence.find(id => forgotten.has(id)),
+      });
       retired.push(row.id);
-      for (const id of others) survivors.add(id);
     }
     hideRows(db, table, retired);
     taken[table] += retired.length;
@@ -572,6 +571,7 @@ function removeMemory(
     ...(purge && (table === 'episodes' || taken.derived.length > 0)
       ? { cascadedSemantics: taken.semantics, cascadedProcedures: taken.procedures }
       : {}),
+    ...(!purge && taken.derived.length > 0 ? { retired: taken.derived.slice(0, MAX_NAMED) } : {}),
     ...(episodesToo > 0 ? { cascadedEpisodes: episodesToo } : {}),
     ...(keptSources.length > 0 ? { keptSources: keptSources.slice(0, MAX_NAMED) } : {}),
     ...otherHolders(db, removal, [new MemoryText(row), ...texts], purge),

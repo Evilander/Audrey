@@ -584,18 +584,18 @@ describe('deleting a memory', () => {
       expect(waiting.map(episode => episode.id)).toEqual(ids.slice(1));
     });
 
-    it('keeps a principle in its own words until its last evidence is forgotten', async () => {
+    it('retires a principle in its own words, and leaves one with other evidence', async () => {
       const { ids, semantic } = await consolidate(
         [PRIVATE_NOTE, 'other note one', 'other note two'],
         'Check the ledger before replying to billing questions.',
       );
+      const unrelated = await audrey.encode({ content: 'desk note', source: 'told-by-user' });
       const state = () =>
         audrey.db.prepare('SELECT state FROM semantics WHERE id = ?').get(semantic.id).state;
 
-      audrey.forget(ids[0]);
-      audrey.forget(ids[1]);
+      audrey.forget(unrelated);
       expect(state()).toBe('active');
-      audrey.forget(ids[2]);
+      audrey.forget(ids[0]);
       expect(state()).toBe('superseded');
     });
   });

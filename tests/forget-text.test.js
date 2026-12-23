@@ -618,6 +618,48 @@ describe('text of a deleted memory', () => {
       expect(placesHolding(audrey.db)).not.toContain('contradictions');
     });
 
+    it('every consolidated memory built from it is hidden and named', async () => {
+      const { ids, derived } = await consolidate(
+        ['the pin is 209', 'the desk opens at nine', 'bring a badge'],
+        'The gate opens for Ada with 209.',
+      );
+      const event = recordEvent('sign: the gate opens for Ada with 209 (old)');
+
+      const result = audrey.forget(ids[0]);
+
+      expect(result.retired).toEqual([derived.id]);
+      expect(event().error_summary).toBe('sign: [REMOVED] (old)');
+      expect(stateOf(derived.id)).toBe('superseded');
+      expect(await audrey.recall('gate 209', { retrieval: 'keyword' })).toEqual([]);
+      // What the others say can still be learned again.
+      const waiting = audrey.db
+        .prepare('SELECT id FROM episodes WHERE superseded_by IS NULL AND consolidated = 0')
+        .all();
+      expect(waiting.map(row => row.id)).toEqual(ids.slice(1));
+    });
+
+    it('its causal links no longer explain it', async () => {
+      const id = await note(VAULT);
+      const [cause, effect] = [await note('one'), await note('two')];
+      const link = audrey.db.prepare(
+        `INSERT INTO causal_links (id, cause_id, effect_id, mechanism, created_at)
+         VALUES (?, ?, ?, ?, '2026-01-01')`,
+      );
+      link.run('from', id, effect, `because ${VAULT}`);
+      link.run('to', cause, id, `because ${VAULT}`);
+      link.run('other', cause, effect, 'because one comes first');
+
+      audrey.forget(id);
+
+      expect(audrey.db.prepare('SELECT id, mechanism FROM causal_links ORDER BY id').all()).toEqual(
+        [
+          { id: 'from', mechanism: null },
+          { id: 'other', mechanism: 'because one comes first' },
+          { id: 'to', mechanism: null },
+        ],
+      );
+    });
+
     it('a check of the paths that memories name does not print it', async () => {
       writeFileSync(join(PROJECT, 'marigold-7.txt'), 'x');
       const id = await note('The code is in ./marigold-7.txt', { context: { cwd: PROJECT } });
