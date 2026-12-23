@@ -23,10 +23,14 @@ const SCOPES: readonly HookScope[] = ['local', 'project', 'user'];
 // an earlier CLI run, not a host at work in the project.
 const FORMER_CLI_AGENTS: ReadonlySet<string> = new Set(['guard', 'observe-tool', 'reflect']);
 
+const CONTROL_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
 // Events carry no index on their directory. Reading the newest ones in pages
 // finds a project in use at once and keeps a large store off the slow path.
 const EVENT_PAGE_SIZE = 10_000;
 const EVENT_PAGES = 10;
+
+type AgentLookup = (host: HookHost, scope: HookScope, projectDir: string) => string | undefined;
 
 export interface CliAgent {
   agent: string;
@@ -39,7 +43,22 @@ export interface CliAgentOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
   /** Agent named in a host's MCP registration, used when it has no hooks. */
-  registeredAgent?: (host: HookHost, scope: HookScope) => string | undefined;
+  registeredAgent?: AgentLookup;
+}
+
+/** The agent each host uses for a directory, from the most specific scope that names one. */
+function agentPerHost(cwd: string, lookup: AgentLookup): string[] {
+  const directories = [...new Set([cwd, checkoutRoot(cwd)])];
+  return HOSTS.flatMap(host => {
+    for (const scope of SCOPES) {
+      if (host === 'codex' && scope === 'local') continue;
+      for (const projectDir of scope === 'user' ? [cwd] : directories) {
+        const agent = lookup(host, scope, projectDir);
+        if (agent) return [agent];
+      }
+    }
+    return [];
+  });
 }
 
 function asRecord(value: unknown): JsonRecord {
@@ -95,40 +114,17 @@ function readHookAgent(host: HookHost, path: string): string | undefined {
   }
 }
 
-function installedAgents(options: Required<Pick<CliAgentOptions, 'cwd' | 'env'>>): string[] {
-  const directories = [...new Set([options.cwd, checkoutRoot(options.cwd)])];
-  return HOSTS.flatMap(host => {
-    for (const scope of SCOPES) {
-      if (host === 'codex' && scope === 'local') continue;
-      for (const projectDir of scope === 'user' ? [options.cwd] : directories) {
-        const agent = readHookAgent(
-          host,
-          defaultHostHookPath({ host, scope, projectDir, env: options.env }),
-        );
-        if (agent) return [agent];
-      }
-    }
-    return [];
-  });
-}
-
-function registeredAgents(registeredAgent: CliAgentOptions['registeredAgent']): string[] {
-  return HOSTS.flatMap(host => {
-    for (const scope of SCOPES) {
-      const agent = registeredAgent?.(host, scope);
-      if (agent) return [agent];
-    }
-    return [];
-  });
-}
-
-/** Agents with memory or activity in the project containing cwd, most recent first. */
+/**
+ * Agents with memory or activity in the project containing cwd, most recent
+ * first. An HTTP client picks its own name, so one that would break up or
+ * recolour the line it is printed on is not taken for an agent.
+ */
 export function agentsSeenInProject(dataDir: string, cwd: string): string[] {
   const path = join(dataDir, 'audrey.db');
   if (!existsSync(path)) return [];
   const latest = new Map<string, string>();
   const note = (agent: string, at: string): void => {
-    if (FORMER_CLI_AGENTS.has(agent)) return;
+    if (FORMER_CLI_AGENTS.has(agent) || CONTROL_CHARACTER.test(agent)) return;
     if (at > (latest.get(agent) ?? '')) latest.set(agent, at);
   };
   const db = new Database(path, { readonly: true });
@@ -178,8 +174,11 @@ export function resolveCliAgent(options: CliAgentOptions): CliAgent {
   const explicit = env['AUDREY_AGENT'];
   if (explicit) return { agent: explicit, others: [] };
 
-  const hooked = installedAgents({ cwd, env });
-  const installed = [...new Set([...hooked, ...registeredAgents(options.registeredAgent)])];
+  const hooked = agentPerHost(cwd, (host, scope, projectDir) =>
+    readHookAgent(host, defaultHostHookPath({ host, scope, projectDir, env })),
+  );
+  const registered = options.registeredAgent ? agentPerHost(cwd, options.registeredAgent) : [];
+  const installed = [...new Set([...hooked, ...registered])];
   if (installed.length === 1) return { agent: installed[0]!, others: [] };
   const seen = agentsSeenInProject(dataDir, cwd).filter(
     agent => installed.length === 0 || installed.includes(agent),
@@ -200,7 +199,7 @@ export function codexRegistrationAgent(source: string): string {
     `^\\s*\\[mcp_servers\\.["']?${SERVER_NAME}["']?(?:\\.env)?\\]([\\s\\S]*?)(?=^\\s*\\[|(?![\\s\\S]))`,
     'gm',
   );
-  for (const [, body] of source.matchAll(table)) {
+  for (const [, body] of source.replace(/^[ \t]*#.*$/gm, '').matchAll(table)) {
     const agent = body?.match(/\bAUDREY_AGENT["']?\s*=\s*["']([^"']+)["']/)?.[1];
     if (agent) return agent;
   }

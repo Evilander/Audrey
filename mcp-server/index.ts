@@ -1004,21 +1004,29 @@ function isTransientNpxRuntime(entrypoint = MCP_ENTRYPOINT): boolean {
   return /[\\/]npm-cache[\\/]_npx[\\/]|[\\/]_npx[\\/]/i.test(entrypoint);
 }
 
-function mcpConfigPath(host: 'claude-code' | 'codex', scope: HookScope): string {
+function mcpConfigPath(
+  host: 'claude-code' | 'codex',
+  scope: HookScope,
+  projectDir = process.cwd(),
+): string {
   if (host === 'codex') {
     const codexHome =
       scope === 'project'
-        ? join(process.cwd(), '.codex')
+        ? join(projectDir, '.codex')
         : process.env['CODEX_HOME'] || join(homedir(), '.codex');
     return join(codexHome, 'config.toml');
   }
-  if (scope === 'project') return join(process.cwd(), '.mcp.json');
+  if (scope === 'project') return join(projectDir, '.mcp.json');
   return join(process.env['CLAUDE_CONFIG_DIR'] || homedir(), '.claude.json');
 }
 
 /** The agent a registered Audrey MCP server runs as, or undefined when there is none. */
-function mcpRegistrationAgent(host: 'claude-code' | 'codex', scope: HookScope): string | undefined {
-  const configPath = mcpConfigPath(host, scope);
+function mcpRegistrationAgent(
+  host: 'claude-code' | 'codex',
+  scope: HookScope,
+  projectDir = process.cwd(),
+): string | undefined {
+  const configPath = mcpConfigPath(host, scope, projectDir);
   if (!existsSync(configPath)) return undefined;
   const source = readFileSync(configPath, 'utf8');
   if (host === 'codex') {
@@ -1039,10 +1047,10 @@ function mcpRegistrationAgent(host: 'claude-code' | 'codex', scope: HookScope): 
         ? claudeRegistrationAgent(servers?.[SERVER_NAME])
         : undefined;
     if (scope !== 'local') return agentIn(config.mcpServers);
-    const cwd = canonicalHostPath(process.cwd());
+    const directory = canonicalHostPath(projectDir);
     for (const [projectPath, project] of Object.entries(config.projects ?? {})) {
       const agent =
-        canonicalHostPath(projectPath) === cwd ? agentIn(project.mcpServers) : undefined;
+        canonicalHostPath(projectPath) === directory ? agentIn(project.mcpServers) : undefined;
       if (agent) return agent;
     }
     return undefined;
@@ -1063,9 +1071,9 @@ function cliAgent(dataDir: string, cwd = process.cwd()): CliAgent {
   return resolveCliAgent({
     dataDir,
     cwd,
-    registeredAgent: (host, scope) => {
+    registeredAgent: (host, scope, projectDir) => {
       try {
-        return mcpRegistrationAgent(host, scope);
+        return mcpRegistrationAgent(host, scope, projectDir);
       } catch {
         // The host cannot read this file either, so it registers no server.
         return undefined;
@@ -1074,12 +1082,23 @@ function cliAgent(dataDir: string, cwd = process.cwd()): CliAgent {
   });
 }
 
+/**
+ * Stored text for a terminal: one line that cannot move the cursor, start a
+ * line of its own or open a tag. Ampersands stay as they are, unlike in a
+ * packet, because saved commands are full of && and it forms no tag.
+ */
+function terminalText(value: string, maxChars = 800): string {
+  const line = value.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
+  const shown = line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+  return shown.replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+}
+
 function agentLines({ agent, others }: CliAgent, prefix = ''): string[] {
   return [
-    `${prefix}Agent: ${agent}`,
+    `${prefix}Agent: ${terminalText(agent)}`,
     ...others.map(
       other =>
-        `${prefix}${other} also has memory for this project; set AUDREY_AGENT=${other} to use it.`,
+        `${prefix}${terminalText(other)} also has memory for this project; set AUDREY_AGENT to that name to use it.`,
     ),
   ];
 }
