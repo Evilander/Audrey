@@ -81,6 +81,19 @@ export function controlTrustFor(input: {
   return isBeforeLegacyCutoff(input.createdAt) ? 'legacy' : 'untrusted';
 }
 
+/**
+ * Whether a recalled memory is one of Autopilot's own failure records rather
+ * than something a person or agent chose to remember. Shared by recall, the
+ * capsule and preflight so all of them agree on what gets the tool-matched,
+ * medium-severity path.
+ */
+export function isAutopilotFailureEpisode(
+  source: string | null | undefined,
+  tags: readonly string[],
+): boolean {
+  return source === 'tool-result' && tags.some(tag => tag.toLowerCase() === 'tool-failure');
+}
+
 export function stripReservedTrustKeys<T extends Record<string, string>>(
   context: T | undefined,
 ): T | undefined {

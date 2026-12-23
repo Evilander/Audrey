@@ -1,8 +1,9 @@
 import Database from './sqlite.js';
-import type { EmbeddingProvider, LLMProvider, SemanticRow } from './types.js';
+import type { EmbeddingProvider, EpisodeRow, LLMProvider, SemanticRow } from './types.js';
 import { generateId } from './ulid.js';
 import { requireAgent, safeJsonParse } from './utils.js';
 import { buildContradictionDetectionPrompt } from './prompts.js';
+import { isToolFailureRow } from './consolidate.js';
 
 const REINFORCEMENT_THRESHOLD = 0.85;
 const CONTRADICTION_THRESHOLD = 0.6;
@@ -55,10 +56,10 @@ export async function validateMemory(
     );
 
   const readEpisode = db.prepare(
-    'SELECT agent, "private", superseded_by FROM episodes WHERE id = ?',
+    'SELECT agent, "private", superseded_by, source, tags FROM episodes WHERE id = ?',
   );
   const episodeRow = readEpisode.get(episode.id) as
-    (AgentRow & { private: number; superseded_by: string | null }) | undefined;
+    (AgentRow & Pick<EpisodeRow, 'private' | 'superseded_by' | 'source' | 'tags'>) | undefined;
   const episodeAgent = requireAgent(episode.agent ?? episodeRow?.agent, 'default');
   if (
     (options.requireStoredEpisode && !episodeRow) ||
@@ -109,6 +110,10 @@ export async function validateMemory(
   }
 
   if (bestMatch && bestSimilarity >= threshold) {
+    // Command output that repeats a stated fact is not evidence for it.
+    if (!bestMatch.derived_from && episodeRow && isToolFailureRow(episodeRow)) {
+      return { action: 'none' };
+    }
     const matchId = bestMatch.id;
     const reinforce = db.transaction(() => {
       // Re-read evidence inside the transaction to avoid lost updates under concurrency.

@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import Database from '../dist/src/sqlite.js';
 import { Audrey, createDatabase, closeDatabase, buildPreflight } from '../dist/src/index.js';
 import { insertEvent, recentFailures } from '../dist/src/events.js';
+import { backfillFTS } from '../dist/src/fts.js';
+import { keywordHitsByType } from '../dist/src/hybrid-recall.js';
 
 // perf.bench.js seeds ~20 episodes and never touches memory_events, so it
 // cannot see cost that only shows up at scale: recentFailures() turning
@@ -38,6 +40,9 @@ export const SCALE_PERF_BUDGETS = Object.freeze({
   coldReopenSteadyP95Ms: 300,
   coldReopenCatchUpMs: 800,
   mergeLookupP95Ms: 50,
+  // Runs on every guarded tool call. Measured at 40 to 55ms when it also
+  // searched the words most rows share (SHARED_WORDS here), 8ms without them.
+  keywordLookupP95Ms: 35,
 });
 
 function roundMs(value) {
@@ -102,6 +107,9 @@ const CONTENT_TEMPLATES = [
   'Hybrid recall favored BM25 over vector similarity for an exact identifier.',
 ];
 
+// Command words that end up in most memories of a coding agent.
+const SHARED_WORDS = 'npm run build command file src path branch main test exit code';
+
 const TOOL_NAMES = [
   'Bash',
   'Edit',
@@ -134,7 +142,9 @@ function isoAt(baseMs, offsetMs) {
 async function seedMemoryRecords(db, embeddingProvider) {
   const pool = [];
   for (let i = 0; i < CONTENT_POOL_SIZE; i += 1) {
-    pool.push(`${CONTENT_TEMPLATES[i % CONTENT_TEMPLATES.length]} Scale sample ${i}.`);
+    pool.push(
+      `${CONTENT_TEMPLATES[i % CONTENT_TEMPLATES.length]} Scale sample ${i}: ${SHARED_WORDS}.`,
+    );
   }
   const vectors = await embeddingProvider.embedBatch(pool);
   const buffers = vectors.map(vector => embeddingProvider.vectorToBuffer(vector));
@@ -217,6 +227,7 @@ async function seedMemoryRecords(db, embeddingProvider) {
     }
   });
   seedTx();
+  backfillFTS(db);
 }
 
 function seedMemoryEvents(db) {
@@ -320,6 +331,22 @@ export async function runScaleBenchmark({
         includeCapsule: false,
       });
       preflightTimes.push(performance.now() - startedAt);
+    }
+
+    const keywordTimes = [];
+    let lastHits = new Map();
+    for (let i = 0; i < runs; i += 1) {
+      const startedAt = performance.now();
+      lastHits = keywordHitsByType(
+        audrey.db,
+        `${SHARED_WORDS} --workspace sample 17 webhook retry`,
+        ['episodic', 'semantic', 'procedural'],
+        36,
+      );
+      keywordTimes.push(performance.now() - startedAt);
+    }
+    if (!lastHits.get('episodic')?.length) {
+      throw new Error('the keyword lookup found nothing; the seed is not filling the index');
     }
 
     // Consolidation's merge lookup, against the seeded semantics table.
@@ -443,6 +470,7 @@ export async function runScaleBenchmark({
       cold_reopen_steady_ms: stats(steadyReopenTimes),
       cold_reopen_catch_up_ms: coldReopenCatchUpMs,
       merge_lookup_ms: stats(mergeLookupTimes),
+      keyword_lookup_ms: stats(keywordTimes),
     };
 
     assertBudget('recentFailures p95', result.recent_failures_ms.p95, budgets.recentFailuresP95Ms);
@@ -459,13 +487,15 @@ export async function runScaleBenchmark({
       budgets.coldReopenCatchUpMs,
     );
     assertBudget('merge lookup p95', result.merge_lookup_ms.p95, budgets.mergeLookupP95Ms);
+    assertBudget('keyword lookup p95', result.keyword_lookup_ms.p95, budgets.keywordLookupP95Ms);
 
     out(
       `Audrey scale gate passed: recentFailures p95=${result.recent_failures_ms.p95}ms, ` +
         `capsule p95=${result.capsule_ms.p95}ms, preflight p95=${result.preflight_ms.p95}ms, ` +
         `cold reopen steady p95=${result.cold_reopen_steady_ms.p95}ms, ` +
         `cold reopen catch-up=${result.cold_reopen_catch_up_ms}ms, ` +
-        `merge lookup p95=${result.merge_lookup_ms.p95}ms`,
+        `merge lookup p95=${result.merge_lookup_ms.p95}ms, ` +
+        `keyword lookup p95=${result.keyword_lookup_ms.p95}ms`,
     );
     return result;
   } finally {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
@@ -62,6 +62,7 @@ describe('read-only shell commands and Guard', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await audrey.closeAsync();
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true });
   });
@@ -189,6 +190,7 @@ describe('read-only shell commands and Guard', () => {
   });
 
   it('explains a Guard caution with the matched signal, not only its id', async () => {
+    vi.stubEnv('AUDREY_GUARD_CAUTIONS', 'on');
     await runAutopilotHook(audrey, bashPre('explain-1', 'npm run deploy'), { host: 'claude-code' });
     await runAutopilotHook(audrey, bashFailure('explain-1', 'npm run deploy', 'STRIPE_KEY unset'), {
       host: 'claude-code',

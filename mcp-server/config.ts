@@ -55,6 +55,17 @@ export function resolveDataDir(env: Record<string, string | undefined> = process
 }
 
 /**
+ * The project an MCP server was started for. Claude Code names it in the
+ * server's environment; Codex starts the server in the session directory.
+ */
+export function resolveServerProjectDir(
+  env: Record<string, string | undefined> = process.env,
+  cwd = process.cwd(),
+): string {
+  return resolve(cwd, env['CLAUDE_PROJECT_DIR'] || cwd);
+}
+
+/**
  * Resolves which embedding provider to use.
  * Priority: explicit config -> local.
  * Cloud providers are never auto-selected from ambient API keys; choose them

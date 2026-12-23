@@ -601,11 +601,15 @@ describe('Audrey Guard controller', () => {
 
     const other = await audrey.beforeAction(otherAction, options);
     expect(other.decision).not.toBe('block');
-    audrey.afterAction({ receiptId: other.receipt_id, outcome: 'succeeded' });
-
     const repeated = await audrey.beforeAction(failedAction, options);
     expect(repeated.decision).toBe('block');
     expect(repeated.summary).toMatch(/this exact .* action failed before/i);
+
+    // The other command's success is not a recovery of this one.
+    audrey.afterAction({ receiptId: other.receipt_id, outcome: 'succeeded' });
+    const later = await audrey.beforeAction(failedAction, options);
+    expect(later.summary).toMatch(/this exact .* action failed before/i);
+    expect(later.summary).not.toMatch(/has succeeded since/i);
   });
 
   it('rolls back the outcome and feedback together when validation fails', async () => {

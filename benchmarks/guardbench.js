@@ -8,6 +8,10 @@ import { pathToFileURL } from 'node:url';
 import { Audrey, MemoryController } from '../dist/src/index.js';
 import { publicPath } from './public-paths.mjs';
 
+// Three scenarios expect a must-follow rule to deny an action. Rules deny only
+// when this setting is on, so the benchmark measures Guard with it on.
+process.env.AUDREY_RULE_ENFORCEMENT ??= 'on';
+
 const OUTPUT_DIR = resolve('benchmarks/output');
 const TMP_ROOT = resolve('benchmarks/.tmp-guardbench');
 const SECRET = 'sk-guardbench-secret-0000000000000000000000000000';

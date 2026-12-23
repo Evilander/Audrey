@@ -11,7 +11,7 @@ import {
   constants,
 } from 'node:fs';
 import { checkoutRoot } from './project.js';
-import { createFTSTables, backfillFTS } from './fts.js';
+import { createFTSTables, backfillFTS, hasFTSTables } from './fts.js';
 import { requireAgent } from './utils.js';
 
 const SCHEMA = `
@@ -655,7 +655,7 @@ function addColumnIfMissing(db: Database, table: string, column: string, definit
   }
 }
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 
 const MIGRATIONS: { version: number; up(db: Database): void }[] = [
   {
@@ -930,6 +930,57 @@ const MIGRATIONS: { version: number; up(db: Database): void }[] = [
       }
     },
   },
+  {
+    version: 18,
+    up(db) {
+      // Provenance taint, the same shape as the private flag above: a row
+      // whose evidence is nothing but recorded tool failures says so. Evidence
+      // that no longer exists cannot vouch for a row, so it is ignored.
+      addColumnIfMissing(db, 'semantics', 'derived_from', 'TEXT');
+      addColumnIfMissing(db, 'procedures', 'derived_from', 'TEXT');
+      for (const table of ['semantics', 'procedures']) {
+        db.exec(`
+          UPDATE ${table}
+          SET derived_from = 'tool-failure'
+          WHERE derived_from IS NULL
+            AND json_valid(evidence_episode_ids)
+            AND (
+              SELECT COUNT(*) > 0
+                AND COUNT(*) = COUNT(*) FILTER (
+                  WHERE e.source = 'tool-result' AND e.tags LIKE '%"tool-failure"%'
+                )
+              FROM json_each(${table}.evidence_episode_ids) je
+              JOIN episodes e ON e.id = je.value
+            );
+        `);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_deletions (
+          id TEXT PRIMARY KEY,
+          memory_id TEXT NOT NULL,
+          memory_type TEXT NOT NULL CHECK(memory_type IN ('episodic','semantic','procedural')),
+          agent TEXT NOT NULL DEFAULT 'default',
+          kind TEXT NOT NULL CHECK(kind IN ('forget','purge')),
+          cause_id TEXT,
+          events_cleared INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_deletions_memory ON memory_deletions(memory_id);
+        CREATE INDEX IF NOT EXISTS idx_memory_deletions_deleted ON memory_deletions(deleted_at);
+      `);
+
+      // By default FTS5 records a delete as a marker and leaves the deleted
+      // terms in the index until a later merge happens to drop them.
+      if (!hasFTSTables(db)) {
+        createFTSTables(db);
+        backfillFTS(db);
+      }
+      for (const table of ['fts_episodes', 'fts_semantics', 'fts_procedures']) {
+        db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('secure-delete', 1)`);
+      }
+    },
+  },
 ];
 
 function runMigrations(db: Database): void {
@@ -949,6 +1000,89 @@ function runMigrations(db: Database): void {
       migration.up(db);
       setSchemaVersion.run(String(migration.version));
     })();
+  }
+}
+
+const PLANNER_STATISTICS_KEY = 'planner_statistics_at';
+const PLANNER_STATISTICS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// Every plan is fast on a table this small, and statistics that call it tiny
+// would favour full scans for the rest of a day in which it may grow.
+const PLANNER_STATISTICS_MIN_EVENTS = 1000;
+
+function plannerStatisticsFresh(db: Database, now: Date): boolean {
+  const age = now.getTime() - Date.parse(readConfigText(db, PLANNER_STATISTICS_KEY));
+  return age >= 0 && age < PLANNER_STATISTICS_MAX_AGE_MS;
+}
+
+// The index the failure window should use, and the two the planner prefers to
+// it without statistics: by outcome when every agent's events are read, and by
+// agent when one agent's are, which is how hooks run by default.
+const PLANNER_STATISTICS_INDEXES = [
+  'idx_memory_events_created',
+  'idx_memory_events_outcome',
+  'idx_memory_events_hook_lookup',
+];
+
+/**
+ * Refreshes the statistics SQLite plans memory_events queries with, at most
+ * once a day per store. Without them it cannot tell that the seven-day failure
+ * window is a small part of the log, so every Guard check reads most of it
+ * through an index on something else.
+ *
+ * Every open pays one config lookup. The first open of the day also scans the
+ * three indexes that choice is between. The rest of the log is far larger, and
+ * analysing it too gives a plan no faster. Sampling instead (PRAGMA optimize,
+ * analysis_limit) leaves the slow plan in place.
+ *
+ * Returns whether the statistics were refreshed.
+ */
+export function refreshPlannerStatistics(db: Database, now: Date = new Date()): boolean {
+  if (plannerStatisticsFresh(db, now)) return false;
+  return db
+    .transaction(() => {
+      // Another process may have refreshed them while this one waited.
+      if (plannerStatisticsFresh(db, now)) return false;
+      writeConfigText(db, PLANNER_STATISTICS_KEY, now.toISOString());
+      const enough = db
+        .prepare('SELECT 1 FROM memory_events LIMIT 1 OFFSET ?')
+        .get(PLANNER_STATISTICS_MIN_EVENTS - 1);
+      if (!enough) return false;
+      for (const index of PLANNER_STATISTICS_INDEXES) db.exec(`ANALYZE ${index}`);
+      return true;
+    })
+    .immediate();
+}
+
+const LOG_TRUNCATION_KEY = 'wal_truncate_requested_at';
+const LOG_TRUNCATION_WAIT_MS = 200;
+
+/**
+ * Asks for the write-ahead log to be emptied. Call it in the transaction that
+ * purges text: the log still holds the pages as they were, and the request has
+ * to outlive a process that stops before truncateRequestedLog() runs.
+ */
+export function requestLogTruncation(db: Database): void {
+  writeConfigText(db, LOG_TRUNCATION_KEY, new Date().toISOString());
+}
+
+/**
+ * Empties the write-ahead log if a purge asked for that. SQLite cannot do it
+ * while another connection is reading from the log, and holds the writer lock
+ * while it waits, which every Guard hook needs. So the wait is short, and a
+ * log still in use keeps its request for the next open or purge.
+ */
+export function truncateRequestedLog(db: Database): void {
+  if (!readConfigText(db, LOG_TRUNCATION_KEY)) return;
+  const wait = Number(db.pragma('busy_timeout', { simple: true }));
+  let busy: unknown;
+  db.pragma(`busy_timeout = ${LOG_TRUNCATION_WAIT_MS}`);
+  try {
+    busy = db.pragma('wal_checkpoint(TRUNCATE)', { simple: true });
+  } finally {
+    db.pragma(`busy_timeout = ${wait}`);
+  }
+  if (Number(busy) === 0) {
+    db.prepare('DELETE FROM audrey_config WHERE key = ?').run(LOG_TRUNCATION_KEY);
   }
 }
 
@@ -1013,6 +1147,10 @@ export function createDatabase(
       db.pragma('cache_size = -65536');
       db.pragma('mmap_size = 268435456');
       db.pragma('temp_store = MEMORY');
+      // Zeroes text as rows move or go away, on pages already being written.
+      // Without it a page split leaves a stale copy that a later purge of the
+      // row cannot find. Purges also clear freed pages: see src/forget.ts.
+      db.pragma('secure_delete = FAST');
     }
     sqliteVec.load(db);
     const initialize = db.transaction(() => {
@@ -1058,6 +1196,13 @@ export function createDatabase(
       }
     });
     retryBusy(() => initialize.immediate());
+    for (const maintain of [truncateRequestedLog, refreshPlannerStatistics]) {
+      try {
+        maintain(db);
+      } catch {
+        // Neither is worth failing an open for. A busy store gets it next time.
+      }
+    }
     return { db, migrated };
   } catch (error) {
     db.close();

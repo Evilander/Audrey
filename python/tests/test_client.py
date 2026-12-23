@@ -174,9 +174,11 @@ class AudreyAsyncClientUnitTests(unittest.IsolatedAsyncioTestCase):
                             "content": "Stripe returns HTTP 429 above 100 req/s",
                             "type": "episodic",
                             "confidence": 0.92,
+                            "relevance": 0.81,
                             "score": 0.88,
                             "source": "direct-observation",
-                        }
+                        },
+                        {"id": "mem_2", "content": "From a server without relevance"},
                     ],
                     "partial_failure": True,
                     "errors": [{"type": "fts", "stage": "recall.fts_lookup", "message": "missing FTS table"}],
@@ -192,8 +194,10 @@ class AudreyAsyncClientUnitTests(unittest.IsolatedAsyncioTestCase):
         response = await client.recall_response("stripe rate limits", limit=2)
 
         self.assertTrue(response.partialFailure)
-        self.assertEqual(len(response.results), 1)
+        self.assertEqual(len(response.results), 2)
         self.assertEqual(response.results[0].id, "mem_1")
+        self.assertEqual(response.results[0].relevance, 0.81)
+        self.assertIsNone(response.results[1].relevance)
         self.assertEqual(response.errors[0].stage, "recall.fts_lookup")
 
 

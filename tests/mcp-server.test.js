@@ -614,7 +614,7 @@ describe('CLI surface', () => {
       content: 'Never publish the strict CLI release without signed approval.',
       source: 'direct-observation',
       tags: ['must-follow', 'release'],
-      context: { [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
+      context: { cwd: process.cwd(), [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
     });
     await store.closeAsync();
 
@@ -2251,7 +2251,7 @@ describe('MCP tool: memory_dream', () => {
   it('exists and calls audrey.dream with translated options', async () => {
     const registeredTools = new Map();
     const server = {
-      tool(name, schema, handler) {
+      tool(name, _description, schema, handler) {
         registeredTools.set(name, { schema, handler });
       },
     };
@@ -2672,7 +2672,7 @@ describe('MCP tool: memory_status', () => {
     expect(status.procedures).toBe(0);
     expect(status.vec_procedures).toBe(0);
     expect(status.dimensions).toBe(8);
-    expect(status.schema_version).toBe(17);
+    expect(status.schema_version).toBe(18);
     expect(status.healthy).toBe(true);
     expect(status.pending_consolidation_count).toBeGreaterThanOrEqual(0);
     expect(status.embedding_warm).toBe(false);

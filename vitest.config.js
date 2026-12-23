@@ -17,6 +17,7 @@ export default defineConfig({
     // heavy `pretest` -> `test:artifacts` chain. See the file header for the
     // two steps it intentionally skips.
     globalSetup: ['./tests/setup/ensure-release-artifacts.js'],
+    setupFiles: ['./tests/setup/rule-enforcement.js'],
     include: ['tests/**/*.test.js'],
     exclude: [
       '**/node_modules/**',

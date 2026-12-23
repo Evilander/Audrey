@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { Audrey } from '../dist/src/index.js';
-import { fuseResults, ftsIdsByType } from '../dist/src/hybrid-recall.js';
+import { fuseResults, keywordHitsByType } from '../dist/src/hybrid-recall.js';
 import { existsSync, rmSync, mkdirSync } from 'node:fs';
 
 const TEST_DIR = './test-hybrid-recall-data';
 
-describe('hybrid-recall — RRF fusion', () => {
+describe('hybrid-recall — keyword and vector fusion', () => {
   let audrey;
 
   beforeEach(() => {
@@ -46,7 +46,7 @@ describe('hybrid-recall — RRF fusion', () => {
     ];
     const out = fuseResults(audrey.db, {
       vectorResults,
-      ftsIds: new Map(),
+      keywordHits: new Map(),
       mode: 'vector',
     });
     expect(out).toBe(vectorResults);
@@ -67,45 +67,42 @@ describe('hybrid-recall — RRF fusion', () => {
       source: 'direct-observation',
     });
 
-    const vectorFirst = await audrey.recall('HTTP 429', { retrieval: 'vector', limit: 5 });
-    const hybridFirst = await audrey.recall('HTTP 429', { retrieval: 'hybrid', limit: 5 });
+    const vector = await audrey.recall('HTTP 429', { retrieval: 'vector', limit: 5 });
+    const hybrid = await audrey.recall('HTTP 429', { retrieval: 'hybrid', limit: 5 });
+    const relevance = (results, text) => results.find(r => r.content.includes(text)).relevance;
 
-    // Both modes should surface the Stripe memory.
-    expect(hybridFirst.some(r => r.content.includes('429'))).toBe(true);
-    expect(vectorFirst.some(r => r.content.includes('429'))).toBe(true);
-
-    // The Stripe memory is the only one FTS matches on "HTTP 429" — combined
-    // with whatever rank it gets from vector similarity, agreement between
-    // both retrievers must put it in first place, not merely no worse than
-    // vector-only (three unrelated-content candidates and only one real
-    // match means this holds regardless of the mock embedding's vector rank).
-    const hybridRank = hybridFirst.findIndex(r => r.content.includes('429'));
-    expect(hybridRank).toBe(0);
+    // Only the Stripe memory holds the query's words, so only it may gain. The
+    // mock embedding's similarities are arbitrary, so this compares each memory
+    // with itself and not with the others.
+    expect(relevance(hybrid, '429')).toBeGreaterThan(relevance(vector, '429'));
+    for (const unrelated of ['build cache', 'coffee']) {
+      expect(relevance(hybrid, unrelated)).toBeCloseTo(relevance(vector, unrelated), 6);
+    }
   });
 
-  it('an FTS-only exact match outranks a higher-scoring vector-only hit', async () => {
+  it('a memory holding every query word outranks a merely similar one', async () => {
     const exactId = await audrey.encode({
       content: 'Zephyr order confirmation reference ZX-90210',
       source: 'direct-observation',
     });
 
-    // A synthetic vector-only candidate with a near-perfect similarity*confidence
-    // score — deliberately not present in FTS at all, and not backed by a real
-    // row, so this exercises fuseResults() directly rather than depending on
-    // the mock embedding provider producing any particular similarity ranking.
+    // A synthetic vector-only candidate, not backed by a real row, so this
+    // exercises fuseResults() directly rather than depending on the mock
+    // embedding provider producing any particular similarity ranking.
     const vectorOnly = {
       id: 'vector-only-adjacent',
       content: 'A semantically related but incorrect memory about order confirmations',
       type: 'episodic',
       confidence: 0.95,
-      score: 0.99,
+      relevance: 0.8,
+      score: 0.8,
       source: 'direct-observation',
       createdAt: new Date().toISOString(),
     };
 
     const fused = fuseResults(audrey.db, {
       vectorResults: [vectorOnly],
-      ftsIds: new Map([['episodic', [exactId]]]),
+      keywordHits: new Map([['episodic', [{ id: exactId, share: 1 }]]]),
       mode: 'hybrid',
     });
 
@@ -129,14 +126,14 @@ describe('hybrid-recall — RRF fusion', () => {
       )
       .run('proc-private-fts', 'confidential deploy procedure zz42', now);
 
-    const ftsIds = new Map([
-      ['semantic', ['sem-private-fts']],
-      ['procedural', ['proc-private-fts']],
+    const keywordHits = new Map([
+      ['semantic', [{ id: 'sem-private-fts', share: 1 }]],
+      ['procedural', [{ id: 'proc-private-fts', share: 1 }]],
     ]);
 
     const hidden = fuseResults(audrey.db, {
       vectorResults: [],
-      ftsIds,
+      keywordHits,
       mode: 'hybrid',
     });
     expect(hidden.some(r => r.id === 'sem-private-fts')).toBe(false);
@@ -144,7 +141,7 @@ describe('hybrid-recall — RRF fusion', () => {
 
     const shown = fuseResults(audrey.db, {
       vectorResults: [],
-      ftsIds,
+      keywordHits,
       mode: 'hybrid',
       includePrivate: true,
     });
@@ -287,7 +284,7 @@ describe('hybrid-recall — RRF fusion', () => {
     },
   );
 
-  it('ftsIdsByType returns ranked id lists per memory type', async () => {
+  it('keywordHitsByType returns ranked hits per memory type', async () => {
     const id1 = await audrey.encode({
       content: 'Redis SCAN safer than KEYS for iteration',
       source: 'told-by-user',
@@ -296,20 +293,21 @@ describe('hybrid-recall — RRF fusion', () => {
       content: 'Redis Pub/Sub for real-time channels',
       source: 'direct-observation',
     });
-    const ids = ftsIdsByType(audrey.db, 'Redis', ['episodic'], 20);
-    expect(ids.get('episodic')).toContain(id1);
-    expect(ids.get('episodic')).toContain(id2);
+    const hits = keywordHitsByType(audrey.db, 'Redis', ['episodic'], 20);
+    const ids = hits.get('episodic').map(hit => hit.id);
+    expect(ids).toContain(id1);
+    expect(ids).toContain(id2);
   });
 
-  it('ftsIdsByType sanitizes query — no explosion on FTS5 operators', () => {
-    expect(() => ftsIdsByType(audrey.db, 'AND OR NOT', ['episodic'], 10)).not.toThrow();
-    const out = ftsIdsByType(audrey.db, 'AND OR NOT', ['episodic'], 10);
+  it('keywordHitsByType sanitizes query — no explosion on FTS5 operators', () => {
+    expect(() => keywordHitsByType(audrey.db, 'AND OR NOT', ['episodic'], 10)).not.toThrow();
+    const out = keywordHitsByType(audrey.db, 'AND OR NOT', ['episodic'], 10);
     expect(out.get('episodic') ?? []).toEqual([]);
   });
 
-  it('ftsIdsByType sanitizes path punctuation', () => {
+  it('keywordHitsByType sanitizes path punctuation', () => {
     expect(() =>
-      ftsIdsByType(
+      keywordHitsByType(
         audrey.db,
         'cwd:B:\\projects\\claude\\audrey\\.tmp-vitest tool:Bash',
         ['episodic'],

@@ -10,6 +10,7 @@ import { redact, redactJson } from './redact.js';
 import { stripReservedTrustKeys } from './trust.js';
 import { restorePromotionLedger } from './events.js';
 import { embedRows } from './embedding.js';
+import { isToolFailureEvidence, TOOL_FAILURE_PROVENANCE } from './consolidate.js';
 
 const sourceSchema = z.enum([
   'direct-observation',
@@ -101,6 +102,7 @@ const exportedSemanticSchema = z.object({
   private: z.union([z.literal(0), z.literal(1)]).optional(),
   usage_count: countSchema.optional(),
   last_used_at: optionalTextSchema,
+  derived_from: optionalTextSchema,
 });
 
 const exportedProcedureSchema = z.object({
@@ -122,6 +124,7 @@ const exportedProcedureSchema = z.object({
   private: z.union([z.literal(0), z.literal(1)]).optional(),
   usage_count: countSchema.optional(),
   last_used_at: optionalTextSchema,
+  derived_from: optionalTextSchema,
 });
 
 const exportedCausalLinkSchema = z.object({
@@ -248,9 +251,21 @@ const exportedMemoryEventSchema = z.object({
   created_at: isoLikeStringSchema,
 });
 
+const memoryDeletionSchema = z.object({
+  id: idSchema,
+  memory_id: idSchema,
+  memory_type: z.enum(['episodic', 'semantic', 'procedural']),
+  agent: z.string().min(1).max(128),
+  kind: z.enum(['forget', 'purge']),
+  cause_id: optionalIdSchema,
+  events_cleared: countSchema,
+  deleted_at: isoLikeStringSchema,
+});
+
 export const importSnapshotSchema = z.object({
   formatVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   memoryAnchors: z.array(memoryAnchorSchema).optional(),
+  memoryDeletions: z.array(memoryDeletionSchema).optional(),
   version: z.string().min(1).max(64),
   exportedAt: isoLikeStringSchema.optional(),
   episodes: z.array(exportedEpisodeSchema),
@@ -438,12 +453,32 @@ export async function importMemories(
   const consolidationMetrics = snapshot.consolidationMetrics || [];
   const memoryEvents = snapshot.memoryEvents || [];
   const memoryAnchors = snapshot.memoryAnchors || [];
+  const memoryDeletions = snapshot.memoryDeletions || [];
 
   const privateEvidence = new Set(
     episodes.filter(episode => episode.private === 1).map(episode => episode.id),
   );
   const isPrivateDerived = (row: { private?: number; evidence_episode_ids?: string[] }): number =>
     row.private === 1 || row.evidence_episode_ids?.some(id => privateEvidence.has(id)) ? 1 : 0;
+
+  // Read from the evidence as well as the field: snapshots from before the
+  // field existed do not carry it, and an edited one could leave it out.
+  const failureEvidence = new Map(
+    episodes.map(({ id, source, tags }) => [
+      id,
+      isToolFailureEvidence({ source, tags: tags ?? [] }),
+    ]),
+  );
+  const derivedFrom = (row: {
+    derived_from?: string | null;
+    evidence_episode_ids?: string[];
+  }): string | null => {
+    const known = (row.evidence_episode_ids ?? []).flatMap(id => failureEvidence.get(id) ?? []);
+    return row.derived_from === TOOL_FAILURE_PROVENANCE ||
+      (known.length > 0 && known.every(Boolean))
+      ? TOOL_FAILURE_PROVENANCE
+      : null;
+  };
 
   const episodeVectors = await embedRows(embeddingProvider, episodes, 'Import episodes');
   const semanticVectors = await embedRows(embeddingProvider, semantics, 'Import semantics');
@@ -464,8 +499,8 @@ export async function importMemories(
       evidence_count, supporting_count, contradicting_count, source_type_diversity,
       consolidation_checkpoint, embedding_model, embedding_version, consolidation_model,
       consolidation_prompt_hash, created_at, last_reinforced_at, retrieval_count, challenge_count,
-      interference_count, salience, "private", usage_count, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      interference_count, salience, "private", usage_count, last_used_at, derived_from)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertVecSemantic = db.prepare(
     'INSERT INTO vec_semantics(id, agent, embedding, state) VALUES (?, ?, ?, ?)',
@@ -474,8 +509,8 @@ export async function importMemories(
   const insertProcedure = db.prepare(`
     INSERT INTO procedures (id, content, agent, embedding, state, trigger_conditions, evidence_episode_ids,
       success_count, failure_count, embedding_model, embedding_version, created_at, last_reinforced_at,
-      retrieval_count, interference_count, salience, "private", usage_count, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      retrieval_count, interference_count, salience, "private", usage_count, last_used_at, derived_from)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertVecProcedure = db.prepare(
     'INSERT INTO vec_procedures(id, agent, embedding, state) VALUES (?, ?, ?, ?)',
@@ -600,6 +635,7 @@ export async function importMemories(
         isPrivateDerived(sem),
         sem.usage_count ?? 0,
         sem.last_used_at ?? null,
+        derivedFrom(sem),
       );
       if (sem.state !== 'superseded') {
         insertVecSemantic.run(sem.id, ownerAgent, embeddingBuffer, sem.state);
@@ -631,6 +667,7 @@ export async function importMemories(
         isPrivateDerived(proc),
         proc.usage_count ?? 0,
         proc.last_used_at ?? null,
+        derivedFrom(proc),
       );
       if (proc.state !== 'superseded') {
         insertVecProcedure.run(proc.id, ownerAgent, embeddingBuffer, proc.state);
@@ -670,6 +707,24 @@ export async function importMemories(
         anchor.last_verified_at ?? null,
         anchor.last_checked_at ?? null,
         anchor.broken_at ?? null,
+      );
+    }
+
+    // The log names memories that are gone, so nothing here can be checked
+    // against a row. A record this store already holds wins over the snapshot.
+    const insertDeletion = db.prepare(`INSERT OR IGNORE INTO memory_deletions
+      (id, memory_id, memory_type, agent, kind, cause_id, events_cleared, deleted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const deletion of memoryDeletions) {
+      insertDeletion.run(
+        deletion.id,
+        deletion.memory_id,
+        deletion.memory_type,
+        deletion.agent,
+        deletion.kind,
+        deletion.cause_id ?? null,
+        deletion.events_cleared,
+        deletion.deleted_at,
       );
     }
 

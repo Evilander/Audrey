@@ -46,6 +46,7 @@ describe('Audrey Autopilot', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await audrey.closeAsync();
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true, force: true });
   });
@@ -61,8 +62,7 @@ describe('Audrey Autopilot', () => {
       extractExplicitMemories('Please remember that staging runs in us-east-2.')[0].content,
     ).toBe('staging runs in us-east-2.');
     const durableIntent = extractExplicitMemories('From now on, run npm test before release.')[0];
-    expect(durableIntent.tags).toContain('durable-intent');
-    expect(durableIntent.tags).not.toContain('must-follow');
+    expect(durableIntent.tags).toEqual(expect.arrayContaining(['durable-intent', 'must-follow']));
     expect(durableIntent.scope).toBe('project');
     expect(extractExplicitMemories('I prefer concise pull request descriptions.')[0].scope).toBe(
       'global',
@@ -196,6 +196,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('injects each memory once per session and reinjects after compaction', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     await audrey.encode({
       content: 'Deploys must run migrations first',
       source: 'told-by-user',
@@ -239,6 +240,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('SessionStart delivers a full packet, seeds the tracker, and resets on resume', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     await audrey.encode({
       content: 'Deploys must run migrations first',
       source: 'told-by-user',
@@ -271,6 +273,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('injects prompt-aware context and persists explicit memories without storing a raw prompt event', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     const hookPayload = payload('UserPromptSubmit', {
       prompt: 'Remember that staging deploys run in us-east-2.',
     });
@@ -288,7 +291,8 @@ describe('Audrey Autopilot', () => {
     expect(promptEvent.metadata).not.toContain('staging deploys run');
   });
 
-  it('bounds large prompt retrieval while retaining a correlation hash', async () => {
+  it('bounds large prompt retrieval and searches with the prompt alone', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     const capsule = vi.spyOn(audrey, 'capsule');
     const tail = 'PROMPT_TAIL_MUST_NOT_REACH_RETRIEVAL';
     await runAutopilotHook(
@@ -301,8 +305,10 @@ describe('Audrey Autopilot', () => {
 
     const query = capsule.mock.calls[0][0];
     expect(query.length).toBeLessThanOrEqual(1200);
-    expect(query).toContain('prompt_sha256=');
+    expect(query).toMatch(/^Review this request: x+…$/);
     expect(query).not.toContain(tail);
+    // The event record is what identifies the prompt.
+    expect(audrey.listEvents({ eventType: 'UserPromptSubmit' })[0].input_hash).toHaveLength(64);
   });
 
   it('deduplicates live explicit memories but recaptures a forgotten preference', async () => {
@@ -408,7 +414,7 @@ describe('Audrey Autopilot', () => {
     mkdirSync(join(PROJECT_A, 'src'), { recursive: true });
     writeFileSync(target, 'export const enabled = false;');
     const policyId = await audrey.encode({
-      content: 'Never modify uniquely-named-auth-gate.ts without a signed approval receipt.',
+      content: 'Never modify uniquely-named-auth-gate.ts by hand.',
       source: 'direct-observation',
       tags: ['must-follow', 'security'],
       context: { cwd: PROJECT_A, [TRUST_CONTEXT_KEY]: USER_VERIFIED_TRUST },
@@ -447,6 +453,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('keeps project evidence inside its worktree while carrying explicit global preferences', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     await runAutopilotHook(
       audrey,
       payload('UserPromptSubmit', {
@@ -518,6 +525,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('correlates Guard receipts with tool outcomes and blocks an exact repeated failure', async () => {
+    vi.stubEnv('AUDREY_GUARD_CAUTIONS', 'on');
     const initialReceiptCount = audrey.countEvents({ eventType: 'PreToolUse' });
     const pre = payload('PreToolUse', {
       turn_id: 'correlation-retry-turn',
@@ -605,6 +613,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('allows one explicitly requested retry with a warning, then consumes the acknowledgement', async () => {
+    vi.stubEnv('AUDREY_GUARD_CAUTIONS', 'on');
     const failedCommand = {
       tool_name: 'Bash',
       tool_input: { command: 'npm test' },
@@ -891,6 +900,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('excludes already-injected memory versions from the next capsule() call before truncation', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     const memoryId = await audrey.encode({
       content: 'Deploys must run migrations first',
       source: 'told-by-user',
@@ -912,6 +922,7 @@ describe('Audrey Autopilot', () => {
   });
 
   it('requires the explicit global-preference tag to bypass project isolation', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     await audrey.encode({
       content: 'This repo prefers tabs over spaces.',
       source: 'direct-observation',

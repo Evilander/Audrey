@@ -67,6 +67,12 @@ pointers, parsing choices and expected values; their declaration order does
 not matter. Normal prior-failure acknowledgement and unrelated Guard warnings
 still apply.
 
+An active failure blocks a repeat only while nothing recorded in the project
+could have changed the result. A recorded change, such as a file edit or a
+command that is not recognised as read-only, allows the retry, the same as for
+any other failure. The change does not count as recovery: that still takes a
+success that passes the contract.
+
 For REST, send `success_checks` (or `successChecks`) to `POST /v1/guard/before`.
 For MCP, pass `success_checks` to `memory_guard_before`. Both accept the same
 check objects, including the `parseJson` field. Supply the actual output through

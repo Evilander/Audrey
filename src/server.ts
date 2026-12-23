@@ -11,6 +11,8 @@ export interface ServerOptions {
   config: AudreyConfig;
   apiKey?: string;
   sharedScopeEnabled?: boolean;
+  /** Project that owns memories whose request names no cwd. Defaults to the server cwd. */
+  projectDir?: string;
   /** Total grace period for active requests and queued post-encode work. */
   shutdownTimeoutMs?: number;
 }
@@ -26,6 +28,7 @@ export async function startServer(options: ServerOptions) {
     config,
     apiKey,
     sharedScopeEnabled,
+    projectDir,
     shutdownTimeoutMs = 10_000,
   } = options;
   if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) {
@@ -53,7 +56,7 @@ export async function startServer(options: ServerOptions) {
     if (typeof audrey.embeddingProvider.ready === 'function') {
       await audrey.embeddingProvider.ready();
     }
-    const app = createApp(audrey, { apiKey, sharedScopeEnabled });
+    const app = createApp(audrey, { apiKey, sharedScopeEnabled, projectDir });
     const listener = createAdaptorServer({ fetch: app.fetch });
     server = listener;
     let shuttingDown = false;

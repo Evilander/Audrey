@@ -687,13 +687,16 @@ describe('grounding and session changes', () => {
         symlinkSync(outside, join(cwd, '.claude'), 'junction');
       }
       process.chdir(cwd);
-      await expect(a.promote({ yes: true, projectDir: cwd })).rejects.toThrow(/symlink|outside/);
+      await expect(a.promote({ yes: true, allProjects: true, projectDir: cwd })).rejects.toThrow(
+        /symlink|outside/,
+      );
       expect(readFileSync(victim, 'utf8')).toBe('keep this');
       expect(existsSync(join(outside, 'rules'))).toBe(false);
     });
   }
 
   it('reinjects changed standing and then suppresses the unchanged version', async () => {
+    vi.stubEnv('AUDREY_PACKET_MODE', 'always');
     const a = store(),
       cwd = project('delta'),
       content = 'Release checks require a successful build.';

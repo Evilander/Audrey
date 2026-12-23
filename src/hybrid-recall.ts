@@ -1,24 +1,17 @@
 /**
- * Hybrid retrieval: vector KNN + FTS5 BM25, fused into one score per document.
+ * Hybrid retrieval: vector KNN + FTS5 BM25, combined into one relevance per
+ * document.
  *
- * The two retrievers produce genuinely different kinds of signal. Vector
- * search already yields a continuous, confidence-aware score in [0, 1]
- * (similarity * confidence) — that's `baseScore`, used as-is. FTS5's bm25
- * rank has no comparable continuous scale, so it's converted to a
- * reciprocal-rank term and normalized against its own best-possible value
- * (rank 1): normalizedFtsRank = (k + 1) / (k + rank), which is 1.0 for the
- * top FTS hit and shrinks toward 0 for lower ranks. With both signals now on
- * the same [0, 1] scale, VECTOR_WEIGHT and FTS_WEIGHT set an honest tradeoff
- * instead of one term being numerically invisible next to the other:
- *     score(d) = baseScore(d) * VECTOR_WEIGHT + normalizedFtsRank(d) * FTS_WEIGHT
- * A document only vector finds maxes out at VECTOR_WEIGHT; a document only
- * FTS finds at rank 1 reaches FTS_WEIGHT. Since FTS_WEIGHT > VECTOR_WEIGHT,
- * an exact keyword/identifier match beats a merely-similar vector hit even
- * at the vector hit's best possible score — and a document both retrievers
- * surface combines both terms, so it outranks either one alone.
+ * Both signals are read on the same 0 to 1 scale. Vector search gives the
+ * cosine similarity. Keyword search gives the share of the query's words a
+ * memory holds, weighted by how rare each word is (see planKeywordSearch in
+ * fts.ts). They combine as
+ *     relevance = similarity + share - similarity * share
+ * so either signal can make a memory relevant, agreement counts for more than
+ * either alone, and a signal that isn't available leaves the other unchanged.
  *
- * Vector and keyword candidates share the same confidence and provenance
- * scoring; only their relevance signals differ.
+ * Confidence takes no part in this. How far a memory can be trusted says
+ * nothing about whether it answers the query.
  */
 
 import Database from './sqlite.js';
@@ -31,60 +24,100 @@ import type {
   RetrievalMode,
 } from './types.js';
 import {
+  keywordTerms,
+  planKeywordSearch,
   searchFTSEpisodes,
   searchFTSSemantics,
   searchFTSProcedures,
-  sanitizeFTSQuery,
+  type FTSMatch,
+  type FTSTable,
 } from './fts.js';
 import {
+  compareResults,
   scoreEpisodicRow,
   scoreSemanticRow,
   scoreProceduralRow,
+  withRelevance,
   type RecallScoringOptions,
 } from './recall-scoring.js';
 
-const RRF_K = 60;
-const VECTOR_WEIGHT = 0.3;
-const FTS_WEIGHT = 0.7;
+export interface KeywordHit {
+  id: string;
+  /** Share of the query's rarity-weighted words this memory holds, 0 to 1. */
+  share: number;
+}
 
-export function ftsIdsByType(
+export function keywordHitsByType(
   db: Database,
   query: string,
   types: MemoryType[],
   limit: number,
   agentFilter: string | undefined = undefined,
   includeDormant: boolean = false,
-): Map<MemoryType, string[]> {
-  const sanitized = sanitizeFTSQuery(query);
-  const out = new Map<MemoryType, string[]>();
-  if (!sanitized) return out;
-  if (types.includes('episodic')) {
-    const hits = searchFTSEpisodes(db, sanitized, limit, agentFilter ?? null);
+): Map<MemoryType, KeywordHit[]> {
+  const terms = keywordTerms(query);
+  const out = new Map<MemoryType, KeywordHit[]>();
+  if (terms.length === 0) return out;
+  const agent = agentFilter ?? null;
+  const add = (type: MemoryType, table: FTSTable, search: (match: string) => FTSMatch[]): void => {
+    const plan = planKeywordSearch(db, table, terms);
+    if (!plan) return;
+    // bm25() is negative, with the best match lowest.
     out.set(
-      'episodic',
-      hits.map(h => h.id),
+      type,
+      search(plan.match).map(({ id, rank }) => ({ id, share: Math.min(1, -rank / plan.fullRank) })),
     );
+  };
+  if (types.includes('episodic')) {
+    add('episodic', 'fts_episodes', match => searchFTSEpisodes(db, match, limit, agent));
   }
   if (types.includes('semantic')) {
-    const hits = searchFTSSemantics(db, sanitized, limit, agentFilter ?? null, includeDormant);
-    out.set(
-      'semantic',
-      hits.map(h => h.id),
+    add('semantic', 'fts_semantics', match =>
+      searchFTSSemantics(db, match, limit, agent, includeDormant),
     );
   }
   if (types.includes('procedural')) {
-    const hits = searchFTSProcedures(db, sanitized, limit, agentFilter ?? null, includeDormant);
-    out.set(
-      'procedural',
-      hits.map(h => h.id),
+    add('procedural', 'fts_procedures', match =>
+      searchFTSProcedures(db, match, limit, agent, includeDormant),
     );
   }
   return out;
 }
 
+const VECTOR_TABLES: Record<MemoryType, string> = {
+  episodic: 'vec_episodes',
+  semantic: 'vec_semantics',
+  procedural: 'vec_procedures',
+};
+
+// KNN returns only the nearest rows. A keyword hit outside them still has a
+// distance to the query, and without it the two could not be compared.
+function similarityTo(
+  db: Database,
+  type: MemoryType,
+  queryBuffer: Buffer | undefined,
+): (id: string) => number {
+  if (!queryBuffer) return () => 0;
+  let statement: ReturnType<Database['prepare']> | undefined;
+  return id => {
+    try {
+      statement ??= db.prepare(
+        `SELECT 1.0 - vec_distance_cosine(embedding, ?) AS similarity FROM ${VECTOR_TABLES[type]} WHERE id = ?`,
+      );
+      const row = statement.get(queryBuffer, id) as { similarity: number } | undefined;
+      return row?.similarity ?? 0;
+    } catch {
+      // The vector pass has already reported an unreadable table. The keyword
+      // match still stands without it.
+      return 0;
+    }
+  };
+}
+
 function loadFtsOnlyEpisode(
   db: Database,
   id: string,
+  similarity: number,
   includePrivate: boolean,
   filters: FuseFilters | undefined,
   agentFilter?: string,
@@ -103,12 +136,13 @@ function loadFtsOnlyEpisode(
   if (row.superseded_by) return null;
   if (!includePrivate && row.private) return null;
   if (filters && !passesFilters(row, filters)) return null;
-  return scoreEpisodicRow(row, 0, scoring);
+  return scoreEpisodicRow(row, similarity, scoring);
 }
 
 function loadFtsOnlySemantic(
   db: Database,
   id: string,
+  similarity: number,
   includePrivate: boolean,
   includeDormant: boolean,
   filters: FuseFilters | undefined,
@@ -131,12 +165,13 @@ function loadFtsOnlySemantic(
     : ['active', 'context_dependent'];
   if (!allowed.includes(row.state)) return null;
   if (filters && !passesDateFilters(row.created_at, filters)) return null;
-  return scoreSemanticRow(row, 0, scoring);
+  return scoreSemanticRow(row, similarity, scoring);
 }
 
 function loadFtsOnlyProcedural(
   db: Database,
   id: string,
+  similarity: number,
   includePrivate: boolean,
   includeDormant: boolean,
   filters: FuseFilters | undefined,
@@ -159,7 +194,7 @@ function loadFtsOnlyProcedural(
     : ['active', 'context_dependent'];
   if (!allowed.includes(row.state)) return null;
   if (filters && !passesDateFilters(row.created_at, filters)) return null;
-  return scoreProceduralRow(row, 0, scoring);
+  return scoreProceduralRow(row, similarity, scoring);
 }
 
 export interface FuseFilters {
@@ -199,8 +234,10 @@ function passesFilters(row: EpisodeRow, filters: FuseFilters): boolean {
 
 export interface FuseInput extends RecallScoringOptions {
   vectorResults: RecallResult[];
-  ftsIds: Map<MemoryType, string[]>;
+  keywordHits: Map<MemoryType, KeywordHit[]>;
   mode: RetrievalMode;
+  /** The embedded query, for the similarity of hits only keywords found. */
+  queryBuffer?: Buffer;
   includePrivate?: boolean;
   includeDormant?: boolean;
   minConfidence?: number;
@@ -209,7 +246,7 @@ export interface FuseInput extends RecallScoringOptions {
 }
 
 export function fuseResults(db: Database, input: FuseInput): RecallResult[] {
-  const { vectorResults, ftsIds, mode } = input;
+  const { vectorResults, keywordHits, mode, filters, agentFilter } = input;
   const includePrivate = input.includePrivate ?? false;
   const includeDormant = input.includeDormant ?? false;
   const minConfidence = input.minConfidence ?? 0;
@@ -221,86 +258,59 @@ export function fuseResults(db: Database, input: FuseInput): RecallResult[] {
 
   if (mode === 'vector') return vectorResults;
 
-  const ranksByTypeId = new Map<string, { vrank?: number; frank?: number; type: MemoryType }>();
+  const candidates = mode === 'keyword' ? [] : [...vectorResults];
+  const known = new Set(candidates.map(result => result.id));
+  const shares = new Map<string, number>();
 
-  for (let i = 0; i < vectorResults.length; i++) {
-    const r = vectorResults[i]!;
-    ranksByTypeId.set(r.id, { vrank: i + 1, type: r.type });
-  }
-
-  for (const [type, ids] of ftsIds.entries()) {
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i]!;
-      const existing = ranksByTypeId.get(id);
-      if (existing) {
-        existing.frank = i + 1;
-      } else {
-        ranksByTypeId.set(id, { frank: i + 1, type });
-      }
-    }
-  }
-
-  const vectorById = new Map<string, RecallResult>(vectorResults.map(r => [r.id, r]));
-  const fused: RecallResult[] = [];
-
-  for (const [id, ranks] of ranksByTypeId.entries()) {
-    const existing = vectorById.get(id);
-
-    if (mode === 'keyword' && ranks.frank === undefined) continue;
-
-    let result: RecallResult | null = existing ?? null;
-    if (!result) {
-      if (ranks.type === 'episodic')
+  for (const [type, hits] of keywordHits) {
+    const similarity = similarityTo(db, type, input.queryBuffer);
+    for (const { id, share } of hits) {
+      shares.set(id, share);
+      if (known.has(id)) continue;
+      let result: RecallResult | null;
+      if (type === 'episodic') {
         result = loadFtsOnlyEpisode(
           db,
           id,
+          similarity(id),
           includePrivate,
-          input.filters,
-          input.agentFilter,
+          filters,
+          agentFilter,
           scoring,
         );
-      else if (ranks.type === 'semantic')
+      } else if (type === 'semantic') {
         result = loadFtsOnlySemantic(
           db,
           id,
+          similarity(id),
           includePrivate,
           includeDormant,
-          input.filters,
-          input.agentFilter,
+          filters,
+          agentFilter,
           scoring,
         );
-      else if (ranks.type === 'procedural')
+      } else {
         result = loadFtsOnlyProcedural(
           db,
           id,
+          similarity(id),
           includePrivate,
           includeDormant,
-          input.filters,
-          input.agentFilter,
+          filters,
+          agentFilter,
           scoring,
         );
-      if (!result) continue;
+      }
+      if (result) candidates.push(result);
     }
-    if (result.confidence < minConfidence) continue;
-
-    const frank = ranks.frank;
-
-    let fusedScore: number;
-    if (mode === 'keyword') {
-      fusedScore = frank !== undefined ? 1 / (RRF_K + frank) : 0;
-    } else {
-      const baseScore = result.score ?? 0;
-      // Only the FTS rank feeds this term. The vector side already has its
-      // own continuous, confidence-aware score (baseScore) — folding vrank
-      // into this term too would double-count vector relevance and make it
-      // impossible for an FTS-only match to ever outrank a vector-only one.
-      const normalizedFtsRank = frank !== undefined ? (RRF_K + 1) / (RRF_K + frank) : 0;
-      fusedScore = baseScore * VECTOR_WEIGHT + normalizedFtsRank * FTS_WEIGHT;
-    }
-
-    fused.push({ ...result, score: fusedScore });
   }
 
-  fused.sort((a, b) => b.score - a.score);
-  return fused;
+  return candidates
+    .filter(result => result.confidence >= minConfidence)
+    .map(result => {
+      const share = shares.get(result.id) ?? 0;
+      const relevance = result.relevance + share - result.relevance * share;
+      return withRelevance(result, relevance, input.confidenceConfig);
+    })
+    .sort(compareResults);
 }

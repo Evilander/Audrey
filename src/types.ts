@@ -113,6 +113,13 @@ export interface RecallResult {
   content: string;
   type: MemoryType;
   confidence: number;
+  /**
+   * How closely the memory matches the query, from 0 to 1, by meaning and by
+   * the query words it contains. Independent of confidence. 0 for every result
+   * when the query is blank, because nothing can match it.
+   */
+  relevance: number;
+  /** What results are ordered by: relevance, adjusted for context, mood and grounding. */
   score: number;
   source: string;
   agent?: string;
@@ -131,6 +138,11 @@ export interface RecallResult {
   grounding?: 'grounded' | 'broken';
   /** Plain statement of what a 'broken' memory still refers to. */
   groundingNote?: string;
+  /**
+   * Present on a consolidated memory whose evidence was nothing but recorded
+   * tool failures. Its text came from command output, not from a person.
+   */
+  derivedFrom?: 'tool-failure';
 }
 
 export interface RecallError {
@@ -278,6 +290,10 @@ export interface GreetingOptions {
   identityLimit?: number;
   scope?: 'agent' | 'shared';
   agent?: string;
+  /** Keep only the agent's memories that belong to this project. */
+  projectNamespace?: string;
+  /** Set false to leave private memories out. Defaults to true. */
+  includePrivate?: boolean;
 }
 
 export interface GreetingResult {
@@ -496,6 +512,7 @@ export interface SemanticRow {
   interference_count: number;
   salience: number;
   private: number;
+  derived_from: string | null;
 }
 
 export interface ProceduralRow {
@@ -516,6 +533,7 @@ export interface ProceduralRow {
   interference_count: number;
   salience: number;
   private: number;
+  derived_from: string | null;
 }
 
 export interface CausalLinkRow {
@@ -603,6 +621,26 @@ export interface ForgetResult {
   /** Derived rows purged because the episode was part of their evidence (purge only). */
   cascadedSemantics?: number;
   cascadedProcedures?: number;
+  /**
+   * Live memories that still hold this text and can still show it, such as the
+   * same error from another command. The first 20, absent when there are none.
+   */
+  alsoHeldBy?: string[];
+}
+
+/** One entry in the deletion log. It never holds any of the deleted text. */
+export interface MemoryDeletion {
+  id: string;
+  memory_id: string;
+  memory_type: MemoryType;
+  agent: string;
+  /** 'forget' hides a memory and keeps its row; 'purge' deletes it. */
+  kind: 'forget' | 'purge';
+  /** The episode whose deletion took this derived memory with it, if any. */
+  cause_id: string | null;
+  /** Events whose copy of the memory's text was removed. */
+  events_cleared: number;
+  deleted_at: string;
 }
 
 export interface PurgeResult {

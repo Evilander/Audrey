@@ -17,7 +17,9 @@ only compare against external systems on tasks that measure the same thing.
 - `npm run bench:memory:guard` checks whether memory can
   stop an agent before it repeats a known tool failure or violates a must-follow
   release rule, and whether the receipt boundary rejects replayed or non-guard
-  outcomes.
+  outcomes. The release-rule case expects a denial, so the suite turns
+  `AUDREY_RULE_ENFORCEMENT` on unless you set the variable yourself; with it
+  off, which is the installed default, that case fails.
 - The next public claim should be a reproducible report, not a slogan: commit
   the command, raw JSON, machine provenance, model/provider configuration, and
   any judge prompt or scoring rule used.

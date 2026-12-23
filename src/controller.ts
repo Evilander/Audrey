@@ -1,11 +1,22 @@
 import type { Audrey } from './audrey.js';
 import { guardActionKey } from './action-key.js';
 import type { MemoryCapsule } from './capsule.js';
-import { exactActionHistory, type EventOutcome, type MemoryEvent } from './events.js';
+import {
+  exactActionHistory,
+  latestProjectChange,
+  type EventOutcome,
+  type MemoryEvent,
+} from './events.js';
 import type { MemoryValidateOutcome, MemoryValidateResult } from './feedback.js';
 import { buildPreflight, type MemoryPreflight, type PreflightOptions } from './preflight.js';
 import { buildReflexReportFromPreflight, type MemoryReflex } from './reflexes.js';
 import { redact, truncateRedactedText, type RedactionHit } from './redact.js';
+import {
+  commandOperations,
+  editedProjects,
+  isReadOnlyShellAction,
+  type RuleAction,
+} from './rule-match.js';
 import { requireAgent } from './utils.js';
 import {
   compileSuccessChecks,
@@ -40,6 +51,8 @@ export interface GuardDecision {
   recommended_actions: string[];
   evidence_ids: string[];
   recent_failures: MemoryPreflight['recent_failures'];
+  /** Rules in force that name nothing Guard can check an action against. */
+  unenforceable_rules?: MemoryPreflight['unenforceable_rules'];
   required_checks?: string[];
   status?: MemoryPreflight['status'];
   capsule?: MemoryPreflight['capsule'];
@@ -94,6 +107,11 @@ export interface GuardOutcome {
 export interface AgentAction {
   tool?: string;
   command?: string;
+  /**
+   * The shell command in full, for a caller whose `command` is a shortened or
+   * redacted form of it. Rules are matched against it; it is not stored.
+   */
+  shellCommand?: string;
   action: string;
   actionDigest?: string;
   cwd?: string;
@@ -129,6 +147,8 @@ export type ControllerGuardDecision = 'allow' | 'warn' | 'block';
 
 export interface ControllerGuardResult {
   decision: ControllerGuardDecision;
+  /** Set on a block that rests only on rules the user can lift by agreeing. */
+  needsApproval?: boolean;
   riskScore: number;
   summary: string;
   warnings: MemoryPreflight['warnings'];
@@ -381,6 +401,26 @@ function exactActionState(
   };
 }
 
+// What later checks need to know about an action once only its hash is left:
+// which operations it ran, whether it could have changed anything, and whose
+// files it edited.
+function actionFacts(action: AgentAction): Record<string, unknown> {
+  const ruleAction: RuleAction = {
+    tool: action.tool,
+    action: action.action,
+    command: action.shellCommand ?? action.command,
+    files: action.files,
+    cwd: action.cwd,
+  };
+  const operations = commandOperations(ruleAction);
+  const projects = editedProjects(ruleAction);
+  return {
+    ...(operations.length > 0 ? { command_operations: operations } : {}),
+    ...(projects.length > 0 ? { edited_projects: projects } : {}),
+    ...(isReadOnlyShellAction(ruleAction) ? { guard_looks_only: true } : {}),
+  };
+}
+
 interface GuardEvaluation {
   decision: GuardDecision;
   controller: ControllerGuardResult;
@@ -412,6 +452,7 @@ export class MemoryController {
       files: action.files,
       sessionId: action.sessionId,
       actionSignatures: action.signatures,
+      command: action.shellCommand ?? action.command,
       strict: true,
       includeCapsule: true,
       includeStatus: true,
@@ -477,6 +518,7 @@ export class MemoryController {
       cwd: options.cwd ?? action.cwd,
       files: options.files ?? action.files,
       sessionId: options.sessionId ?? action.sessionId,
+      shellCommand: action.shellCommand ?? options.command,
     };
     const {
       failures: exactFailures,
@@ -486,8 +528,21 @@ export class MemoryController {
     } = exactActionState(this.audrey, exactAction, this.failureDecayDays, actorAgent);
     const exactFailureEvidence = exactFailures.map(event => event.id);
     const hasExactFailure = exactFailures.length > 0;
+    const latestExactFailure = exactFailures.at(-1);
     const acknowledgedPriorFailure = hasExactFailure && action.acknowledgePriorFailure === true;
-    const exactRepeatedFailure = hasExactFailure && !acknowledgedPriorFailure;
+    // The block says "this will fail again", which holds only while nothing
+    // that could change the result has happened since.
+    const releasedBy =
+      latestExactFailure && !acknowledgedPriorFailure
+        ? latestProjectChange(this.audrey.db, {
+            failure: latestExactFailure,
+            failingSince: exactFailures[0]!.created_at,
+            actionKey: guardActionKey(exactAction),
+            tool,
+            cwd: exactAction.cwd,
+          })
+        : undefined;
+    const exactRepeatedFailure = hasExactFailure && !acknowledgedPriorFailure && !releasedBy;
     const recoveredExactFailure =
       !hasExactFailure && recoveredFailure && preflight.decision !== 'block';
     const recoveredFailureEvidence = new Set([
@@ -524,6 +579,10 @@ export class MemoryController {
       recommendedActions.unshift(
         'Do not repeat the exact failed action until the prior error is understood or the command is changed.',
       );
+    } else if (releasedBy) {
+      recommendedActions.unshift(
+        'This exact action failed before a recorded change; check that the change addresses the prior error.',
+      );
     } else if (acknowledgedPriorFailure) {
       recommendedActions.unshift(
         'Prior failure acknowledged; proceeding with extra caution. Surface the prior error in your action notes.',
@@ -547,9 +606,11 @@ export class MemoryController {
 
     let summary: string;
     if (exactRepeatedFailure) {
-      summary = `Blocked: this exact ${tool} action failed before. ${preflight.summary}`;
+      summary = `Blocked: this exact ${tool} action failed before, and nothing recorded in this project since could change the result. To release it, edit a file, run a command that changes something, or have the user ask for a retry. ${preflight.summary}`;
     } else if (acknowledgedPriorFailure) {
       summary = `Caution: prior failure acknowledged for this exact ${tool} action; proceed with caution. ${preflight.summary}`;
+    } else if (releasedBy) {
+      summary = `This exact ${tool} action failed before, but the project has changed since (${releasedBy.tool}), so a retry is allowed. ${preflight.summary}`;
     } else if (recoveredExactFailure) {
       summary =
         preflightWarnings.length > 0
@@ -559,9 +620,8 @@ export class MemoryController {
       summary = preflight.summary;
     }
 
-    const latestExactFailure = exactFailures.at(-1);
     const warnings = [...preflightWarnings];
-    if (latestExactFailure) {
+    if (latestExactFailure && !releasedBy) {
       warnings.unshift({
         type: 'recent_failure',
         severity: exactRepeatedFailure ? 'high' : 'medium',
@@ -578,6 +638,7 @@ export class MemoryController {
     const evidenceIds = [
       ...new Set([
         ...exactFailureEvidence,
+        ...(releasedBy ? [releasedBy.id] : []),
         ...(recoveredFailure ? [recoveredFailure.id] : []),
         ...preflight.evidence_ids,
       ]),
@@ -610,6 +671,8 @@ export class MemoryController {
           preflight_evidence_ids: evidenceIds,
           prior_failure_acknowledged: acknowledgedPriorFailure,
           exact_repeat_failure_block: exactRepeatedFailure,
+          ...(releasedBy ? { exact_failure_released_by: releasedBy.id } : {}),
+          ...actionFacts(exactAction),
           ...(successChecks ? { guard_success_checks: successChecks } : {}),
         }),
         receiptId,
@@ -634,15 +697,23 @@ export class MemoryController {
       recommended_actions: finalRecommendedActions,
       evidence_ids: evidenceIds,
       recent_failures: preflight.recent_failures,
+      ...(preflight.unenforceable_rules
+        ? { unenforceable_rules: preflight.unenforceable_rules }
+        : {}),
       ...(successChecks ? { required_checks: successChecks.checks.map(check => check.id) } : {}),
       ...(preflight.status ? { status: preflight.status } : {}),
       ...(preflight.capsule ? { capsule: preflight.capsule } : {}),
     };
 
+    const blocking = warnings.filter(warning => warning.severity === 'high');
+    const needsApproval =
+      decision === 'block' && blocking.every(warning => warning.needs_approval === true);
+
     return {
       decision: guardDecision,
       controller: {
         decision: displayDecision(guardDecision.decision),
+        ...(needsApproval ? { needsApproval } : {}),
         riskScore: guardDecision.risk_score,
         summary: guardDecision.summary,
         warnings: guardDecision.warnings,
@@ -675,6 +746,7 @@ export class MemoryController {
       retainDetails: outcome.retainDetails,
       metadata: {
         ...(outcome.metadata ?? {}),
+        ...actionFacts(outcome.action),
         audrey_guard_action_key: guardActionKey(outcome.action),
         // This legacy path has no receipt and cannot verify a declared goal.
         guard_contract_digest: null,
@@ -813,6 +885,9 @@ function recordActionOutcome(
         // their preflight), so a caller labelling a failure read-only would
         // only be hiding it from failure learning.
         read_only: receiptMetadata.read_only === true,
+        guard_looks_only: receiptMetadata.guard_looks_only,
+        command_operations: receiptMetadata.command_operations,
+        edited_projects: receiptMetadata.edited_projects,
       },
       retainDetails: input.retainDetails,
     },

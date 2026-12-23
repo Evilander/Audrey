@@ -11,7 +11,8 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -20,7 +21,12 @@ function sha256(value: string): string {
 export function canonicalDirectory(value: string): string {
   const absolute = resolve(value);
   try {
-    return realpathSync(absolute).replace(/^\\\\\?\\/, '');
+    // A macOS disk usually ignores case, and only the native call returns the
+    // spelling on disk. Without it, ~/Projects/app and ~/projects/app hash to
+    // two projects.
+    const real =
+      process.platform === 'darwin' ? realpathSync.native(absolute) : realpathSync(absolute);
+    return real.replace(/^\\\\\?\\/, '');
   } catch {
     return absolute;
   }
@@ -101,6 +107,41 @@ export function projectNamespace(cwd: string): string {
   return `project:${sha256(stableRoot)}`;
 }
 
+/**
+ * Makes a relative directory absolute, and reads a leading ~ as the home
+ * directory, as a shell would have. A path that is absolute on another
+ * platform is returned unchanged: joining it onto a local directory would turn
+ * it into a different path.
+ */
+export function absoluteDirectory(value: string, base = process.cwd()): string {
+  // join, not text replacement: on Windows the home directory uses backslashes.
+  const path = /^~(?=$|[\\/])/.test(value) ? join(homedir(), value.slice(1)) : value;
+  return isAbsolute(path) || win32.isAbsolute(path) ? path : resolve(base, path);
+}
+
+/**
+ * The directory a client's request is about: the one it names, else the
+ * project its server was started for. A host that starts the server at the
+ * filesystem root has no project.
+ */
+export function requestDirectory(
+  cwd: string | undefined,
+  projectDir: string | undefined,
+): string | undefined {
+  if (cwd?.trim()) return absoluteDirectory(cwd, projectDir);
+  return projectDir && dirname(projectDir) !== projectDir ? projectDir : undefined;
+}
+
+/**
+ * Namespace of a directory that was recorded earlier or named by a client.
+ * '.' and, on macOS or Linux, 'B:\\work' resolve inside whatever directory is
+ * current, so hashing them as they stand would match every project in turn.
+ * They identify no project here.
+ */
+export function recordedNamespace(cwd: string): string | undefined {
+  return isAbsolute(cwd) ? projectNamespace(cwd) : undefined;
+}
+
 /** Physical checkout root, kept separate from the shared worktree identity. */
 export function checkoutRoot(cwd: string): string {
   let current = canonicalDirectory(cwd);
@@ -123,7 +164,7 @@ export function namespaceMatcher(cwd: string): (candidate: string) => boolean {
   return (candidate: string) => {
     let match = cache.get(candidate);
     if (match === undefined) {
-      match = projectNamespace(candidate) === target;
+      match = recordedNamespace(candidate) === target;
       cache.set(candidate, match);
     }
     return match;
