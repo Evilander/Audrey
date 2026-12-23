@@ -1278,9 +1278,12 @@ function gitIsReadOnly(sub: string, rest: string[]): boolean {
       // `add`, `remove`, `set-url`, or any other mutating subcommand.
       const args = [...rest];
       while (args[0] === '-v' || args[0] === '--verbose') args.shift();
+      if (args.length === 0) return true;
       // `show` also takes a URL, and contacts it.
-      if (args.some(arg => arg.includes(':'))) return false;
-      return args.length === 0 || args[0] === 'show' || args[0] === 'get-url';
+      return (
+        (args[0] === 'show' || args[0] === 'get-url') &&
+        operands(args.slice(1)).every(name => /^(?:[\w./-]*|\$(?:\w+|\{\w+\}))$/.test(name))
+      );
     }
     case 'tag':
       return gitListsRefs(rest, GIT_TAG_OPTIONS, GIT_TAG_LIST_FLAGS);
@@ -1318,6 +1321,9 @@ const NPM_OPTIONS: OptionList = {
   `),
 };
 
+const NPM_AUDIT_VALUE_OPTIONS = wordSet(
+  '--audit-level --include --loglevel --omit --only --prefix --userconfig --workspace -w',
+);
 const NPM_PATH_OPTIONS = new Set(['--prefix', '--userconfig', '--workspace', '-w']);
 
 function npmProfile(verb: string, args: string[]): VerbProfile {
@@ -1347,7 +1353,12 @@ function npmCommandProfile(verb: string, args: string[]): VerbProfile {
     };
   }
   if (sub === 'audit') {
-    return { readOnly: verb !== 'yarn' && !args.includes('fix'), signature: `${verb} audit` };
+    const named = positional(withoutValues(args.slice(1), NPM_AUDIT_VALUE_OPTIONS));
+    return {
+      readOnly:
+        verb !== 'yarn' && !args.includes('fix') && named.every(arg => arg === 'signatures'),
+      signature: `${verb} audit`,
+    };
   }
   // A dry run still executes package lifecycle scripts.
   if (sub === 'pack') return { readOnly: false, signature: `${verb} pack` };
@@ -2389,12 +2400,17 @@ function profileVerb(verb: string, args: string[]): VerbProfile {
   }
 }
 
+// On Windows //host/share, with either slash, is a folder on that host.
+function namesNetworkShare(text: string): boolean {
+  return /^(?:\/\/|\\\\)[^\s\\/]+[\\/][^\s\\/]/.test(text);
+}
+
 // bash opens a connection for /dev/tcp/host/port.
 function sourceIsFile(source: Word, values: Values): boolean {
   const { passed } = source;
   if (passed.includes(ANSI_MARK) || /[{}]/.test(passed.replace(ANY_EXPANSION, ''))) return false;
   const readings = [asPassed(source), ...values.texts.map(value => withValue(passed, value))];
-  if (readings.some(reading => /\/(?:tcp|udp)\//.test(reading))) return false;
+  if (readings.some(text => /\/(?:tcp|udp)\//.test(text) || namesNetworkShare(text))) return false;
   if (/\uE002.*\uE002|^\/dev\/.*\uE002/s.test(passed)) return false;
   if (!passed.includes(EXPANSION_MARK)) return true;
   if (values.texts.length === 0) return !values.loaded;
@@ -2449,7 +2465,7 @@ function valuesFit(verb: string, args: Word[], values: Values): boolean {
   return ['', ...values.texts].every(value => {
     // A word that is nothing but an empty variable is no option and no host.
     const read = marked.map(arg => (withValue(arg, value) || arg).replaceAll(EXPANSION_MARK, '$'));
-    return profileVerb(verb, read).readOnly;
+    return profileVerb(verb, read).readOnly && !read.some(namesNetworkShare);
   });
 }
 
@@ -2523,6 +2539,11 @@ function profileSegment(
           const option = words[0];
           if (!option || option.quoted || !option.text.startsWith('-')) break;
           if (option.expands) readOnly = false;
+          // Without PATH some systems look in the current directory first.
+          const dropped = /^(?:-u|--unset)$/.test(option.text)
+            ? (words[1]?.text ?? '')
+            : option.text.match(/^--unset=(.*)$/s)?.[1];
+          if (dropped !== undefined && /^PATH$|\$/i.test(dropped)) readOnly = false;
           if (WRAPPER_VALUE_OPTIONS.has(option.text)) {
             if (words[1]?.expands) readOnly = false;
             words.splice(0, 2);
@@ -2566,6 +2587,7 @@ function profileSegment(
       readOnly &&
       profile.readOnly &&
       profileVerb(verb, passed).readOnly &&
+      (verb === 'echo' || !passed.some(namesNetworkShare)) &&
       valuesFit(verb, words.slice(1), values),
     signature: profile.signature,
   };
