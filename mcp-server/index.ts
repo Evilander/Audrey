@@ -49,6 +49,7 @@ import type {
 } from '../src/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  DEFAULT_AGENT,
   VERSION,
   SERVER_NAME,
   MCP_ENTRYPOINT,
@@ -74,6 +75,12 @@ import {
   type HookScope,
   type HostHookApplyResult,
 } from './hooks.js';
+import {
+  claudeRegistrationAgent,
+  codexRegistrationAgent,
+  resolveCliAgent,
+  type CliAgent,
+} from './cli-agent.js';
 import {
   initializeEmbeddingProvider,
   isAdminToolsEnabled,
@@ -268,9 +275,9 @@ interface DreamTotals {
   agents: string[];
 }
 
-// The dream/reflect CLIs run under a utility agent name, but memories belong to
-// real agents (claude-code, codex, ...). Consolidate per owning agent so the
-// sweep actually touches stored episodes instead of the utility agent's empty set.
+// The dream CLI runs under a utility agent name, and reflect under one host's,
+// but the store holds memories of every agent (claude-code, codex, ...).
+// Consolidate per owning agent so the sweep covers all of them.
 async function dreamAcrossAgents(audrey: Audrey): Promise<DreamTotals> {
   const rows = audrey.db
     .prepare(
@@ -379,10 +386,12 @@ async function dream(): Promise<void> {
 async function ground(): Promise<void> {
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({ dataDir, agent: 'ground', embedding });
+  const identity = cliAgent(dataDir);
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
   try {
     const root = checkoutRoot(process.cwd());
     console.log(`[audrey] Grounding memories against ${root}`);
+    for (const line of agentLines(identity, '[audrey] ')) console.log(line);
     const report = audrey.ground({ projectRoot: root });
     if (report.checked === 0) {
       console.log('[audrey] No checkable claims recorded for this project yet.');
@@ -456,9 +465,10 @@ async function greeting(): Promise<void> {
     storedDimensions !== null &&
     storedDimensions === resolvedEmbedding.dimensions;
   const dimensions = storedDimensions || resolvedEmbedding.dimensions || 8;
+  const identity = cliAgent(dataDir);
   const audrey = new Audrey({
     dataDir,
-    agent: 'greeting',
+    agent: identity.agent,
     embedding: canUseResolvedEmbedding
       ? resolvedEmbedding
       : { provider: 'mock' as const, dimensions },
@@ -475,6 +485,7 @@ async function greeting(): Promise<void> {
 
     const lines: string[] = [];
     lines.push(`[Audrey v${VERSION}] Memory briefing`);
+    lines.push(...agentLines(identity));
     lines.push('');
 
     if (contextArg && !canUseResolvedEmbedding) {
@@ -573,7 +584,7 @@ async function reflect(): Promise<void> {
 
   const config: AudreyConfig = {
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'reflect',
+    agent: cliAgent(dataDir).agent,
     embedding,
   };
 
@@ -972,37 +983,72 @@ function mcpConfigPath(host: 'claude-code' | 'codex', scope: HookScope): string 
   return join(process.env['CLAUDE_CONFIG_DIR'] || homedir(), '.claude.json');
 }
 
-function hasMcpRegistration(host: 'claude-code' | 'codex', scope: HookScope): boolean {
+/** The agent a registered Audrey MCP server runs as, or undefined when there is none. */
+function mcpRegistrationAgent(host: 'claude-code' | 'codex', scope: HookScope): string | undefined {
   const configPath = mcpConfigPath(host, scope);
-  if (!existsSync(configPath)) return false;
+  if (!existsSync(configPath)) return undefined;
   const source = readFileSync(configPath, 'utf8');
   if (host === 'codex') {
     const escapedName = SERVER_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(
+    const registered = new RegExp(
       `^\\s*\\[mcp_servers\\.(?:${escapedName}|"${escapedName}"|'${escapedName}')\\]\\s*$`,
       'm',
     ).test(source);
+    return registered ? codexRegistrationAgent(source) : undefined;
   }
   try {
     const config = JSON.parse(source) as {
       mcpServers?: Record<string, unknown>;
       projects?: Record<string, { mcpServers?: Record<string, unknown> }>;
     };
-    if (scope !== 'local') {
-      return Object.prototype.hasOwnProperty.call(config.mcpServers ?? {}, SERVER_NAME);
-    }
+    const agentIn = (servers: Record<string, unknown> | undefined): string | undefined =>
+      Object.prototype.hasOwnProperty.call(servers ?? {}, SERVER_NAME)
+        ? claudeRegistrationAgent(servers?.[SERVER_NAME])
+        : undefined;
+    if (scope !== 'local') return agentIn(config.mcpServers);
     const cwd = canonicalHostPath(process.cwd());
-    return Object.entries(config.projects ?? {}).some(
-      ([projectPath, project]) =>
-        canonicalHostPath(projectPath) === cwd &&
-        Object.prototype.hasOwnProperty.call(project.mcpServers ?? {}, SERVER_NAME),
-    );
+    for (const [projectPath, project] of Object.entries(config.projects ?? {})) {
+      const agent =
+        canonicalHostPath(projectPath) === cwd ? agentIn(project.mcpServers) : undefined;
+      if (agent) return agent;
+    }
+    return undefined;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Cannot inspect Claude MCP config at ${configPath}: ${message}`, {
       cause: error,
     });
   }
+}
+
+function hasMcpRegistration(host: 'claude-code' | 'codex', scope: HookScope): boolean {
+  return mcpRegistrationAgent(host, scope) !== undefined;
+}
+
+/** The namespace the hooks and MCP server use for a directory. See cli-agent.ts. */
+function cliAgent(dataDir: string, cwd = process.cwd()): CliAgent {
+  return resolveCliAgent({
+    dataDir,
+    cwd,
+    registeredAgent: (host, scope) => {
+      try {
+        return mcpRegistrationAgent(host, scope);
+      } catch {
+        // The host cannot read this file either, so it registers no server.
+        return undefined;
+      }
+    },
+  });
+}
+
+function agentLines({ agent, others }: CliAgent, prefix = ''): string[] {
+  return [
+    `${prefix}Agent: ${agent}`,
+    ...others.map(
+      other =>
+        `${prefix}${other} also has memory for this project; set AUDREY_AGENT=${other} to use it.`,
+    ),
+  ];
 }
 
 function canonicalHostPath(value: string): string {
@@ -3945,7 +3991,8 @@ async function observeToolCli(): Promise<void> {
     args.metadataJson !== undefined ? parseMaybeJson(args.metadataJson) : stdinPayload?.metadata;
 
   const sessionId = args.sessionId ?? (stdinPayload?.session_id as string | undefined);
-  const cwd = args.cwd ?? (stdinPayload?.cwd as string | undefined);
+  const payloadCwd = typeof stdinPayload?.cwd === 'string' ? stdinPayload.cwd : undefined;
+  const cwd = resolve(args.cwd ?? payloadCwd ?? process.cwd());
 
   // Detect failure from Claude Code hook payload shape: tool_response often
   // includes a non-empty error or a success=false flag for failed tools.
@@ -3972,7 +4019,7 @@ async function observeToolCli(): Promise<void> {
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
   const audrey = new Audrey({
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'observe-tool',
+    agent: cliAgent(dataDir, cwd).agent,
     embedding,
   });
 
@@ -4410,6 +4457,7 @@ function formatPreToolUseHookOutput(
 
 function formatGuardDecision(
   result: GuardCliResult,
+  identity: CliAgent,
   { explain = false }: { explain?: boolean } = {},
 ): string {
   const display = guardDisplayDecision(result);
@@ -4417,6 +4465,7 @@ function formatGuardDecision(
   const lines: string[] = [];
   lines.push(`Audrey Guard: ${label}`);
   lines.push('');
+  lines.push(...agentLines(identity));
   lines.push(`Receipt: ${result.receipt_id}`);
   lines.push(`Reason: ${result.summary}`);
   lines.push(`Risk score: ${result.risk_score.toFixed(2)}`);
@@ -4477,19 +4526,18 @@ async function guardCli(): Promise<void> {
   const hookCwd = hookPayload && typeof hookPayload.cwd === 'string' ? hookPayload.cwd : undefined;
   const hookSummary = hookPayload ? summarizeToolInput(hookPayload, hookTool ?? args.tool) : null;
 
+  const cwd = resolve(args.cwd ?? hookCwd ?? process.cwd());
+
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({
-    dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'guard',
-    embedding,
-  });
+  const identity = cliAgent(dataDir, cwd);
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
 
   try {
     const result = await audrey.beforeAction(hookSummary?.action ?? args.action, {
       tool: hookTool ?? args.tool,
       sessionId: args.sessionId ?? hookSessionId,
-      cwd: args.cwd ?? hookCwd ?? process.cwd(),
+      cwd,
       files:
         args.files.length > 0
           ? args.files
@@ -4507,7 +4555,7 @@ async function guardCli(): Promise<void> {
     } else if (args.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log(formatGuardDecision(result, { explain: args.explain }));
+      console.log(formatGuardDecision(result, identity, { explain: args.explain }));
     }
     const display = guardDisplayDecision(result);
     if (!args.hook && (display === 'block' || (args.failOnWarn && display === 'warn'))) {
@@ -4601,12 +4649,20 @@ async function guardAfterCli(): Promise<void> {
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
   const audrey = new Audrey({
     dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'guard',
+    agent: process.env['AUDREY_AGENT'] || DEFAULT_AGENT,
     embedding,
   });
 
   try {
+    // The outcome belongs to the agent that holds the receipt, which stays
+    // right when another agent has worked in the project since.
+    const receipt = audrey.db
+      .prepare('SELECT actor_agent FROM memory_events WHERE id = ?')
+      .get(args.receipt) as { actor_agent: string | null } | undefined;
     const result = audrey.afterAction({
+      ...(!process.env['AUDREY_AGENT'] && receipt?.actor_agent
+        ? { actorAgent: receipt.actor_agent }
+        : {}),
       receiptId: args.receipt,
       tool: args.tool ?? (stdinPayload?.tool_name as string | undefined),
       sessionId: args.sessionId ?? (stdinPayload?.session_id as string | undefined),
@@ -4654,11 +4710,8 @@ async function promoteCli(): Promise<void> {
 
   const dataDir = resolveDataDir(process.env);
   const embedding = resolveEmbeddingProvider(process.env, process.env['AUDREY_EMBEDDING_PROVIDER']);
-  const audrey = new Audrey({
-    dataDir,
-    agent: process.env['AUDREY_AGENT'] ?? 'promote',
-    embedding,
-  });
+  const identity = cliAgent(dataDir, args.projectDir ? resolve(args.projectDir) : process.cwd());
+  const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
 
   try {
     const result = await audrey.promote({
@@ -4682,6 +4735,7 @@ async function promoteCli(): Promise<void> {
       ? `[audrey] promote (dry-run) - ${candidateLabel} for target "${result.target}"`
       : `[audrey] promote - wrote ${appliedLabel} to ${result.project_dir}`;
     console.log(header);
+    for (const line of agentLines(identity, '  ')) console.log(line);
     if (result.candidates.length === 0) {
       console.log('  (no candidates met the confidence/evidence thresholds)');
       return;
@@ -4826,7 +4880,7 @@ Common options:
 
 Environment:
   AUDREY_DATA_DIR               Path to SQLite memory store (default: ~/.audrey/data)
-  AUDREY_AGENT                  Logical agent identity (default: local-agent)
+  AUDREY_AGENT                  Logical agent identity (default: the installed host's, else local-agent)
   AUDREY_EMBEDDING_PROVIDER     local | gemini | openai | mock
   AUDREY_LLM_PROVIDER           anthropic | openai (API) | chatgpt (subscription) | mock
   AUDREY_LLM_MODEL              Explicit provider model override
