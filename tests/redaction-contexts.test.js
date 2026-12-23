@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redact } from '../dist/src/redact.js';
+import { redact, redactJson } from '../dist/src/redact.js';
 
 const raw = String.raw;
 
@@ -306,4 +306,73 @@ describe('two numbers joined by a colon', () => {
     'docker run --entrypoint curl -u 1000:1000 curlimages/curl https://x.example',
     'chown 1000:1000 data',
   ])('are a port or a user in %s', expectUntouched);
+});
+
+describe('a field named token', () => {
+  it.each([
+    ['{"token":"1234"}', '1234'],
+    ['{"token":"48291377"}', '48291377'],
+    ['{"token": 482913}', '482913'],
+    ['{"token":"ab12"}', 'ab12'],
+    ['{"token":"hunter2"}', 'hunter2'],
+    ['{"token":"Swordfish"}', 'Swordfish'],
+    ['{"token":"QWERTYUIOP"}', 'QWERTYUIOP'],
+    ['{"token":"xkcdqwpz"}', 'xkcdqwpz'],
+    ['{"token":"p@ss"}', 'p@ss'],
+    [raw`{\"token\":\"482913\"}`, '482913'],
+    ["{'token': 'hunter2'}", 'hunter2'],
+    // A type that is not a lexer's, and digits beside one that is.
+    ['{"type":"bearer","token":"Swordfish"}', 'Swordfish'],
+    ['{"type":"access","token":"482913"}', '482913'],
+    ['{"type":"Numeric","token":"482913"}', '482913'],
+    ['[{"type":"Punctuator"},{"token":"Swordfish"}]', 'Swordfish'],
+    ['token=482913', '482913'],
+    ['token=hunter2 make deploy', 'hunter2'],
+    ['TOKEN=hunter2 make deploy', 'hunter2'],
+    ['verify --token=482913', '482913'],
+    ['token: a1b2c3', 'a1b2c3'],
+    ['$token = "hunter2"', 'hunter2'],
+    ['self.token = "hunter2"', 'hunter2'],
+    ['https://x.example/a?access_token=hunter2&page=2', 'hunter2'],
+    ['X-Token: hunter2', 'hunter2'],
+  ])('is redacted in %s', (line, secret) => {
+    const { text } = redact(line);
+    expect(text).not.toContain(secret);
+    expect(redact(text)).toEqual({ text, redactions: [], state: 'clean' });
+  });
+
+  it('is redacted when a one-time code was parsed as a number', () => {
+    expect(redactJson({ token: 482913, token_count: 4096, tokens: 5120 }).value).toEqual({
+      token: '[REDACTED:password_assignment]',
+      token_count: 4096,
+      tokens: 5120,
+    });
+  });
+
+  it.each([
+    // A lexer.
+    '{"token":"identifier"}',
+    '{"token":"=>"}',
+    '{"type":"Punctuator","token":"..."}',
+    '{"type":"Punctuator","value":1,"token":">>>="}',
+    '{"token":"ClassName","type":"Identifier","start":4}',
+    raw`{\"type\":\"Keyword\",\"token\":\"NULL\"}`,
+    // A language model.
+    '{"token":"Hello","logprob":-0.31}',
+    '{"token": 7785, "logprob": -0.31}',
+    "{ score: 0.5, token: 7785, token_str: ' Paris' }",
+    // Code, types, counts and grammars.
+    'const token = tokens[12345];',
+    'const token = await getToken2(user);',
+    'token = req2.headers.auth',
+    'token: string;',
+    'token: uint32',
+    'token = 1*tchar',
+    'max_token=4096',
+    'max token: 4096',
+    'cost per token: 0.0015',
+    'tokens: 4096',
+    'SyntaxError: Unexpected token: 1234',
+    'Unexpected token } in JSON at position 1234',
+  ])('is left in %s', expectUntouched);
 });

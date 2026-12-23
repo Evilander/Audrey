@@ -43,6 +43,8 @@ interface RedactionRule {
   readonly class: RedactionClass;
   readonly pattern: RegExp;
   readonly replacement: (match: string, ...groups: string[]) => string;
+  /** Whether the text on both sides of a match shows that it is no secret. */
+  readonly exempt?: (match: string, before: string, after: string) => boolean;
 }
 
 export interface RedactionHit {
@@ -299,6 +301,14 @@ function looksOpaque(value: string): boolean {
   );
 }
 
+/** A type, an encoding, a version, a grammar rule or, without quotes, a property. */
+function isCode(value: string, quote: string): boolean {
+  return (
+    /^(?:u?int|float|utf|base|sha|oauth)-?\d{1,4}$|^v?\d+(?:\.\d+)+$|^\d\*[a-z]+$/i.test(value) ||
+    (quote === '' && /^[a-z_]+\d?(?:\.[a-z_]+)+$/i.test(value))
+  );
+}
+
 function isSubstitution(value: string): boolean {
   return /^(?:\$\(|\x60)/.test(value);
 }
@@ -326,8 +336,10 @@ function redactArgument(match: string, prefix: string, argument: string): string
 // anything else the quote is part of the password.
 const URL_END = String.raw`\\?["'\x60](?:[)}\]>;|&,:]+(?:\\?["'\x60]|[{[(])|[)}\]>;|&,:]*(?:$|\s|\\[nrt]))`;
 // One character of a URL password, a backslash with what it escapes, or a
-// command substitution, which can hold spaces.
-const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$${PARENS}|\$(?!${PARENS}))`;
+// command substitution, which can hold spaces and slashes. Both are bounded, or
+// a password could run through every URL after it.
+const URL_SUBSTITUTION = String.raw`\([^()\n]{0,300}\)`;
+const URL_PASSWORD_PART = String.raw`(?:[^\s/\\$]|\\["'\x60\\]|\\(?!["'\x60\\])|\$${URL_SUBSTITUTION}|\$(?!${URL_SUBSTITUTION}))`;
 
 function redactUrlPassword(match: string, prefix: string, password: string): string {
   return isPasswordPlaceholder(password, false) ? match : `${prefix}[REDACTED:url_credentials]@`;
@@ -413,7 +425,7 @@ const RULES: RedactionRule[] = [
     // the path. Digits up to a closing quote are a port. Some JSON encoders
     // escape the slashes.
     pattern: new RegExp(
-      String.raw`(?<=[a-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{1,5}\\?["'\x60][)}\]>;|&,:\s])((?:(?!${URL_END})${URL_PASSWORD_PART})+)@`,
+      String.raw`(?<=[a-z0-9])(:\\?\/\\?\/(?:(?!${URL_END})[^\s:/])*:)(?!\d{1,5}\\?["'\x60][)}\]>;|&,:\s])((?:(?!${URL_END})${URL_PASSWORD_PART}){1,2000})@`,
       'gi',
     ),
     replacement: redactUrlPassword,
@@ -480,6 +492,7 @@ const RULES: RedactionRule[] = [
     class: 'password_assignment',
     pattern: /("([\w.-]+)"\s*:\s*")((?:[^"\\\n]|\\.)+)("|(?=\\?(?:\n|$)))/g,
     replacement: redactJsonField,
+    exempt: isTextToken,
   },
   {
     // JSON inside a quoted string, where every quote is escaped. One with more
@@ -489,6 +502,7 @@ const RULES: RedactionRule[] = [
       /((\\{1,3}")([\w.-]+)\2\s*:\s*\2)((?:[^"\\\n]|\\+(?!["\\])|(?!\2)\\+")+)(\2|(?=\\*(?:\n|$)))/g,
     replacement: (match, open, _quote, key, value, close) =>
       redactJsonField(match, open, key, value, close),
+    exempt: isTextToken,
   },
   {
     class: 'password_assignment',
@@ -497,6 +511,7 @@ const RULES: RedactionRule[] = [
       isNumericPassword(key, digits)
         ? `${prefix}${quote}[REDACTED:password_assignment]${quote}`
         : match,
+    exempt: isModelToken,
   },
   {
     // Keep this after named credential formats so a caller writing
@@ -535,6 +550,19 @@ const RULES: RedactionRule[] = [
       }
       return `${prefix}${open}[REDACTED:password_assignment]${close}`;
     },
+  },
+  {
+    // A token is also a variable, a type and a count in code, so only a value
+    // of digits, or digits and letters, that is not an expression counts. What
+    // comes before the name is checked after it: that is several times faster.
+    class: 'password_assignment',
+    pattern:
+      /(token(?<=(?<![\w-])(?<!\b(?:max|min|per|unexpected|invalid)\s)-{0,2}(?:(?:x|access|refresh|auth|api|session|id|csrf|xsrf|bearer|bot|deploy|login|user)[_-]?){0,3}token)["']?\s*[:=]\s*(["']?))([\w~+/=@!#%^*-][\w.~+/=@!#%^*-]{3,})(?![\w.([])/gi,
+    replacement: (match, prefix, quote, value) =>
+      /^\d+$/.test(value) || (/\d/.test(value) && /[a-z]/i.test(value) && !isCode(value, quote))
+        ? `${prefix}[REDACTED:password_assignment]`
+        : match,
+    exempt: isModelToken,
   },
   {
     class: 'password_assignment',
@@ -919,6 +947,9 @@ class MarkerSymbols {
   }
 }
 
+// How far from a match a rule looks for what exempts it.
+const NEARBY = 200;
+
 export function redact(input: string): RedactionResult {
   if (!input) {
     return { text: '', redactions: [], state: 'clean' };
@@ -929,11 +960,16 @@ export function redact(input: string): RedactionResult {
   let text = markers.hide(input);
 
   for (const rule of RULES) {
-    text = text.replace(rule.pattern, (match: string, ...groups: string[]) => {
-      const replaced = rule.replacement(match, ...groups);
-      if (replaced !== match) {
-        counts.set(rule.class, (counts.get(rule.class) ?? 0) + 1);
-      }
+    const source = text;
+    text = source.replace(rule.pattern, (match: string, ...args: (string | number)[]) => {
+      // The groups come first, then the offset and the whole text.
+      const replaced = rule.replacement(match, ...(args.slice(0, -2) as string[]));
+      if (replaced === match) return match;
+      const start = Number(args.at(-2));
+      const end = start + match.length;
+      const before = source.slice(Math.max(0, start - NEARBY), start);
+      if (rule.exempt?.(match, before, source.slice(end, end + NEARBY))) return match;
+      counts.set(rule.class, (counts.get(rule.class) ?? 0) + 1);
       return markers.hide(replaced);
     });
   }
@@ -971,9 +1007,10 @@ const SENSITIVE_CAMEL_KEY =
 // nextPageToken marks a place in a list and opens nothing.
 const CURSOR_KEY = /(?:^|[a-z_-])(?:page|sync|continuation|cancellation)[_-]?token$/i;
 
-// A field a person fills in, where a number can be the whole secret. Numbers
-// beside "token" are counts, limits and expiry times.
-const PASSWORD_KEY = /(?:password|passwd|pwd|passphrase|passcode|secret)$/i;
+// A field a person fills in, or a one-time code, where a number can be the
+// whole secret. Numbers under a longer name with "token" in it are counts,
+// limits and expiry times.
+const PASSWORD_KEY = /(?:password|passwd|pwd|passphrase|passcode|secret|^token)$/i;
 
 function isSensitiveKey(key: string): boolean {
   return (
@@ -985,10 +1022,40 @@ function isNumericPassword(key: string, digits: string): boolean {
   return digits.length >= 4 && PASSWORD_KEY.test(key);
 }
 
-/** A lexer reports {"token":"identifier"}. A credential is longer or has digits. */
-function isLexerToken(key: string, value: string): boolean {
-  if (key !== 'token' || value.length >= 16) return false;
-  return !(value.length >= 8 && /\d/.test(value) && /[a-z]/i.test(value));
+// The kinds of token a lexer has. {"type":"bearer","token":…} is not one.
+const LEXER_TYPE =
+  /"type\\*"\s*:\s*\\*"(?:punct|ident|keyword|string|num|literal|operator|name|comment|template|reg|bool|null|jsx|eof|newline|indent|dedent|white|space|word|symbol|paren|brac|comma|colon|semi|tag|attr|delim|separator|int|float|char|var|func|const)/i;
+// What a language model reports next to a token of text.
+const MODEL_OUTPUT = /\btoken_(?:str|id)\b|\blogprobs?\b/;
+
+/** What shares an object with a match, out of the text on both sides of it. */
+function siblings(before: string, after: string): string {
+  return `${/[^{}]*$/.exec(before)?.[0] ?? ''} ${/^[^{}]*/.exec(after)?.[0] ?? ''}`;
+}
+
+/** One lowercase word that can be said aloud, which a random string rarely is. */
+function isLowercaseWord(value: string): boolean {
+  return /^[a-z]+$/.test(value) && /[aeiouy]/.test(value) && !/[^aeiouy]{5}/.test(value);
+}
+
+/**
+ * Whether a "token" field is a piece of text and no credential: a lexer reports
+ * {"token":"identifier"}, or something short beside a type. All digits, or
+ * digits with letters, are as likely to be a code that someone was sent.
+ */
+function isTextToken(match: string, before: string, after: string): boolean {
+  const value = /^\\*"token\\*"\s*:\s*\\*"([\s\S]{0,15}?)\\*"$/.exec(match)?.[1];
+  if (value === undefined) return false;
+  if (value.length < 4 || isLowercaseWord(value)) return true;
+  const nearby = siblings(before, after);
+  if (MODEL_OUTPUT.test(nearby)) return true;
+  if (/\d/.test(value) && /^\d+$|[a-z]/i.test(value)) return false;
+  return LEXER_TYPE.test(nearby);
+}
+
+/** The same for a token a language model reports by its number. */
+function isModelToken(match: string, before: string, after: string): boolean {
+  return /^\W*token\W/.test(match) && MODEL_OUTPUT.test(siblings(before, after));
 }
 
 function redactJsonField(
@@ -1001,7 +1068,7 @@ function redactJsonField(
   // Package names look like keys: "jwt-decode": "^4.0.0".
   const version =
     /^[~^]?\d+(?:\.\d+){1,3}(?:-(?:alpha|beta|canary|dev|next|pre|rc)(?:\.?\d+)*)?$/.test(value);
-  if (!isSensitiveKey(key) || CURSOR_KEY.test(key) || isLexerToken(key, value)) return match;
+  if (!isSensitiveKey(key) || CURSOR_KEY.test(key)) return match;
   const standsForValue = /pass/i.test(key) ? isPasswordPlaceholder : isPlaceholder;
   if (version || standsForValue(value, false)) return match;
   return `${open}[REDACTED:password_assignment]${close}`;
