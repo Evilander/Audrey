@@ -78,6 +78,13 @@ describe('outcomes Claude Code reports', () => {
     expect(outcome('claude-code', 'Bash', { stdout: '', backgroundTaskId: 'b1' })).toBe('unknown');
   });
 
+  it('does not count a command stopped halfway as a success or a failure', () => {
+    const stopped = { stdout: 'step 1 of 3', stderr: '', interrupted: true };
+    expect(outcome('claude-code', 'Bash', stopped)).toBe('unknown');
+    expect(outcome('claude-code', 'Bash', { ...stopped, exitCode: 137 })).toBe('unknown');
+    expect(outcome('claude-code', 'Bash', { ...stopped, interrupted: false })).toBe('succeeded');
+  });
+
   it('does not blame an action that was interrupted', () => {
     const failure = is_interrupt =>
       inferAutopilotOutcome(
@@ -115,7 +122,7 @@ describe('what an outcome leads to', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function call(id, tool_name, tool_input, tool_response) {
+  async function call(id, tool_name, tool_input, tool_response, host = 'codex') {
     const base = {
       session_id: 'session-1',
       cwd: join(directory, 'project'),
@@ -126,12 +133,12 @@ describe('what an outcome leads to', () => {
     const before = await runAutopilotHook(
       audrey,
       { hook_event_name: 'PreToolUse', ...base },
-      { host: 'codex' },
+      { host },
     );
     const after = await runAutopilotHook(
       audrey,
       { hook_event_name: 'PostToolUse', ...base, tool_response },
-      { host: 'codex' },
+      { host },
     );
     return { before, after };
   }
@@ -147,6 +154,29 @@ describe('what an outcome leads to', () => {
     expect({ ...recorded }).toEqual({ event_type: 'PostToolUse', outcome: 'unknown' });
     const { before } = await call('c2', 'Bash', command, output);
     expect(before.output).toEqual({});
+  });
+
+  it('keeps blocking a failed command after a retry the user stopped', async () => {
+    const deploy = { command: 'npm run deploy' };
+    const hook = input =>
+      runAutopilotHook(
+        audrey,
+        { session_id: 'session-1', cwd: join(directory, 'project'), ...input },
+        { host: 'claude-code' },
+      );
+    await call('c1', 'Bash', deploy, 'Exit code 1\nSTRIPE_KEY unset', 'claude-code');
+    await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'retry the deploy' });
+    const stopped = { stdout: 'step 1 of 3', interrupted: true };
+    const { before } = await call('c2', 'Bash', deploy, stopped, 'claude-code');
+    expect(before.output).toEqual({});
+
+    const again = await hook({
+      hook_event_name: 'PreToolUse',
+      tool_use_id: 'c3',
+      tool_name: 'Bash',
+      tool_input: deploy,
+    });
+    expect(again.output.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 
   it('remembers what a failed MCP call said', async () => {

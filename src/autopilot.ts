@@ -372,6 +372,8 @@ function reportedOutcome(
     if (exitCode === undefined) return undefined;
     return Number(exitCode) === 0 ? 'succeeded' : 'failed';
   }
+  // Stopped from outside, whatever status it was stopped with.
+  if (record.interrupted === true) return 'unknown';
   if (record.success === false || record.ok === false) return 'failed';
   const exitCode = number(record.exit_code) ?? number(record.exitCode);
   if (exitCode !== undefined && exitCode !== 0) return 'failed';
