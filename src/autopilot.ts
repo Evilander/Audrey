@@ -74,6 +74,8 @@ export interface AutopilotHookResult {
   capturedMemoryIds?: string[];
   learnedFailureId?: string;
   maintenanceRan?: boolean;
+  /** What Guard made of the action behind a PreToolUse output. */
+  guard?: ControllerGuardResult;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -860,22 +862,7 @@ function promptAcknowledgesRetry(prompt: string): boolean {
   );
 }
 
-function updateRetryIntent(
-  audrey: Audrey,
-  prompt: string,
-  payload: JsonRecord,
-  options: AutopilotHookOptions,
-): void {
-  const key = retryIntentKey(audrey, payload, options.host);
-  if (!key) return;
-  if (!promptAcknowledgesRetry(prompt)) {
-    audrey.db.prepare('DELETE FROM audrey_config WHERE key = ?').run(key);
-    return;
-  }
-  const value = JSON.stringify({
-    createdAt: (options.now ?? new Date()).toISOString(),
-    turnId: text(payload.turn_id),
-  });
+function saveConfig(audrey: Audrey, key: string, value: JsonRecord): void {
   audrey.db
     .prepare(
       `
@@ -883,7 +870,137 @@ function updateRetryIntent(
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `,
     )
-    .run(key, value);
+    .run(key, JSON.stringify(value));
+}
+
+function dropConfig(audrey: Audrey, key: string): void {
+  audrey.db.prepare('DELETE FROM audrey_config WHERE key = ?').run(key);
+}
+
+/**
+ * Reads what the user's own words allow the next action: a retry of what
+ * failed, or the one action that waits for their approval. It holds until they
+ * write something else, and an approval for one use.
+ */
+function updateUserIntent(
+  audrey: Audrey,
+  prompt: string,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+  mayApprove: boolean,
+): void {
+  const key = retryIntentKey(audrey, payload, options.host);
+  const requestKey = approvalRequestKey(audrey, payload, options.host);
+  if (!key || !requestKey) return;
+  const requests = approvalRequests(audrey, payload, options);
+  if (requests.length > 0) dropConfig(audrey, requestKey);
+  const retry = promptAcknowledgesRetry(prompt);
+  // A "yes" to several requests does not say which. The next one asks again.
+  const [request] = requests.length === 1 && mayApprove ? requests : [];
+  const approved = request && promptApproves(prompt, request.words) ? request.action : undefined;
+  if (!retry && approved === undefined) {
+    dropConfig(audrey, key);
+    return;
+  }
+  saveConfig(audrey, key, {
+    createdAt: (options.now ?? new Date()).toISOString(),
+    turnId: text(payload.turn_id),
+    retry,
+    ...(approved === undefined ? {} : { approved }),
+  });
+}
+
+interface ApprovalRequest {
+  /** Hash of the action as the host gave it. */
+  action: string;
+  /** Hashes of the words the action and its rules are made of. */
+  words: string[];
+}
+
+const MAX_APPROVAL_REQUESTS = 8;
+const wordHash = (word: string): string => sha256(word).slice(0, 16);
+const wordsOf = (value: string): string[] => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+
+function approvalRequestKey(
+  audrey: Audrey,
+  payload: JsonRecord,
+  host: AutopilotHost,
+): string | undefined {
+  return retryIntentKey(audrey, payload, host)?.replace(/^\w+/, 'autopilot_approval_request');
+}
+
+/** The actions of this session that wait for the user to approve them. */
+function approvalRequests(
+  audrey: Audrey,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+): ApprovalRequest[] {
+  const key = approvalRequestKey(audrey, payload, options.host);
+  if (!key) return [];
+  const row = audrey.db.prepare('SELECT value FROM audrey_config WHERE key = ?').get(key) as
+    { value: string } | undefined;
+  const record = parsedRecord(row?.value);
+  const age = (options.now ?? new Date()).getTime() - Date.parse(text(record.createdAt) ?? '');
+  const current = Number.isFinite(age) && age <= RETRY_INTENT_TTL_MS;
+  return current && Array.isArray(record.requests) ? (record.requests as ApprovalRequest[]) : [];
+}
+
+function requestApproval(
+  audrey: Audrey,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+  action: ActionSummary,
+  rules: string[],
+): void {
+  const key = approvalRequestKey(audrey, payload, options.host);
+  if (!key) return;
+  const others = approvalRequests(audrey, payload, options).filter(
+    request => request.action !== action.rawActionHash,
+  );
+  const words = [action.action, ...rules].flatMap(wordsOf).map(wordHash);
+  const request = { action: action.rawActionHash, words: [...new Set(words)] };
+  saveConfig(audrey, key, {
+    createdAt: (options.now ?? new Date()).toISOString(),
+    requests: [...others, request].slice(-MAX_APPROVAL_REQUESTS),
+  });
+}
+
+const AGREES =
+  /^(?:(?:please|ok|okay|sure) )?(?:yes|yep|yeah|y|approved?|agreed|granted|confirmed|allowed?|go ahead|go for it|do it|do that|proceed|please do|you (?:may|can)|you have (?:my )?(?:ok|approval|permission)|permission granted|i (?:approve|agree|allow)|run it|retry|re-?run|try (?:it |that )?again|lgtm)\b/;
+// Said alone, or with nothing but words about the action, these agree as well.
+// "OK, now look at the tests" does not.
+const ASSENTS = /^(?:ok|okay|k|sure|fine|alright|all right)\b/;
+const HOLDS_BACK =
+  /\b(?:no|nope|not|never|don'?t|cannot|can'?t|won'?t|stop|wait|hold|cancel|abort|deny|denied|refuse|instead|unless|except|but|until|later|before|after|first|only|if|maybe)\b|\?/;
+const AGREEMENT_FILLER = new Set(
+  (
+    'yes yep yeah y ok okay k sure fine alright all right approve approved agree agreed granted ' +
+    'confirmed allow allowed go ahead for it do that this proceed please you may can have my ' +
+    'approval permission i am run retry rerun re try again lgtm the a an to with and now then ' +
+    'thanks thank just me action command'
+  ).split(' '),
+);
+
+/**
+ * Whether the user's answer agrees to the action they were asked about. It has
+ * to open with a yes and speak of nothing else in that breath: "yes, push" does
+ * for a push, "yes publish" does not. Anything that holds back is a no.
+ */
+function promptApproves(prompt: string, words: string[]): boolean {
+  const answer = compact(prompt, 2000)
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'");
+  if (HOLDS_BACK.test(answer)) return false;
+  const known = new Set(words);
+  const isAbout = (clause: string): boolean =>
+    wordsOf(clause).every(word => AGREEMENT_FILLER.has(word) || known.has(wordHash(word)));
+  const clauses = answer
+    .split(/[.,;:!]+/)
+    .map(clause => clause.trim())
+    .filter(Boolean);
+  const [first = ''] = clauses;
+  if (AGREES.test(first)) return isAbout(first);
+  return ASSENTS.test(first) && clauses.every(isAbout);
 }
 
 function directRetryAcknowledgement(payload: JsonRecord): boolean {
@@ -902,9 +1019,21 @@ function hasRetryIntent(
   if (directRetryAcknowledgement(payload)) return true;
   const key = retryIntentKey(audrey, payload, options.host);
   if (!key) return false;
+  const intent = userIntent(audrey, key, payload, options);
+  return intent !== undefined && intent.retry !== false;
+}
+
+/** What the user's last words allow, unless they are too old or about another turn. */
+function userIntent(
+  audrey: Audrey,
+  key: string,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+): JsonRecord | undefined {
   const row = audrey.db.prepare('SELECT value FROM audrey_config WHERE key = ?').get(key) as
     { value: string } | undefined;
-  const intent = parsedRecord(row?.value);
+  if (!row) return undefined;
+  const intent = parsedRecord(row.value);
   const createdAt = text(intent.createdAt);
   const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN;
   const currentMs = (options.now ?? new Date()).getTime();
@@ -913,9 +1042,24 @@ function hasRetryIntent(
   const stale = !Number.isFinite(createdMs) || currentMs - createdMs > RETRY_INTENT_TTL_MS;
   const wrongTurn = Boolean(storedTurn && currentTurn && storedTurn !== currentTurn);
   if (stale || wrongTurn) {
-    audrey.db.prepare('DELETE FROM audrey_config WHERE key = ?').run(key);
-    return false;
+    dropConfig(audrey, key);
+    return undefined;
   }
+  return intent;
+}
+
+/** Uses up the user's approval of this very action, if they gave it. */
+function takeApproval(
+  audrey: Audrey,
+  payload: JsonRecord,
+  options: AutopilotHookOptions,
+  action: ActionSummary,
+): boolean {
+  const key = retryIntentKey(audrey, payload, options.host);
+  const intent = key ? userIntent(audrey, key, payload, options) : undefined;
+  if (!key || intent?.approved !== action.rawActionHash) return false;
+  if (intent.retry === true) saveConfig(audrey, key, { ...intent, approved: undefined });
+  else dropConfig(audrey, key);
   return true;
 }
 
@@ -994,7 +1138,10 @@ async function contextForHook(
   // the turn would otherwise store a memory or lift a block, which is rare; the
   // recent part when only a packet depends on it; none of it otherwise.
   const changesState =
-    turn !== undefined && (statements.length > 0 || promptAcknowledgesRetry(turn.text));
+    turn !== undefined &&
+    (statements.length > 0 ||
+      promptAcknowledgesRetry(turn.text) ||
+      approvalRequests(audrey, payload, options).length > 0);
   const scheduled =
     turn !== undefined &&
     !turn.automatic &&
@@ -1009,7 +1156,9 @@ async function contextForHook(
     );
   }
 
-  if (turn && !automatic) updateRetryIntent(audrey, turn.text, payload, options);
+  if (turn && !automatic) {
+    updateUserIntent(audrey, turn.text, payload, options, turn.origin !== 'headless');
+  }
   const capturedMemoryIds = await captureStatements(audrey, statements, payload, options.host);
   audrey.observeTool({
     event,
@@ -1123,20 +1272,45 @@ function guardExplanation(result: ControllerGuardResult): string {
 }
 
 // Claude Code shows its reason to the user in a permission prompt. Codex cannot
-// ask, and lets the call through if a hook tries, so there the agent is told.
-const APPROVAL_REQUEST: Record<AutopilotHost, string> = {
-  'claude-code': 'Audrey: this action needs your approval under a rule you set.',
-  codex:
-    'Audrey: a rule the user set needs their approval for this action. Unless they have already agreed to it, stop and ask them first.',
+// ask, and lets the call through if a hook tries, so there it goes to the agent.
+const APPROVAL_REQUEST: Record<AutopilotHost, Record<'approval' | 'unread', string>> = {
+  'claude-code': {
+    approval: 'Audrey: this action needs your approval under a rule you set.',
+    unread:
+      'Audrey: part of this command could not be read, so it may break a rule you set. Approve it only if you know what it runs.',
+  },
+  codex: {
+    approval:
+      'Audrey: a rule the user set needs their approval for this action, so it did not run. Tell them exactly what it does and ask. If they answer yes, run the same action again.',
+    unread:
+      'Audrey: part of this command could not be read, so it may break a rule the user set, and it did not run. Write it out in full, without eval, variables or code built at run time. Or tell the user exactly what it does and ask; if they answer yes, run the same action again.',
+  },
 };
 
-function approvalRequest(result: ControllerGuardResult, host: AutopilotHost): string {
-  const rules = result.warnings.filter(warning => warning.needs_approval);
+/** The reason that goes with an action a rule holds until the user agrees. */
+function approvalRequest(warnings: ControllerGuardResult['warnings'], host: AutopilotHost): string {
+  const rules = warnings.filter(warning => warning.needs_approval);
+  const kind = rules.every(rule => rule.unread) ? 'unread' : 'approval';
   return [
-    APPROVAL_REQUEST[host],
+    APPROVAL_REQUEST[host][kind],
     ...rules.slice(0, 3).map(rule => `- ${compact(rule.message, 220)}`),
-    `Evidence: ${rules.map(rule => rule.evidence_id).join(', ')} (\`audrey rules\` lists and removes rules)`,
+    `Evidence: ${rules.map(rule => rule.evidence_id).join(', ')} (\`audrey rules\` lists the rules)`,
   ].join('\n');
+}
+
+function permission(decision: 'ask' | 'deny', reason: string): Record<string, unknown> {
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: decision,
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+/** The PreToolUse output that denies an action for what Guard found. */
+export function guardDenial(result: ControllerGuardResult): Record<string, unknown> {
+  return permission('deny', guardExplanation(result));
 }
 
 function updateReceiptCorrelation(
@@ -1219,21 +1393,20 @@ async function guardBeforeHook(
       shellCommand: action.shellCommand,
       actionDigest: action.rawActionHash,
       tool,
-      cwd: text(payload.cwd) ?? process.cwd(),
+      cwd,
       files: action.files,
       sessionId: sessionId(payload),
       signatures: action.signatures,
       acknowledgePriorFailure: retryAcknowledged,
     },
-    {
-      scope: options.scope ?? 'agent',
-      projectNamespace: options.scope === 'shared' ? undefined : payloadProjectNamespace(payload),
-    },
+    { scope: options.scope ?? 'agent', projectNamespace: namespace },
   );
-  // The user can agree to this one, and then the outcome has to be recordable:
-  // a receipt that says "block" accepts no success.
   const needsApproval = checked.needsApproval === true;
-  const result: ControllerGuardResult = needsApproval ? { ...checked, decision: 'warn' } : checked;
+  const canAsk = options.host === 'claude-code';
+  const mayRun = needsApproval && (canAsk || takeApproval(audrey, payload, options, action));
+  // Where the user agrees to it, the outcome has to be recordable: a receipt
+  // that says "block" accepts no success.
+  const result: ControllerGuardResult = mayRun ? { ...checked, decision: 'warn' } : checked;
   if (retryAcknowledged && /prior failure acknowledged/i.test(result.summary)) {
     consumeRetryIntent(audrey, payload, options.host);
   }
@@ -1247,50 +1420,33 @@ async function guardBeforeHook(
       action.rawActionHash,
       result,
     );
-  if (needsApproval && options.host === 'claude-code') {
-    return {
-      event: 'PreToolUse',
-      output: {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'ask',
-          permissionDecisionReason: approvalRequest(result, options.host),
-        },
-      },
-      ...(receiptId ? { receiptId } : {}),
-    };
-  }
-  if (needsApproval) {
-    // A host that cannot ask the user is told to, whatever the cautions setting says.
-    return {
-      event: 'PreToolUse',
-      output: hookContext('PreToolUse', approvalRequest(result, options.host)),
-      ...(receiptId ? { receiptId } : {}),
-    };
-  }
+  const answer = (output: Record<string, unknown>): AutopilotHookResult => ({
+    event: 'PreToolUse',
+    output,
+    ...(receiptId ? { receiptId } : {}),
+    guard: result,
+  });
   if (result.decision === 'block') {
     if (receiptId)
       audrey.db.prepare("UPDATE memory_events SET outcome = 'blocked' WHERE id = ?").run(receiptId);
-    return {
-      event: 'PreToolUse',
-      output: {
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: guardExplanation(result),
-        },
-      },
-      ...(receiptId ? { receiptId } : {}),
-    };
+    if (!needsApproval) return answer(guardDenial(result));
+    const rules = result.warnings.filter(warning => warning.needs_approval);
+    requestApproval(
+      audrey,
+      payload,
+      options,
+      action,
+      rules.map(rule => rule.message),
+    );
+    return answer(permission('deny', approvalRequest(result.warnings, options.host)));
+  }
+  if (needsApproval) {
+    return answer(canAsk ? permission('ask', approvalRequest(result.warnings, options.host)) : {});
   }
   if (result.decision === 'warn' && guardCautionsEnabled()) {
-    return {
-      event: 'PreToolUse',
-      output: hookContext('PreToolUse', guardExplanation(result)),
-      ...(receiptId ? { receiptId } : {}),
-    };
+    return answer(hookContext('PreToolUse', guardExplanation(result)));
   }
-  return { event: 'PreToolUse', output: {}, ...(receiptId ? { receiptId } : {}) };
+  return answer({});
 }
 
 interface ExistingAutopilotOutcome {

@@ -730,12 +730,12 @@ describe('must-follow rules at the PreToolUse hook', () => {
     expect((await proposeCall('Read', { file_path: join(PROJECT, 'a.ts') })).denied).toBe(false);
   });
 
-  it('tells a host that cannot ask to get the approval first', async () => {
+  it('denies it on a host that cannot ask, and has the agent ask instead', async () => {
     await typeRule('From now on, never push without asking me first.');
     const told = await propose('git push', 'codex');
-    expect(told.decision).toBe('allowed');
-    expect(told.context).toMatch(/stop and ask them first/);
-    expect(told.context).toContain('never push without asking me first');
+    expect(told.decision).toBe('deny');
+    expect(told.reason).toMatch(/Tell them exactly what it does and ask/);
+    expect(told.reason).toContain('never push without asking me first');
   });
 
   it('does not offer for approval what another reason still blocks', async () => {

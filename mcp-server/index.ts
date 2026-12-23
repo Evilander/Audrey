@@ -36,6 +36,7 @@ import {
   applyHookTimeoutBudget,
   escapeMemoryMarkup,
   guardCautionsEnabled,
+  guardDenial,
   MEMORY_TRUST_NOTICE,
   resolvePacketMode,
 } from '../src/autopilot.js';
@@ -4312,33 +4313,6 @@ function guardDisplayDecision(result: GuardCliResult): 'allow' | 'warn' | 'block
   return 'allow';
 }
 
-function summarizeToolInput(
-  payload: Record<string, unknown>,
-  tool: string,
-): {
-  action: string;
-  command?: string;
-  files?: string[];
-} {
-  const input =
-    payload.tool_input && typeof payload.tool_input === 'object'
-      ? (payload.tool_input as Record<string, unknown>)
-      : {};
-  const command = typeof input.command === 'string' ? input.command : undefined;
-  const fileFields = ['file_path', 'path', 'notebook_path'];
-  const files = fileFields
-    .map(field => input[field])
-    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
-  if (command) return { action: command, command, files };
-  const description = typeof input.description === 'string' ? input.description : undefined;
-  if (description) return { action: `${tool}: ${description}`, files };
-  const compactInput = JSON.stringify(input);
-  return {
-    action: compactInput && compactInput !== '{}' ? `${tool} ${compactInput}` : `Use ${tool}`,
-    files,
-  };
-}
-
 async function readHookPayload(): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
@@ -4596,44 +4570,6 @@ async function autopilotHookCli(): Promise<void> {
   }
 }
 
-function formatHookReason(result: GuardCliResult): string {
-  const recommendations = result.recommended_actions.slice(0, 3);
-  return [
-    result.summary,
-    recommendations.length > 0 ? `Recommended: ${recommendations.join(' ')}` : '',
-    result.evidence_ids.length > 0 ? `Evidence: ${result.evidence_ids.slice(0, 5).join(', ')}` : '',
-  ]
-    .filter(Boolean)
-    .map(line => escapeMemoryMarkup(line.replace(/\s+/g, ' ')))
-    .join('\n');
-}
-
-function formatPreToolUseHookOutput(
-  result: GuardCliResult,
-  failOnWarn: boolean,
-): Record<string, unknown> {
-  const decision = guardDisplayDecision(result);
-  const shouldDeny = decision === 'block' || (failOnWarn && decision === 'warn');
-  if (shouldDeny) {
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: formatHookReason(result),
-      },
-    };
-  }
-  if (decision === 'warn' && guardCautionsEnabled()) {
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        additionalContext: formatHookReason(result),
-      },
-    };
-  }
-  return {};
-}
-
 function formatGuardDecision(
   result: GuardCliResult,
   identity: CliAgent,
@@ -4691,6 +4627,37 @@ function formatGuardDecision(
   return lines.join('\n');
 }
 
+/**
+ * Answers a PreToolUse payload the way the installed hook does, by asking the
+ * same code. `--fail-on-warn` also denies what that would only caution about.
+ */
+async function guardHookOutput(
+  audrey: Audrey,
+  payload: Record<string, unknown>,
+  args: ReturnType<typeof parseGuardArgs>,
+  cwd: string,
+): Promise<Record<string, unknown>> {
+  const { tool_input: input } = payload;
+  const { output, guard } = await runAutopilotHook(
+    audrey,
+    {
+      ...payload,
+      cwd,
+      ...(typeof payload.tool_name === 'string' ? {} : { tool_name: args.tool }),
+      ...(args.files.length > 0
+        ? {
+            tool_input: { ...(input && typeof input === 'object' ? input : {}), files: args.files },
+          }
+        : {}),
+      ...(args.sessionId ? { session_id: args.sessionId } : {}),
+      ...(args.acknowledgePriorFailure ? { acknowledge_prior_failure: true } : {}),
+    },
+    { host: 'claude-code', expectedEvent: 'PreToolUse' },
+  );
+  const cautions = guard?.decision === 'warn' && !guard.needsApproval;
+  return args.failOnWarn && cautions ? guardDenial(guard) : output;
+}
+
 async function guardCli(): Promise<void> {
   const args = parseGuardArgs(process.argv.slice(3));
   if (!args.action && !args.hook) {
@@ -4698,13 +4665,7 @@ async function guardCli(): Promise<void> {
     process.exit(2);
   }
   const hookPayload = args.hook ? await readHookPayload() : null;
-  const hookTool =
-    hookPayload && typeof hookPayload.tool_name === 'string' ? hookPayload.tool_name : undefined;
-  const hookSessionId =
-    hookPayload && typeof hookPayload.session_id === 'string' ? hookPayload.session_id : undefined;
   const hookCwd = hookPayload && typeof hookPayload.cwd === 'string' ? hookPayload.cwd : undefined;
-  const hookSummary = hookPayload ? summarizeToolInput(hookPayload, hookTool ?? args.tool) : null;
-
   const cwd = resolve(args.cwd ?? hookCwd ?? process.cwd());
 
   const dataDir = resolveDataDir(process.env);
@@ -4713,32 +4674,29 @@ async function guardCli(): Promise<void> {
   const audrey = new Audrey({ dataDir, agent: identity.agent, embedding });
 
   try {
-    const result = await audrey.beforeAction(hookSummary?.action ?? args.action, {
-      tool: hookTool ?? args.tool,
-      sessionId: args.sessionId ?? hookSessionId,
+    if (hookPayload) {
+      console.log(JSON.stringify(await guardHookOutput(audrey, hookPayload, args, cwd)));
+      return;
+    }
+    const result = await audrey.beforeAction(args.action, {
+      tool: args.tool,
+      sessionId: args.sessionId,
       cwd,
       projectNamespace: projectNamespace(cwd),
-      files:
-        args.files.length > 0
-          ? args.files
-          : hookSummary?.files?.length
-            ? hookSummary.files
-            : undefined,
-      strict: args.strict || args.failOnWarn || args.hook,
+      files: args.files.length > 0 ? args.files : undefined,
+      strict: args.strict || args.failOnWarn,
       recordEvent: true,
       includeCapsule: args.includeCapsule || args.explain,
       acknowledgePriorFailure: args.acknowledgePriorFailure,
     });
 
-    if (args.hook) {
-      console.log(JSON.stringify(formatPreToolUseHookOutput(result, args.failOnWarn)));
-    } else if (args.json) {
+    if (args.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
       console.log(formatGuardDecision(result, identity, { explain: args.explain }));
     }
     const display = guardDisplayDecision(result);
-    if (!args.hook && (display === 'block' || (args.failOnWarn && display === 'warn'))) {
+    if (display === 'block' || (args.failOnWarn && display === 'warn')) {
       process.exitCode = 2;
     }
   } finally {
