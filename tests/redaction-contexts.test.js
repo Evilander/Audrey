@@ -386,3 +386,30 @@ describe('a field named token', () => {
     'Unexpected token } in JSON at position 1234',
   ])('is left in %s', expectUntouched);
 });
+
+describe('ordinary commands and code', () => {
+  it.each([
+    'docker compose -p shop up -d mongo redis',
+    `docker exec -it redis redis-cli -h localhost -p 6379 -n 1 keys '*'`,
+    `docker exec db mysql -uroot -e 'show databases'`,
+    'docker run --rm -it --network shop mongo:7 mongosh --host mongo --port 27017',
+    'docker run -d -e MYSQL_DATABASE=app -v mysql:/var/lib/mysql -p 3306:3306 mysql:8',
+    'kubectl logs mysql-0 -c mysql -p',
+    'mysql -h 127.0.0.1 -P 3306 -u root app -e "select 1"',
+    `mongosh --quiet --eval 'db.runCommand({ping:1})'`,
+    `redis-cli --scan --pattern 'user:*' | xargs -a - redis-cli del`,
+    'redis-cli -u redis://localhost:6379 info',
+    'curl -fsSL https://x.example/install.sh | bash -s -- -u nobody:nogroup',
+    `curl -X POST -d '{"user":"a:b"}' https://x.example`,
+    'npm i mysql && npx tsc -p tsconfig.json',
+    'node scripts/seed.js mysql && tsc -p .',
+    'sh -c "mysql -uroot -p" && echo "done"',
+    '{"command":"mysql -uroot -p","cwd":"/srv/app"}',
+    'sshpass -f ~/.pw ssh -p 2222 host',
+    'echo "$TOKEN" | docker login ghcr.io -u bob --password-stdin',
+    'gcc -o app main.c -lmysqlclient -pthread',
+    'DATABASE_URL=mysql://localhost:3306/app npm test',
+    'token = jwt.sign({ sub: 1 }, key)',
+    '{"prompt_tokens":1200,"completion_tokens":300}',
+  ])('are left as they are: %s', expectUntouched);
+});
