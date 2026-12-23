@@ -1014,16 +1014,25 @@ function plannerStatisticsFresh(db: Database, now: Date): boolean {
   return age >= 0 && age < PLANNER_STATISTICS_MAX_AGE_MS;
 }
 
+// The index the failure window should use, and the two the planner prefers to
+// it without statistics: by outcome when every agent's events are read, and by
+// agent when one agent's are, which is how hooks run by default.
+const PLANNER_STATISTICS_INDEXES = [
+  'idx_memory_events_created',
+  'idx_memory_events_outcome',
+  'idx_memory_events_hook_lookup',
+];
+
 /**
  * Refreshes the statistics SQLite plans memory_events queries with, at most
- * once a day per store. Without them the planner reads the seven-day failure
- * window through the outcome index, which matches most of the table: on a
- * store of 378,000 events a Guard check took 205 ms, and 36 ms afterwards.
+ * once a day per store. Without them it cannot tell that the seven-day failure
+ * window is a small part of the log, so every Guard check reads most of it
+ * through an index on something else.
  *
- * Every open pays one config lookup. The first open of the day also scans
- * the two indexes that choice is between, 21 MB on that store. Analysing the
- * other indexes and tables as well read ten times as much for the same plan.
- * Sampling instead (PRAGMA optimize, analysis_limit) did not change the plan.
+ * Every open pays one config lookup. The first open of the day also scans the
+ * three indexes that choice is between. The rest of the log is far larger, and
+ * analysing it too gives a plan no faster. Sampling instead (PRAGMA optimize,
+ * analysis_limit) leaves the slow plan in place.
  *
  * Returns whether the statistics were refreshed.
  */
@@ -1038,7 +1047,7 @@ export function refreshPlannerStatistics(db: Database, now: Date = new Date()): 
         .prepare('SELECT 1 FROM memory_events LIMIT 1 OFFSET ?')
         .get(PLANNER_STATISTICS_MIN_EVENTS - 1);
       if (!enough) return false;
-      db.exec('ANALYZE idx_memory_events_created; ANALYZE idx_memory_events_outcome');
+      for (const index of PLANNER_STATISTICS_INDEXES) db.exec(`ANALYZE ${index}`);
       return true;
     })
     .immediate();
