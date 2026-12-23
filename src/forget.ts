@@ -7,7 +7,14 @@ import type {
   PurgeResult,
 } from './types.js';
 import { assertEmbedding, MockEmbeddingProvider } from './embedding.js';
-import { clearEventText, quotesMemory, type DeletedMemory } from './event-text.js';
+import { requestLogTruncation, truncateRequestedLog } from './db.js';
+import {
+  clearEventText,
+  holdsPassage,
+  quotesMemory,
+  repeatsExcerpt,
+  type DeletedMemory,
+} from './event-text.js';
 import { generateId } from './ulid.js';
 import { requireAgent, safeJsonParse } from './utils.js';
 import { deleteFTSEpisode, deleteFTSSemantic, deleteFTSProcedure } from './fts.js';
@@ -17,9 +24,11 @@ interface IdRow {
   id: string;
 }
 
-interface DerivedRow {
-  id: string;
+interface ContentRow extends IdRow {
   content: string;
+}
+
+interface DerivedRow extends ContentRow {
   evidence_episode_ids: string | null;
 }
 
@@ -34,6 +43,11 @@ const MEMORY_TYPES: Record<MemoryTable, MemoryType> = {
   episodes: 'episodic',
   semantics: 'semantic',
   procedures: 'procedural',
+};
+const DEAD_ROW: Record<MemoryTable, string> = {
+  episodes: 'superseded_by IS NOT NULL',
+  semantics: "state IN ('superseded', 'dormant', 'rolled_back')",
+  procedures: "state IN ('superseded', 'dormant', 'rolled_back')",
 };
 const REMOVE_TEXT = {
   episodes: deleteFTSEpisode,
@@ -150,7 +164,7 @@ function otherEvidence(row: DerivedRow, episodeId: string): string[] {
 /**
  * SQLite and FTS5 leave deleted content on their pages until something else
  * overwrites it. Zero it while a purge runs, then empty the write-ahead log,
- * which still holds the pages as they were.
+ * as the purge asked in its own transaction.
  */
 function overwritingDeleted<T>(db: Database, run: () => T): T {
   const previous = Number(db.pragma('secure_delete', { simple: true }));
@@ -161,12 +175,12 @@ function overwritingDeleted<T>(db: Database, run: () => T): T {
   } finally {
     db.pragma(`secure_delete = ${previous === 2 ? 'FAST' : previous}`);
   }
-  // A caller still inside its own transaction empties the log when it ends.
+  // Inside a caller's transaction the log cannot be emptied yet.
   if (!db.inTransaction) {
     try {
-      db.pragma('wal_checkpoint(TRUNCATE)');
+      truncateRequestedLog(db);
     } catch {
-      // Another connection is reading. SQLite overwrites the log as it wraps.
+      // The purge is done, and the request stays for the next open.
     }
   }
   return result;
@@ -204,17 +218,26 @@ function purgeEpisode(
 
 /**
  * Forgetting an episode keeps the row but must stop its text being shown. A
- * derived row that quotes the episode, or that has no other live evidence,
- * is that text under another id, so it is retired the same way. A principle
- * in its own words that other episodes still support stays.
+ * derived row that repeats any of it, or that has no other live evidence, is
+ * that text under another id, so it is retired the same way. A principle in
+ * its own words, or in words the other episodes also use, stays.
  */
 function retireDerivedText(db: Database, episode: DeletedMemory): void {
   const survivors = new Set<string>();
-  const live = db.prepare('SELECT 1 FROM episodes WHERE id = ? AND superseded_by IS NULL');
+  const live = db.prepare(
+    'SELECT id, content FROM episodes WHERE id = ? AND superseded_by IS NULL',
+  );
   for (const table of ['semantics', 'procedures'] as const) {
     for (const row of derivedRows(db, table, episode.id)) {
-      const others = otherEvidence(row, episode.id).filter(id => live.get(id));
-      if (others.length > 0 && !quotesMemory(row.content, episode)) continue;
+      const others = otherEvidence(row, episode.id).flatMap(id => live.all(id) as ContentRow[]);
+      const kept = others.map(other => other.content);
+      if (
+        others.length > 0 &&
+        !quotesMemory(row.content, episode) &&
+        !repeatsExcerpt(row.content, episode, kept)
+      ) {
+        continue;
+      }
       const retired = db
         .prepare(
           `UPDATE ${table} SET state = 'superseded'
@@ -224,10 +247,25 @@ function retireDerivedText(db: Database, episode: DeletedMemory): void {
       if (!retired) continue;
       recordDeletion(db, table, row.id, 'forget', { causeId: episode.id });
       removeFromIndexes(db, table, row.id);
-      for (const id of others) survivors.add(id);
+      for (const { id } of others) survivors.add(id);
     }
   }
   requeueEvidence(db, survivors);
+}
+
+const MAX_HOLDERS = 20;
+
+/** Live memories that repeat a deleted one, which deleting it did not touch. */
+function otherHolders(db: Database, memory: DeletedMemory): string[] {
+  return MEMORY_TABLES.flatMap(
+    table =>
+      db
+        .prepare(`SELECT id, content FROM ${table} WHERE NOT (${DEAD_ROW[table]})`)
+        .all() as ContentRow[],
+  )
+    .filter(row => quotesMemory(row.content, memory))
+    .slice(0, MAX_HOLDERS)
+    .map(row => row.id);
 }
 
 function requeueEvidence(db: Database, survivors: Set<string>): void {
@@ -276,27 +314,28 @@ export function forgetMemory(
       clearEventText(db, [memory, ...(purge ? derivedText(db, table, id) : [])], {
         errorsOnly: !purge,
       }).get(id) ?? 0;
+    const result: ForgetResult = { id, type, purged: purge };
+    if (purge) requestLogTruncation(db);
     if (purge && table === 'episodes') {
       const cascaded = purgeEpisode(db, id, cleared);
-      return {
-        id,
-        type,
-        purged: true,
-        cascadedSemantics: cascaded.semantics,
-        cascadedProcedures: cascaded.procedures,
-      };
-    }
-    recordDeletion(db, table, id, purge ? 'purge' : 'forget', { eventsCleared: cleared });
-    if (purge) {
-      purgeRow(db, table, id);
+      result.cascadedSemantics = cascaded.semantics;
+      result.cascadedProcedures = cascaded.procedures;
     } else {
-      // Soft forget keeps the source row; its text is only stored, not shown.
-      const change = table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
-      db.prepare(`UPDATE ${table} SET ${change} WHERE id = ?`).run(id);
-      removeFromIndexes(db, table, id);
-      if (table === 'episodes') retireDerivedText(db, memory);
+      recordDeletion(db, table, id, purge ? 'purge' : 'forget', { eventsCleared: cleared });
+      if (purge) {
+        purgeRow(db, table, id);
+      } else {
+        // Soft forget keeps the source row; its text is only stored, not shown.
+        const change =
+          table === 'episodes' ? "superseded_by = 'forgotten'" : "state = 'superseded'";
+        db.prepare(`UPDATE ${table} SET ${change} WHERE id = ?`).run(id);
+        removeFromIndexes(db, table, id);
+        if (table === 'episodes') retireDerivedText(db, memory);
+      }
     }
-    return { id, type, purged: purge };
+    const alsoHeldBy = otherHolders(db, memory);
+    if (alsoHeldBy.length > 0) result.alsoHeldBy = alsoHeldBy;
+    return result;
   });
 
   return purge ? overwritingDeleted(db, performForget.immediate) : performForget.immediate();
@@ -362,15 +401,53 @@ export function retireReadOnlyProbeFailures(db: Database): number {
 }
 
 function deadRows(db: Database, table: MemoryTable): IdRow[] {
-  const dead =
-    table === 'episodes'
-      ? 'superseded_by IS NOT NULL'
-      : "state IN ('superseded', 'dormant', 'rolled_back')";
-  return db.prepare(`SELECT id FROM ${table} WHERE ${dead}`).all() as IdRow[];
+  return db.prepare(`SELECT id FROM ${table} WHERE ${DEAD_ROW[table]}`).all() as IdRow[];
 }
 
-// Bounds the memory one pass over the event log needs for its search index.
+/**
+ * Whether a memory that is staying states a passage too. A correction usually
+ * repeats most of what it replaced, and that part is still true.
+ */
+function statedByLiveMemory(db: Database, going: Map<string, unknown>): (text: string) => boolean {
+  const holders = MEMORY_TABLES.map(table =>
+    db.prepare(
+      `SELECT id, content FROM ${table} WHERE NOT (${DEAD_ROW[table]}) AND instr(content, ?) > 0`,
+    ),
+  );
+  const answers = new Map<string, boolean>();
+  return text => {
+    const known = answers.get(text);
+    if (known !== undefined) return known;
+    const stated = holders.some(holder =>
+      (holder.all(text) as ContentRow[]).some(
+        row => !going.has(row.id) && holdsPassage(row.content, text),
+      ),
+    );
+    answers.set(text, stated);
+    return stated;
+  };
+}
+
+// Bounds the memory one pass over the event log needs for its search index,
+// which has an entry for every character. Notes run from ten to 50,000 of them.
 const EVENT_TEXT_BATCH = 200;
+const EVENT_TEXT_BATCH_CHARS = 500_000;
+
+function* eventTextBatches(memories: Iterable<DeletedMemory>): Generator<DeletedMemory[]> {
+  let batch: DeletedMemory[] = [];
+  let chars = 0;
+  for (const memory of memories) {
+    const full = batch.length >= EVENT_TEXT_BATCH;
+    if (batch.length > 0 && (full || chars + memory.content.length > EVENT_TEXT_BATCH_CHARS)) {
+      yield batch;
+      batch = [];
+      chars = 0;
+    }
+    batch.push(memory);
+    chars += memory.content.length;
+  }
+  if (batch.length > 0) yield batch;
+}
 
 function clearDeadEventText(db: Database): Map<string, number> {
   const memories = new Map<string, DeletedMemory>();
@@ -381,16 +458,18 @@ function clearDeadEventText(db: Database): Map<string, number> {
     }
   }
   const cleared = new Map([...memories.keys()].map(id => [id, 0]));
-  const waiting = [...memories.values()];
-  while (waiting.length > 0) {
-    const pass = clearEventText(db, waiting.splice(0, EVENT_TEXT_BATCH));
-    for (const [id, count] of pass) cleared.set(id, count);
+  const statedElsewhere = statedByLiveMemory(db, memories);
+  for (const batch of eventTextBatches(memories.values())) {
+    for (const [id, count] of clearEventText(db, batch, { statedElsewhere })) {
+      cleared.set(id, count);
+    }
   }
   return cleared;
 }
 
 export function purgeMemories(db: Database): PurgeResult {
   const performPurge = db.transaction((cleared: Map<string, number>) => {
+    requestLogTruncation(db);
     // Select dead rows under the same lock as deletion. Episode cascades
     // run first, so derived rows are counted exactly once. A row that died
     // after the event pass still has text there, so it waits for the next purge.

@@ -20,7 +20,8 @@ export const REMOVED_TEXT = '[REMOVED]';
 
 // Below this, a shared run of characters is a common phrase, not a quotation.
 const EXCERPT_CHARS = 16;
-// A whole memory is matched from a shorter length: "PIN 2096" is one.
+// A whole memory is matched from a shorter length: "PIN 2096" is one. Below
+// EXCERPT_CHARS it also has to stand as whole words.
 const MEMORY_CHARS = 8;
 const EVENT_PAGE = 5000;
 const RETAINED_TEXT_KEYS = ['output_summary', 'redacted_input', 'redacted_output'];
@@ -107,11 +108,64 @@ function partsOf(memory: DeletedMemory): string[] {
   return parts.flatMap(part => (part ? [plainText(part).body] : [])).filter(Boolean);
 }
 
+/** Where a passage starts, or -1. "test run" is not in "latest runner". */
+function findPassage(text: string, passage: string, from = 0): number {
+  const joins = (a: string, b: string) => /^[\p{L}\p{N}_]{2}$/u.test(a + b);
+  for (let at = text.indexOf(passage, from); at !== -1; at = text.indexOf(passage, at + 1)) {
+    if (passage.length >= EXCERPT_CHARS) return at;
+    const end = at + passage.length;
+    const partOfWord =
+      joins(text.charAt(at - 1), passage.charAt(0)) ||
+      joins(passage.charAt(passage.length - 1), text.charAt(end));
+    if (!partOfWord) return at;
+  }
+  return -1;
+}
+
+function removePassage(text: string, passage: string): string {
+  let left = '';
+  let from = 0;
+  for (let at = findPassage(text, passage); at !== -1; at = findPassage(text, passage, from)) {
+    left += text.slice(from, at) + REMOVED_TEXT;
+    from = at + passage.length;
+  }
+  return left + text.slice(from);
+}
+
+/** Whether stored text holds a passage that plainText() has normalised. */
+export function holdsPassage(text: string, passage: string): boolean {
+  return findPassage(plainText(text).body, passage) !== -1;
+}
+
 /** Whether other text repeats a memory, or a whole piece of one. */
 export function quotesMemory(text: string, memory: DeletedMemory): boolean {
   const { body } = plainText(text);
-  const pieces = partsOf(memory).filter(part => part.length >= EXCERPT_CHARS);
-  return [plainText(memory.content).body, ...pieces].some(piece => body.includes(piece));
+  const whole = plainText(memory.content).body;
+  return (
+    (whole.length >= MEMORY_CHARS && findPassage(body, whole) !== -1) ||
+    partsOf(memory).some(part => part.length >= EXCERPT_CHARS && body.includes(part))
+  );
+}
+
+/**
+ * Whether other text repeats an excerpt of a memory that none of the kept
+ * texts holds. What they say too is not the memory's alone, such as the words
+ * every failure record starts with.
+ */
+export function repeatsExcerpt(text: string, memory: DeletedMemory, kept: string[]): boolean {
+  const { body } = plainText(text);
+  const others = kept.map(other => plainText(other).body);
+  const excerpts = new Set<string>();
+  for (const piece of [plainText(memory.content).body, ...partsOf(memory)]) {
+    for (let i = 0; i + EXCERPT_CHARS <= piece.length; i++) {
+      excerpts.add(piece.slice(i, i + EXCERPT_CHARS));
+    }
+  }
+  for (let i = 0; i + EXCERPT_CHARS <= body.length; i++) {
+    const run = body.slice(i, i + EXCERPT_CHARS);
+    if (excerpts.has(run) && !others.some(other => other.includes(run))) return true;
+  }
+  return false;
 }
 
 class DeletedText {
@@ -121,7 +175,11 @@ class DeletedText {
   private readonly receipts = new Map<string, string>();
   private readonly memoryIds: Set<string>;
 
-  constructor(db: Database, memories: DeletedMemory[]) {
+  constructor(
+    db: Database,
+    memories: DeletedMemory[],
+    private readonly statedElsewhere: (text: string) => boolean,
+  ) {
     this.memoryIds = new Set(memories.map(memory => memory.id));
     const actionsFor = db.prepare(
       'SELECT action_key FROM memory_events WHERE receipt_id = ? AND action_key IS NOT NULL',
@@ -178,9 +236,10 @@ class DeletedText {
     // One word in a caller's metadata is as likely an id or a path that the
     // memory also mentions. In captured output it is what the tool printed.
     if (!captured && !body.includes(' ')) return undefined;
-    return this.excerpts
+    const source = this.excerpts
       .get(body.slice(0, EXCERPT_CHARS))
-      ?.find(passage => passage.text.includes(body))?.memoryId;
+      ?.find(passage => passage.text.includes(body));
+    return source && !this.statedElsewhere(body) ? source.memoryId : undefined;
   }
 
   /**
@@ -198,16 +257,16 @@ class DeletedText {
     let left = body;
     for (const passage of this.passages) {
       if (passage.text.length > left.length) break;
-      if (!left.includes(passage.text)) continue;
+      if (findPassage(left, passage.text) === -1 || this.statedElsewhere(passage.text)) continue;
       matched.add(passage.memoryId);
-      left = left.replaceAll(passage.text, REMOVED_TEXT);
+      left = removePassage(left, passage.text);
     }
     // A truncated field can end partway through the passage.
     if (suffix) {
       const end = left.slice(-EXCERPT_CHARS);
       for (const passage of this.excerpts.get(end) ?? []) {
         const quoted = passage.text.slice(0, passage.text.indexOf(end) + EXCERPT_CHARS);
-        if (!left.endsWith(quoted)) continue;
+        if (!left.endsWith(quoted) || this.statedElsewhere(quoted)) continue;
         matched.add(passage.memoryId);
         left = left.slice(0, -quoted.length) + REMOVED_TEXT;
         break;
@@ -247,15 +306,21 @@ function removeFromJson(
  * session packets show again. That is enough for a memory that is hidden but
  * still stored; a purge also clears the metadata nothing shows but an export
  * would carry.
+ *
+ * statedElsewhere tells which passages a memory that is staying also states.
+ * Those are left, except in the event a deleted memory was learned from.
  */
 export function clearEventText(
   db: Database,
   memories: DeletedMemory[],
-  { errorsOnly = false }: { errorsOnly?: boolean } = {},
+  {
+    errorsOnly = false,
+    statedElsewhere = () => false,
+  }: { errorsOnly?: boolean; statedElsewhere?: (text: string) => boolean } = {},
 ): Map<string, number> {
   const cleared = new Map<string, number>();
   if (memories.length === 0) return cleared;
-  const deleted = new DeletedText(db, memories);
+  const deleted = new DeletedText(db, memories, statedElsewhere);
   const page = db.prepare(`
     SELECT rowid AS position, receipt_id, action_key, error_summary, metadata FROM memory_events
     WHERE rowid > ? AND (error_summary IS NOT NULL ${errorsOnly ? '' : 'OR metadata IS NOT NULL'})

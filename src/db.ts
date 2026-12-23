@@ -1053,6 +1053,39 @@ export function refreshPlannerStatistics(db: Database, now: Date = new Date()): 
     .immediate();
 }
 
+const LOG_TRUNCATION_KEY = 'wal_truncate_requested_at';
+const LOG_TRUNCATION_WAIT_MS = 200;
+
+/**
+ * Asks for the write-ahead log to be emptied. Call it in the transaction that
+ * purges text: the log still holds the pages as they were, and the request has
+ * to outlive a process that stops before truncateRequestedLog() runs.
+ */
+export function requestLogTruncation(db: Database): void {
+  writeConfigText(db, LOG_TRUNCATION_KEY, new Date().toISOString());
+}
+
+/**
+ * Empties the write-ahead log if a purge asked for that. SQLite cannot do it
+ * while another connection is reading from the log, and holds the writer lock
+ * while it waits, which every Guard hook needs. So the wait is short, and a
+ * log still in use keeps its request for the next open or purge.
+ */
+export function truncateRequestedLog(db: Database): void {
+  if (!readConfigText(db, LOG_TRUNCATION_KEY)) return;
+  const wait = Number(db.pragma('busy_timeout', { simple: true }));
+  let busy: unknown;
+  db.pragma(`busy_timeout = ${LOG_TRUNCATION_WAIT_MS}`);
+  try {
+    busy = db.pragma('wal_checkpoint(TRUNCATE)', { simple: true });
+  } finally {
+    db.pragma(`busy_timeout = ${wait}`);
+  }
+  if (Number(busy) === 0) {
+    db.prepare('DELETE FROM audrey_config WHERE key = ?').run(LOG_TRUNCATION_KEY);
+  }
+}
+
 /** Retry lock acquisition only; failed transactions roll back before retrying. */
 function retryBusy<T>(operation: () => T): T {
   const deadline = Date.now() + 5000;
@@ -1163,10 +1196,12 @@ export function createDatabase(
       }
     });
     retryBusy(() => initialize.immediate());
-    try {
-      refreshPlannerStatistics(db);
-    } catch {
-      // Statistics only make queries faster. A busy store keeps its old ones.
+    for (const maintain of [truncateRequestedLog, refreshPlannerStatistics]) {
+      try {
+        maintain(db);
+      } catch {
+        // Neither is worth failing an open for. A busy store gets it next time.
+      }
     }
     return { db, migrated };
   } catch (error) {

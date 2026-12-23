@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Audrey, runAutopilotHook } from '../dist/src/index.js';
 import { deleteEventsBefore } from '../dist/src/events.js';
 
@@ -57,6 +58,38 @@ describe('deleting a memory', () => {
 
   const eventRows = () =>
     audrey.db.prepare('SELECT * FROM memory_events ORDER BY created_at, id').all();
+
+  /** Records an event and returns a function that reads it back. */
+  function recordEvent(errorSummary, metadata = {}) {
+    const { event } = audrey.observeTool({
+      event: 'PostToolUseFailure',
+      tool: 'Bash',
+      outcome: 'failed',
+      errorSummary,
+      metadata,
+    });
+    return () => {
+      const row = audrey.db.prepare('SELECT * FROM memory_events WHERE id = ?').get(event.id);
+      return { error: row.error_summary, metadata: JSON.parse(row.metadata) };
+    };
+  }
+
+  const retire = id =>
+    audrey.db.prepare("UPDATE episodes SET superseded_by = 'forgotten' WHERE id = ?").run(id);
+
+  async function consolidate(contents, principle) {
+    const ids = [];
+    for (const content of contents) {
+      ids.push(await audrey.encode({ content, source: 'direct-observation' }));
+    }
+    await audrey.waitForIdle();
+    await audrey.consolidate({
+      minClusterSize: contents.length,
+      similarityThreshold: -1,
+      ...(principle ? { extractPrinciple: () => ({ content: principle, type: 'semantic' }) } : {}),
+    });
+    return { ids, semantic: audrey.db.prepare('SELECT * FROM semantics').get() };
+  }
 
   beforeEach(() => {
     for (const dir of [TEST_DIR, IMPORT_DIR]) rmSync(dir, { recursive: true, force: true });
@@ -183,19 +216,173 @@ describe('deleting a memory', () => {
       expect(eventRows().at(-1).metadata).toContain('invoice list is empty');
     });
 
+    it('clears what the source event retained of the command and its output', async () => {
+      const { learnedFailureId } = await failingCommand('./report.sh', 'Exit code 1');
+      audrey.db
+        .prepare(
+          `UPDATE memory_events SET metadata = json_set(metadata,
+             '$.redacted_input', 'cat private.txt', '$.output_summary', 'row 1', '$.ticket', 'OPS-12')
+           WHERE outcome = 'failed'`,
+        )
+        .run();
+
+      audrey.forget(learnedFailureId, { purge: true });
+
+      const [event] = eventRows().filter(row => row.outcome === 'failed');
+      const metadata = JSON.parse(event.metadata);
+      expect(metadata).not.toHaveProperty('redacted_input');
+      expect(metadata).not.toHaveProperty('output_summary');
+      expect(metadata.ticket).toBe('OPS-12');
+    });
+
+    it('clears a short error only where the same action failed', async () => {
+      const { learnedFailureId } = await failingCommand('./report.sh', 'PIN 2096');
+      await failingCommand('./report.sh', 'PIN 2096', { tool_use_id: 'use-again' });
+      await failingCommand('./other.sh', 'PIN 2096');
+
+      audrey.forget(learnedFailureId, { purge: true });
+
+      const errors = eventRows().filter(row => row.outcome === 'failed');
+      expect(errors.map(row => row.error_summary)).toEqual([null, null, 'PIN 2096']);
+    });
+
+    it('removes a short memory only where it stands as whole words', async () => {
+      const id = await audrey.encode({ content: 'test run', source: 'told-by-user' });
+      const event = recordEvent('the latest runner is missing; a test run was skipped', {
+        note: 'contest runner',
+      });
+
+      audrey.forget(id, { purge: true });
+
+      expect(event().error).toBe('the latest runner is missing; a [REMOVED] was skipped');
+      expect(event().metadata.note).toBe('contest runner');
+    });
+
+    it('keeps identifiers and paths that other code reads', async () => {
+      const path = '/srv/backups/ledger archive/2026';
+      const branch = 'feature/ledger-import-2096';
+      const id = await audrey.encode({
+        content: `Backups go to ${path} from ${branch} on Fridays.`,
+        source: 'told-by-user',
+      });
+      const event = recordEvent('disk full', { absolute_path: path, branch, note: path });
+
+      audrey.forget(id, { purge: true });
+
+      expect(event().metadata).toMatchObject({ absolute_path: path, branch, note: '[REMOVED]' });
+    });
+
+    it.each(['one memory', 'all dead memories'])(
+      'clears events that quote a derived memory when purging %s',
+      async scope => {
+        const principle = 'Check the ledger before replying to billing questions.';
+        const { ids } = await consolidate([PRIVATE_NOTE, 'note two', 'note three'], principle);
+        const whole = recordEvent(`rule says: ${principle}`);
+        const part = recordEvent('Check the ledger before replying');
+
+        if (scope === 'one memory') audrey.forget(ids[0], { purge: true });
+        else {
+          retire(ids[0]);
+          audrey.purge();
+        }
+
+        expect(whole().error).toBe('rule says: [REMOVED]');
+        // A derived memory also restates episodes that stay, so part of one is
+        // not enough to go by.
+        expect(part().error).toBe('Check the ledger before replying');
+      },
+    );
+
+    it('names the other memories that still hold the text', async () => {
+      const failures = [];
+      for (const command of ['./report.sh', './report.sh --verbose', './other.sh']) {
+        const error = command === './other.sh' ? 'no such file' : PRIVATE_NOTE;
+        const { learnedFailureId } = await failingCommand(command, `Exit code 1\n${error}`);
+        failures.push(learnedFailureId);
+      }
+
+      const first = audrey.forget(failures[0], { purge: true });
+      expect(first.alsoHeldBy).toEqual([failures[1]]);
+      expect(await nextSession()).toContain('MARIGOLD-7');
+
+      const second = audrey.forget(failures[1], { purge: true });
+      expect(second).not.toHaveProperty('alsoHeldBy');
+      expect(await nextSession('session-3')).not.toContain('MARIGOLD-7');
+    });
+
     it('clears events for everything the bulk purge removes', async () => {
       const { learnedFailureId } = await failingCommand(
         './report.sh',
         `Exit code 1\n${PRIVATE_NOTE}`,
       );
-      audrey.db
-        .prepare("UPDATE episodes SET superseded_by = 'forgotten' WHERE id = ?")
-        .run(learnedFailureId);
+      retire(learnedFailureId);
 
       expect(audrey.purge().episodes).toBe(1);
 
       expect(storedText(audrey)).not.toContain('MARIGOLD-7');
       expect(await nextSession()).not.toContain('MARIGOLD-7');
+    });
+
+    it('keeps text in a bulk purge that a correction still states', async () => {
+      const old = await audrey.encode({
+        content: 'deploys go through jenkins',
+        source: 'told-by-user',
+      });
+      const correction = await audrey.encode({
+        content: 'deploys go through jenkins and then argo',
+        source: 'told-by-user',
+        supersedes: old,
+      });
+      const policy = 'policy: deploys go through jenkins and then argo, not kubectl';
+      const event = recordEvent(policy);
+
+      expect(audrey.purge().episodes).toBe(1);
+      expect(event().error).toBe(policy);
+
+      retire(correction);
+      audrey.purge();
+      expect(event().error).toBe('policy: [REMOVED], not kubectl');
+    });
+
+    it('leaves a memory that dies during a bulk purge for the next one', async () => {
+      const first = await audrey.encode({ content: PRIVATE_NOTE, source: 'told-by-user' });
+      const late = await audrey.encode({
+        content: 'TURNSTONE badge numbers for the night shift',
+        source: 'told-by-user',
+      });
+      recordEvent(PRIVATE_NOTE);
+      const event = recordEvent('TURNSTONE badge numbers for the night shift');
+      retire(first);
+      audrey.db.exec(
+        `CREATE TRIGGER late AFTER UPDATE ON memory_events BEGIN
+           UPDATE episodes SET superseded_by = 'forgotten' WHERE id = '${late}';
+         END`,
+      );
+
+      expect(audrey.purge().episodes).toBe(1);
+      expect(audrey.purge().episodes).toBe(1);
+
+      expect(event().error).toBeNull();
+      expect(storedText(audrey)).not.toContain('TURNSTONE');
+    });
+
+    it('takes large memories in several passes over the event log', async () => {
+      for (let i = 0; i < 12; i++) {
+        const content = `note ${i} ${`filler ${i} `.repeat(6000)}`.slice(0, 50_000);
+        retire(await audrey.encode({ content, source: 'told-by-user' }));
+      }
+      const event = recordEvent('note 11 filler 11 filler 11 filler 11');
+      const { prepare } = audrey.db;
+      let passes = 0;
+      audrey.db.prepare = function (sql) {
+        if (sql.includes('SELECT rowid AS position')) passes++;
+        return prepare.call(this, sql);
+      };
+
+      expect(audrey.purge().episodes).toBe(12);
+
+      expect(passes).toBe(2);
+      expect(event().error).toBeNull();
     });
 
     it('changes nothing when the deletion fails', async () => {
@@ -234,6 +421,45 @@ describe('deleting a memory', () => {
         }
       }
     });
+
+    describe('and the write-ahead log', () => {
+      const log = () => readFileSync(join(TEST_DIR, 'audrey.db-wal')).toString('latin1');
+
+      it('empties it before returning', async () => {
+        const id = await audrey.encode({ content: PRIVATE_NOTE, source: 'told-by-user' });
+        await audrey.waitForIdle();
+        expect(log()).toContain('MARIGOLD-7');
+
+        audrey.forget(id, { purge: true });
+
+        expect(log()).not.toContain('MARIGOLD-7');
+      });
+
+      it('does not wait for a long read, and empties it on a later open', async () => {
+        const id = await audrey.encode({ content: PRIVATE_NOTE, source: 'told-by-user' });
+        await audrey.waitForIdle();
+        const reader = new DatabaseSync(join(TEST_DIR, 'audrey.db'));
+        try {
+          reader.exec('BEGIN');
+          reader.prepare('SELECT COUNT(*) FROM episodes').get();
+
+          const started = performance.now();
+          audrey.forget(id, { purge: true });
+          expect(performance.now() - started).toBeLessThan(2000);
+
+          // The reader's snapshot still needs these pages.
+          await openStore(TEST_DIR).closeAsync();
+          expect(log()).toContain('MARIGOLD-7');
+          reader.exec('COMMIT');
+        } finally {
+          reader.close();
+        }
+
+        await openStore(TEST_DIR).closeAsync();
+        expect(log()).not.toContain('MARIGOLD-7');
+        expect(audrey.db.pragma('busy_timeout', { simple: true })).toBe(5000);
+      });
+    });
   });
 
   describe('forget', () => {
@@ -257,22 +483,6 @@ describe('deleting a memory', () => {
           .content,
       ).toContain('MARIGOLD-7');
     });
-
-    async function consolidate(contents, principle) {
-      const ids = [];
-      for (const content of contents) {
-        ids.push(await audrey.encode({ content, source: 'direct-observation' }));
-      }
-      await audrey.waitForIdle();
-      await audrey.consolidate({
-        minClusterSize: contents.length,
-        similarityThreshold: -1,
-        ...(principle
-          ? { extractPrinciple: () => ({ content: principle, type: 'semantic' }) }
-          : {}),
-      });
-      return { ids, semantic: audrey.db.prepare('SELECT * FROM semantics').get() };
-    }
 
     it('retires a consolidated memory that quotes the forgotten text', async () => {
       const { ids, semantic } = await consolidate([
@@ -313,6 +523,43 @@ describe('deleting a memory', () => {
       audrey.forget(failures[0]);
 
       expect(audrey.db.prepare('SELECT state FROM procedures').get().state).toBe('superseded');
+    });
+
+    it('retires a principle that repeats a detail of the forgotten text', async () => {
+      const { ids, semantic } = await consolidate(
+        [
+          'The staging box admin is Ada Sample, badge 77120, and is out on Friday.',
+          'staging note two',
+          'staging note three',
+        ],
+        'Staging access goes through Ada Sample, badge 77120.',
+      );
+
+      audrey.forget(ids[0]);
+
+      const row = audrey.db.prepare('SELECT state FROM semantics WHERE id = ?').get(semantic.id);
+      expect(row.state).toBe('superseded');
+      expect(await audrey.recall('Ada Sample badge', { retrieval: 'keyword' })).toEqual([]);
+    });
+
+    it.each([
+      [
+        'a detail another live memory also states',
+        ['Ada Sample, badge 77120, runs staging.', 'Ask Ada Sample, badge 77120, first.', 'three'],
+        'Staging access goes through Ada Sample, badge 77120.',
+      ],
+      [
+        'letters that are only part of a word',
+        ['npm', 'yarn is banned', 'use corepack'],
+        'Use pnpm through corepack.',
+      ],
+    ])('keeps a principle that shares only %s', async (_name, contents, principle) => {
+      const { ids, semantic } = await consolidate(contents, principle);
+
+      audrey.forget(ids[0]);
+
+      const row = audrey.db.prepare('SELECT state FROM semantics WHERE id = ?').get(semantic.id);
+      expect(row.state).toBe('active');
     });
 
     it('keeps a principle in its own words until its last evidence is forgotten', async () => {

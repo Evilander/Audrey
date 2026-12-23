@@ -610,6 +610,11 @@ export interface ForgetResult {
   /** Derived rows purged because the episode was part of their evidence (purge only). */
   cascadedSemantics?: number;
   cascadedProcedures?: number;
+  /**
+   * Live memories that still hold this text and can still show it, such as the
+   * same error from another command. The first 20, absent when there are none.
+   */
+  alsoHeldBy?: string[];
 }
 
 /** One entry in the deletion log. It never holds any of the deleted text. */
