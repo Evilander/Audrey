@@ -17,6 +17,18 @@ describe('what the name of an MCP tool says', () => {
     'mcp__x__eval_get',
     'mcp__x__run_list',
     'mcp__x__call_get',
+    'mcp__x__list_users_ban',
+    'mcp__x__get_user_block',
+    'mcp__x__get_payment_refund',
+    'mcp__x__get_charge',
+    'mcp__x__fetch_reboot_server',
+    'mcp__x__get_order_place',
+    'mcp__x__fetch_unpublish',
+    'mcp__x__get_rm',
+    'mcp__x__list_wipeall',
+    'mcp__x__get_overwrite',
+    'mcp__x__fetch_reindex',
+    'mcp__x__get_frobnicate',
   ])('does not take %s for a look', tool => {
     expect(mcpReadingVerb(tool)).toBeUndefined();
   });
@@ -30,6 +42,12 @@ describe('what the name of an MCP tool says', () => {
     'mcp__vercel__get_deployment_build_logs',
     'mcp__browser__browser_snapshot',
     'mcp__fs__read_text_file',
+    'mcp__github__get_commit_comments',
+    'mcp__github__list_release_assets',
+    'mcp__github__list_workflow_run_artifacts',
+    'mcp__github__list_code_scanning_alerts',
+    'mcp__db__list_tables',
+    'mcp__gmail__get_thread',
   ])('takes %s for a look', tool => {
     expect(mcpReadingVerb(tool)).toBeDefined();
   });
