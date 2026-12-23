@@ -622,13 +622,13 @@ export interface ForgetResult {
   cascadedSemantics?: number;
   cascadedProcedures?: number;
   /**
-   * Episodes that went too: those a consolidated memory took its text from,
-   * and on a purge the hidden copies and earlier versions of what was purged.
+   * Episodes that went too: those that state a consolidated memory in the same
+   * words, and on a purge the hidden copies and earlier versions of the text.
    */
   cascadedEpisodes?: number;
   /**
-   * Sources of a consolidated memory that repeat none of its text and were
-   * left. They may say the same in other words. The first 20.
+   * Sources of a consolidated memory that were left, because none holds it or a
+   * whole sentence of it. They may say the same in other words. The first 20.
    */
   keptSources?: string[];
   /**
@@ -637,6 +637,12 @@ export interface ForgetResult {
    * it. The first 20, absent when there are none.
    */
   alsoHeldBy?: string[];
+  /**
+   * Memories of the same agent that may hold some of it: they have a clause, a
+   * number or a code in common, or are a source with a run of the same words.
+   * The first 20, kept sources first.
+   */
+  mayAlsoHold?: string[];
   /** How many memories of other agents still hold this text. */
   heldByOtherAgents?: number;
   /** Rule files that promotion wrote from what was deleted. They are not removed. */

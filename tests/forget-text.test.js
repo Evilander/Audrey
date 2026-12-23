@@ -328,11 +328,15 @@ describe('text of a deleted memory', () => {
   });
 
   describe('behind a consolidated memory deleted by its own id', () => {
-    const principle = 'Ask Ada Sample, who keeps the code MARIGOLD-7.';
-    const sources = [VAULT, 'Ask Ada Sample, who runs the desk', 'office hours start at nine'];
-
     it('is purged from the sources that state it, and the others are named', async () => {
-      const { ids, derived } = await consolidate(sources, principle);
+      const { ids, derived } = await consolidate(
+        [
+          `${VAULT}. Ask on Mondays.`,
+          'Open the vault with MARIGOLD-7',
+          'office hours start at nine',
+        ],
+        `${VAULT}.`,
+      );
       const event = recordEvent(`desk said: ${VAULT}`);
 
       const result = audrey.forget(derived.id, { purge: true });
@@ -341,12 +345,13 @@ describe('text of a deleted memory', () => {
         id: derived.id,
         type: 'semantic',
         purged: true,
-        cascadedEpisodes: 2,
-        keptSources: [ids[2]],
+        cascadedEpisodes: 1,
+        keptSources: ids.slice(1),
+        mayAlsoHold: [ids[1]],
       });
-      expect(isLive(ids[2])).toBe(true);
+      expect(ids.slice(1).every(isLive)).toBe(true);
       expect(event().error_summary).toBe('desk said: [REMOVED]');
-      expect(audrey.deletionLog({ memoryId: ids[1] })).toMatchObject([
+      expect(audrey.deletionLog({ memoryId: ids[0] })).toMatchObject([
         { kind: 'purge', cause_id: derived.id },
       ]);
     });

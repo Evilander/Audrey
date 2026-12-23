@@ -53,7 +53,7 @@ const DEAD_ROW: Record<MemoryTable, string> = {
   procedures: "state IN ('superseded', 'dormant', 'rolled_back')",
 };
 const TEXT_COLUMNS: Record<MemoryTable, string> = {
-  episodes: 'content, context, causal_trigger, causal_consequence, superseded_by',
+  episodes: 'content, context, tags, affect, causal_trigger, causal_consequence, superseded_by',
   semantics: 'content, conditions, evidence_episode_ids',
   procedures: 'content, trigger_conditions AS conditions, evidence_episode_ids',
 };
@@ -272,14 +272,17 @@ interface Removal {
   row: MemoryRow;
   episodes: Going[];
   keptSources: string[];
+  /** Those of them that share a number, a code or a run of words with the memory. */
+  similarSources: string[];
   search: EventTextSearch;
 }
 
 /**
- * A consolidated memory is written from its source episodes, so they hold its
- * text as well. The ones that repeat any of it go too: left alone they would
- * show it on the next recall. A source that shares no text with it stays, and
- * the result names it.
+ * A consolidated memory is written from its source episodes, so they can hold
+ * its text as well. One that states the same in the same words goes too: left
+ * alone it would show it on the next recall. A year, a port or a turn of phrase
+ * in common is not enough to delete a memory the user did not name, and with it
+ * everything else built from it. That source stays, and the result names it.
  *
  * A purge also takes hidden episodes that are copies of the text or earlier
  * versions of it. The user has already let go of those.
@@ -297,6 +300,7 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
   const named: Going = { id, text: new MemoryText(row), causeId: null };
   const going = [named];
   const keptSources: string[] = [];
+  const similarSources: string[] = [];
   if (table !== 'episodes') {
     const sources = memoryRows(
       db,
@@ -307,8 +311,11 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     for (const source of sources) {
       if (source.hidden && !purge) continue;
       const text = new MemoryText(source);
-      if (named.text.resembles(text)) going.push({ id: source.id, text, causeId: id });
-      else if (!source.hidden) keptSources.push(source.id);
+      if (named.text.states(text)) going.push({ id: source.id, text, causeId: id });
+      else if (!source.hidden) {
+        keptSources.push(source.id);
+        if (named.text.resembles(text)) similarSources.push(source.id);
+      }
     }
   }
   if (purge) {
@@ -338,7 +345,7 @@ function planRemoval(db: Database, id: string, purge: boolean): Removal {
     );
   }
   const search = new EventTextSearch(db, texts, !purge);
-  return { table, row, episodes, keptSources, search };
+  return { table, row, episodes, keptSources, similarSources, search };
 }
 
 /** Whether a plan made before the writer lock was taken still describes the memory. */
@@ -454,21 +461,32 @@ function hideEpisodes(
   requeueEvidence(db, survivors);
 }
 
-/** Who else still holds the text. After a forget, only rows that can be shown count. */
+/**
+ * Who else still holds the text, and who may hold some of it. After a forget,
+ * only rows that can be shown count.
+ */
 function otherHolders(
   db: Database,
-  row: MemoryRow,
+  { row, similarSources }: Removal,
   texts: MemoryText[],
   purge: boolean,
-): Pick<ForgetResult, 'alsoHeldBy' | 'heldByOtherAgents'> {
+): Pick<ForgetResult, 'alsoHeldBy' | 'mayAlsoHold' | 'heldByOtherAgents'> {
   const search = new HolderSearch(texts);
-  const holders = MEMORY_TABLES.flatMap(table =>
-    memoryRows(db, table, purge ? '1' : `NOT (${HIDDEN_ROW[table]})`),
-  ).filter(other => search.heldBy(new MemoryText(other)) === 'quoted');
-  const own = holders.filter(other => other.agent === row.agent).map(other => other.id);
-  const foreign = holders.length - own.length;
+  const quoted: string[] = [];
+  const similar = new Set(similarSources);
+  let foreign = 0;
+  for (const table of MEMORY_TABLES) {
+    for (const other of memoryRows(db, table, purge ? '1' : `NOT (${HIDDEN_ROW[table]})`)) {
+      const held = search.heldBy(new MemoryText(other));
+      if (held === 'quoted' && other.agent !== row.agent) foreign++;
+      else if (held === 'quoted') quoted.push(other.id);
+      else if (held === 'similar' && other.agent === row.agent) similar.add(other.id);
+    }
+  }
+  const mayHold = [...similar].filter(id => !quoted.includes(id));
   return {
-    ...(own.length > 0 ? { alsoHeldBy: own.slice(0, MAX_NAMED) } : {}),
+    ...(quoted.length > 0 ? { alsoHeldBy: quoted.slice(0, MAX_NAMED) } : {}),
+    ...(mayHold.length > 0 ? { mayAlsoHold: mayHold.slice(0, MAX_NAMED) } : {}),
     ...(foreign > 0 ? { heldByOtherAgents: foreign } : {}),
   };
 }
@@ -556,7 +574,7 @@ function removeMemory(
       : {}),
     ...(episodesToo > 0 ? { cascadedEpisodes: episodesToo } : {}),
     ...(keptSources.length > 0 ? { keptSources: keptSources.slice(0, MAX_NAMED) } : {}),
-    ...otherHolders(db, row, [new MemoryText(row), ...texts], purge),
+    ...otherHolders(db, removal, [new MemoryText(row), ...texts], purge),
     ...(files.length > 0 ? { promotedFiles: files } : {}),
   };
 }

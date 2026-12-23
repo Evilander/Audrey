@@ -29,6 +29,25 @@ describe('finding deleted text', () => {
   const recordOutput = (output, extra = {}) =>
     recordEvent(undefined, { event: 'PostToolUse', outcome: 'succeeded', output, ...extra });
 
+  async function consolidate(contents, principle) {
+    const ids = [];
+    for (const content of contents) {
+      ids.push(await audrey.encode({ content, source: 'direct-observation' }));
+    }
+    await audrey.waitForIdle();
+    await audrey.consolidate({
+      minClusterSize: contents.length,
+      similarityThreshold: -1,
+      extractPrinciple: () => ({ content: principle, type: 'semantic' }),
+    });
+    return { ids, derived: audrey.db.prepare('SELECT * FROM semantics ORDER BY id DESC').get() };
+  }
+
+  const isStored = id =>
+    ['episodes', 'semantics'].some(table =>
+      audrey.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id),
+    );
+
   beforeEach(() => {
     rmSync(TEST_DIR, { recursive: true, force: true });
     audrey = new Audrey({
@@ -354,6 +373,119 @@ describe('finding deleted text', () => {
 
       expect(code().error_summary).toBe('Error: code [REMOVED] was rejected');
       expect(sentence().error_summary).toBe('sign: [REMOVED] (closed)');
+    });
+  });
+
+  describe('in the sources of a consolidated memory', () => {
+    it.each([
+      [
+        'a year',
+        ['Budget for 2026 was approved', 'The 2026 picnic is on June 9', 'badge office'],
+        'Archive reports from 2026.',
+        2,
+      ],
+      [
+        'a format',
+        ['The importer reads UTF-8', 'Ada prefers UTF-8 in mails', 'badge office'],
+        'Save files as UTF-8.',
+        0,
+      ],
+      [
+        'a port',
+        ['Port 8080 serves the demo', 'Grafana moved to 8080', 'badge office'],
+        'Do not bind 8080.',
+        2,
+      ],
+      [
+        'a turn of phrase',
+        ['The user prefers window seats', 'The user prefers calls before noon', 'badge office'],
+        'The user prefers tabs.',
+        2,
+      ],
+    ])('does not delete one that shares only %s', async (_name, contents, principle, similar) => {
+      const { ids, derived } = await consolidate(contents, principle);
+      audrey.db
+        .prepare(
+          `INSERT INTO semantics (id, content, agent, state, evidence_episode_ids, created_at)
+           VALUES ('other', 'Ada leads the finance team', 'claude-code', 'active', ?, '2026-01-01')`,
+        )
+        .run(JSON.stringify([ids[1]]));
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(result.keptSources).toEqual(ids);
+      expect(result.mayAlsoHold ?? []).toEqual(ids.slice(0, similar));
+      expect(result).not.toHaveProperty('cascadedEpisodes');
+      expect([...ids, 'other'].every(isStored)).toBe(true);
+    });
+
+    it('deletes one that holds the memory, or that the memory holds, and names the rest', async () => {
+      const { ids, derived } = await consolidate(
+        [
+          'Use tabs in Go files. Ada said so in May.',
+          'tabs in Go',
+          'The code MARIGOLD-7 is for tabs',
+          'badge office',
+        ],
+        'Use tabs in Go files. The code is MARIGOLD-7.',
+      );
+
+      const result = audrey.forget(derived.id, { purge: true });
+
+      expect(ids.map(isStored)).toEqual([false, false, true, true]);
+      expect(result).toMatchObject({
+        cascadedEpisodes: 2,
+        keptSources: ids.slice(2),
+        mayAlsoHold: [ids[2]],
+      });
+    });
+  });
+
+  describe('in other memories', () => {
+    it.each([
+      ['its context', { context: { detail: `seen: ${VAULT}` } }],
+      ['a tag', { tags: [VAULT] }],
+      ['its mood', { affect: { valence: 0, arousal: 0, label: VAULT } }],
+    ])('names one that has the text in %s', async (_name, extra) => {
+      const id = await note(VAULT);
+      const other = await note('Door note', extra);
+
+      expect(audrey.forget(id, { purge: true }).alsoHeldBy).toEqual([other]);
+    });
+
+    it('names those that may hold some of it, apart from those that hold it', async () => {
+      const id = await note(`${VAULT}, since May 2026`);
+      const code = await note('Open the vault with MARIGOLD-7');
+      const clause = await note('They say the vault code is MARIGOLD-7 and Ada Sample keeps it');
+      await note('Budget for 2026');
+
+      const result = audrey.forget(id, { purge: true });
+
+      expect(result).not.toHaveProperty('alsoHeldBy');
+      expect(result.mayAlsoHold).toEqual([code, clause]);
+    });
+
+    it.each([
+      ['PIN 209', 'PIN 209'],
+      ['The vault code is MARIGOLD-7, and Ada Sample keeps it!', VAULT],
+    ])('purges a hidden copy with the live one: %s', async (hidden, live) => {
+      const old = await note(hidden);
+      audrey.forget(old);
+
+      const result = audrey.forget(await note(live), { purge: true });
+
+      expect(result.cascadedEpisodes).toBe(1);
+      expect(isStored(old)).toBe(false);
+    });
+
+    it('names a hidden memory that has only the code', async () => {
+      const old = await note('Open the vault with MARIGOLD-7');
+      audrey.forget(old);
+
+      const result = audrey.forget(await note(VAULT), { purge: true });
+
+      expect(result.mayAlsoHold).toEqual([old]);
+      expect(isStored(old)).toBe(true);
     });
   });
 });
