@@ -1,8 +1,7 @@
 import type { Audrey } from './audrey.js';
 import type { CapsuleEntry, MemoryCapsule } from './capsule.js';
-import { absoluteDirectory, recordedNamespace } from './project.js';
+import { recordedNamespace, requestDirectory } from './project.js';
 import { stripReservedTrustKeys } from './trust.js';
-import { dirname } from 'node:path';
 
 // Classification tags such as 'preference' do not imply shared scope. Only
 // an explicit global-preference tag or autopilotScope marker bypasses isolation.
@@ -95,12 +94,11 @@ export function placeCallerMemory(
   }
 
   if (!PROJECT_NAMESPACE.test(context.projectNamespace ?? '')) delete context.projectNamespace;
-  // A host that starts its server at the filesystem root has no project.
-  const fallback = projectDir && dirname(projectDir) !== projectDir ? projectDir : undefined;
-  const cwd = text(context.cwd) ?? (context.projectNamespace ? undefined : fallback);
+  const named = text(context.cwd);
+  const cwd = named || !context.projectNamespace ? requestDirectory(named, projectDir) : undefined;
   if (cwd) {
-    context.cwd = absoluteDirectory(cwd, projectDir);
-    const namespace = context.projectNamespace ?? recordedNamespace(context.cwd);
+    context.cwd = cwd;
+    const namespace = context.projectNamespace ?? recordedNamespace(cwd);
     if (namespace) context.projectNamespace = namespace;
   }
 

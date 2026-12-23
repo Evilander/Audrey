@@ -8,7 +8,7 @@ import type { PreflightOptions } from './preflight.js';
 import type { SuccessCheck } from './success-checks.js';
 import { stripReservedTrustKeys } from './trust.js';
 import { placeCallerMemory } from './project-memory.js';
-import { absoluteDirectory } from './project.js';
+import { absoluteDirectory, requestDirectory } from './project.js';
 import { redact } from './redact.js';
 import type {
   Affect,
@@ -233,12 +233,12 @@ type DecayRequestBody = {
 };
 type GreetingRequestBody = { context?: string; agent?: string };
 
-function requestCwd(body: { cwd?: unknown }): string | undefined {
+function requestCwd(body: { cwd?: unknown }, projectDir: string): string | undefined {
   if (body.cwd === undefined) return undefined;
   if (typeof body.cwd !== 'string' || !body.cwd.trim()) {
     throw new Error('cwd must be a non-empty string');
   }
-  return body.cwd;
+  return absoluteDirectory(body.cwd, projectDir);
 }
 
 function actionFromBody(body: RouteBody): unknown {
@@ -249,11 +249,12 @@ function preflightOptionsFromBody(
   body: RouteBody,
   agent: string,
   scope: NonNullable<RecallOptions['scope']>,
+  projectDir: string,
 ): PreflightOptions {
   return {
     tool: body.tool,
     sessionId: body.session_id ?? body.sessionId,
-    cwd: body.cwd,
+    cwd: requestDirectory(requestCwd({ cwd: body.cwd || undefined }, projectDir), projectDir),
     files: body.files,
     strict: body.strict,
     scope,
@@ -443,7 +444,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
       // as genuine user-stated direction — only Autopilot's real
       // user-prompt capture may set it. Reaching every project is gated the
       // same way supersedes is.
-      const cwd = requestCwd(body);
+      const cwd = requestCwd(body, projectDir);
       const { tags, context, reach, notice } = placeCallerMemory(
         { tags: body.tags, context: { ...(cwd ? { cwd } : {}), ...sanitizeContext(body.context) } },
         { projectDir, allowGlobal: allowAdminTools },
@@ -469,6 +470,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
         source: body.source,
         private: body.private ?? false,
         reach,
+        cwd: context?.cwd,
         notice,
       });
     } catch (err: unknown) {
@@ -573,7 +575,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
 
       const scope = authorizedRestScope(body.scope, allowSharedScope);
       const result = await audrey.capsule(body.query, {
-        cwd: requestCwd(body),
+        cwd: requestCwd(body, projectDir),
         limit: body.limit,
         budgetChars: body.budget_chars ?? body.budgetChars,
         mode: body.mode,
@@ -605,7 +607,12 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
       const scope = authorizedRestScope(body.scope, allowSharedScope);
       const result = await audrey.preflight(
         action,
-        preflightOptionsFromBody(body, resolveActingAgent(c, body) ?? audrey.agent, scope),
+        preflightOptionsFromBody(
+          body,
+          resolveActingAgent(c, body) ?? audrey.agent,
+          scope,
+          projectDir,
+        ),
       );
       return c.json(result);
     } catch (err: unknown) {
@@ -627,7 +634,12 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
 
       const scope = authorizedRestScope(body.scope, allowSharedScope);
       const result = await audrey.reflexes(action, {
-        ...preflightOptionsFromBody(body, resolveActingAgent(c, body) ?? audrey.agent, scope),
+        ...preflightOptionsFromBody(
+          body,
+          resolveActingAgent(c, body) ?? audrey.agent,
+          scope,
+          projectDir,
+        ),
         includePreflight: body.include_preflight ?? body.includePreflight,
       });
       return c.json(result);
@@ -650,7 +662,12 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
 
       const scope = authorizedRestScope(body.scope, allowSharedScope);
       const result = await audrey.beforeAction(action, {
-        ...preflightOptionsFromBody(body, resolveActingAgent(c, body) ?? audrey.agent, scope),
+        ...preflightOptionsFromBody(
+          body,
+          resolveActingAgent(c, body) ?? audrey.agent,
+          scope,
+          projectDir,
+        ),
         recordEvent: true,
         acknowledgePriorFailure:
           body.acknowledge_prior_failure ?? body.acknowledgePriorFailure ?? false,
@@ -897,7 +914,7 @@ export function createApp(audrey: Audrey, options: AppOptions = {}): Hono {
       const body = await c.req.json<RouteBody>();
       const result = await audrey.reflect(body.turns as { role: string; content: string }[], {
         agent: resolveActingAgent(c, body) ?? audrey.agent,
-        projectDir: absoluteDirectory(requestCwd(body) ?? projectDir, projectDir),
+        projectDir: requestDirectory(requestCwd(body, projectDir), projectDir),
       });
       return c.json(result);
     } catch (err: unknown) {

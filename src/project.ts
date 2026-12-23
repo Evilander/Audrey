@@ -11,6 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 
 function sha256(value: string): string {
@@ -107,12 +108,27 @@ export function projectNamespace(cwd: string): string {
 }
 
 /**
- * Makes a relative directory absolute. A path that is absolute on another
+ * Makes a relative directory absolute, and reads a leading ~ as the home
+ * directory, as a shell would have. A path that is absolute on another
  * platform is returned unchanged: joining it onto a local directory would turn
  * it into a different path.
  */
 export function absoluteDirectory(value: string, base = process.cwd()): string {
-  return isAbsolute(value) || win32.isAbsolute(value) ? value : resolve(base, value);
+  const path = value.replace(/^~(?=$|[\\/])/, () => homedir());
+  return isAbsolute(path) || win32.isAbsolute(path) ? path : resolve(base, path);
+}
+
+/**
+ * The directory a client's request is about: the one it names, else the
+ * project its server was started for. A host that starts the server at the
+ * filesystem root has no project.
+ */
+export function requestDirectory(
+  cwd: string | undefined,
+  projectDir: string | undefined,
+): string | undefined {
+  if (cwd?.trim()) return absoluteDirectory(cwd, projectDir);
+  return projectDir && dirname(projectDir) !== projectDir ? projectDir : undefined;
 }
 
 /**

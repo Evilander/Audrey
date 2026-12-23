@@ -39,7 +39,7 @@ import {
 } from '../src/autopilot.js';
 import { stripReservedTrustKeys, TRUST_CONTEXT_KEY, USER_VERIFIED_TRUST } from '../src/trust.js';
 import { placeCallerMemory, type CallerMemoryOptions } from '../src/project-memory.js';
-import { checkoutRoot } from '../src/project.js';
+import { absoluteDirectory, checkoutRoot, requestDirectory } from '../src/project.js';
 import type {
   Affect,
   AudreyConfig,
@@ -3092,6 +3092,7 @@ export function buildMemoryEncodeHandler(
             source,
             private: isPrivate ?? false,
             reach: placed.reach,
+            cwd: placed.context?.cwd,
             notice: placed.notice,
             redaction,
           },
@@ -3114,6 +3115,7 @@ export function buildMemoryEncodeHandler(
         source,
         private: isPrivate ?? false,
         reach: placed.reach,
+        cwd: placed.context?.cwd,
         notice: placed.notice,
         redaction,
       });
@@ -3274,7 +3276,12 @@ interface MemoryPreflightArgs {
   scope?: 'agent' | 'shared';
 }
 
-export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
+interface ServerProject {
+  /** The project a call is about when it names no directory. */
+  projectDir?: string;
+}
+
+export function buildMemoryGuardBeforeHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3299,7 +3306,7 @@ export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
       const decision = await audrey.beforeAction(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3320,7 +3327,7 @@ export function buildMemoryGuardBeforeHandler(audrey: Audrey) {
   };
 }
 
-export function buildMemoryPreflightHandler(audrey: Audrey) {
+export function buildMemoryPreflightHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3341,7 +3348,7 @@ export function buildMemoryPreflightHandler(audrey: Audrey) {
       const preflight = await audrey.preflight(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3360,7 +3367,7 @@ export function buildMemoryPreflightHandler(audrey: Audrey) {
   };
 }
 
-export function buildMemoryReflexesHandler(audrey: Audrey) {
+export function buildMemoryReflexesHandler(audrey: Audrey, options: ServerProject = {}) {
   return async ({
     action,
     tool,
@@ -3382,7 +3389,7 @@ export function buildMemoryReflexesHandler(audrey: Audrey) {
       const report = await audrey.reflexes(action, {
         tool,
         sessionId: session_id,
-        cwd,
+        cwd: requestDirectory(cwd, options.projectDir ?? resolveServerProjectDir()),
         files,
         strict,
         limit,
@@ -3547,7 +3554,7 @@ async function main(): Promise<void> {
         // written — and reports the ones that stopped being true. Broken
         // memories are down-weighted and labelled on recall, never deleted.
         const report = audrey.ground({
-          projectRoot: checkoutRoot(cwd ?? resolveServerProjectDir()),
+          projectRoot: checkoutRoot(absoluteDirectory(cwd ?? '.', resolveServerProjectDir())),
         });
         return toolResult(report, undefined, { escapeMarkup: true });
       } catch (err) {
@@ -3755,7 +3762,12 @@ async function main(): Promise<void> {
         .string()
         .optional()
         .describe('Short error description if the tool failed. Redacted and truncated to 2 KB.'),
-      cwd: z.string().optional().describe('Working directory at the time of the tool call'),
+      cwd: z
+        .string()
+        .optional()
+        .describe(
+          'Working directory at the time of the tool call. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
+        ),
       files: z
         .array(z.string())
         .optional()
@@ -3793,7 +3805,7 @@ async function main(): Promise<void> {
           output,
           outcome,
           errorSummary: error_summary,
-          cwd,
+          cwd: requestDirectory(cwd, resolveServerProjectDir()),
           files,
           metadata,
           retainDetails: retain_details,

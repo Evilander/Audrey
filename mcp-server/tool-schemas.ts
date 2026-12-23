@@ -209,7 +209,12 @@ export const memoryPreflightToolSchema = {
     .string()
     .optional()
     .describe('Session identifier for grouping the optional preflight event.'),
-  cwd: z.string().optional().describe('Working directory for the action.'),
+  cwd: z
+    .string()
+    .optional()
+    .describe(
+      'Working directory for the action. Defaults to CLAUDE_PROJECT_DIR, then the server cwd.',
+    ),
   files: z
     .array(z.string())
     .optional()
