@@ -5,7 +5,7 @@
 
   <p>
     Audrey gives Codex and Claude Code one local, evidence-backed memory loop:
-    remember what mattered, recall it automatically, check before acting, and learn from what happened next.
+    remember what mattered, recall it when asked, check before acting, and learn from what happened next.
   </p>
 
   <p>
@@ -19,7 +19,7 @@
 
 You fix the deploy command on Monday. On Thursday, a fresh session tries the broken version again.
 
-Audrey brings relevant project memory into the next session, checks supported tool calls before they run, and links their reported outcomes to the check that preceded them. A Guard decision carries evidence IDs you can inspect. Grounding can flag memories that reference deleted files or package scripts.
+Audrey keeps project memory for the next session, checks supported tool calls before they run, and links their reported outcomes to the check that preceded them. A Guard decision carries evidence IDs you can inspect. Grounding can flag memories that reference deleted files or package scripts.
 
 Try the SQLite-backed demo before configuring a host:
 
@@ -53,12 +53,14 @@ Autopilot then closes the loop:
 
 | Moment | What Audrey does |
 |---|---|
-| Session starts | Injects a compact, agent-scoped memory briefing |
-| You send a prompt | Recalls relevant evidence; explicitly durable phrases such as “remember that…” or “I prefer…” can become memories |
-| Bash/edit/write is proposed | Checks exact prior failures, trusted rules, procedures, contradictions, and memory health |
-| The tool finishes | Correlates `tool_use_id` to the Guard receipt and records the redacted outcome |
+| Session starts | Records the event. Adds memory to the conversation only if you turn memory packets on |
+| You send a prompt | Stores phrases you type such as “remember that…”, “I prefer…” or “From now on…”. Adds matching memory only with packets on |
+| Bash/edit/write is proposed | Checks exact prior failures, rules, procedures, contradictions, and memory health, and writes a receipt |
+| The tool finishes | Correlates `tool_use_id` to the Guard receipt and records the redacted outcome, or `unknown` when the host does not say |
 | A tool failure is reported | Forms a durable, sanitized failure memory for the next attempt |
 | The turn stops or context compacts | Runs lightweight, due-only consolidation without holding the conversation open |
+
+Out of the box Autopilot is quiet. The session, prompt and subagent hooks add nothing to the conversation, and Guard says nothing about an action it lets through. It still denies an exact repeat of a recent failure, and it denies guarded actions while its own memory index is unhealthy or recall is failing. Three settings change this, all off unless set: `AUDREY_PACKET_MODE` (memory in the conversation), `AUDREY_GUARD_CAUTIONS` (Guard's warnings) and `AUDREY_RULE_ENFORCEMENT` (rules that can deny). See [environment variables](#environment-variables). `audrey install` does not write them into the hook commands, so set them in the environment your host runs hooks in.
 
 An outcome reflects the tool's reported status. A zero exit code can still produce stale or incorrect output. Custom integrations can declare [required result checks](docs/SUCCESS_CHECKS.md) in `beforeAction` and supply the actual output to `afterAction`. Guard then records a mismatch as failed and an unverifiable reported success as unknown. Audrey does not generate application-specific checks or infer the expected values.
 
@@ -73,11 +75,13 @@ $ npm run deploy
 Error: deployment target is missing
 ```
 
-Audrey keeps a redacted trace and an action fingerprint. If another session under the same agent identity proposes that action, Guard can deny the retry with evidence. A later recorded success for that fingerprint clears the exact-failure block. If the failed action declared result checks, recovery must pass the same checks. The default exact-failure window is seven days; other memory warnings are evaluated separately.
+Audrey keeps a redacted trace and an action fingerprint. If another session under the same agent identity proposes that action, Guard can deny the retry with evidence. A later recorded success for that fingerprint clears the exact-failure block. If the failed action declared result checks, only a success that passes the same checks counts as that recovery. The default exact-failure window is seven days; other memory warnings are evaluated separately.
 
-Fixing a file or deployment target does not itself clear the block. For a deliberate retry, the Guard API accepts `acknowledgePriorFailure: true` (MCP/REST: `acknowledge_prior_failure`; CLI: `--acknowledge-prior-failure`). Autopilot also recognizes retry language in the current user prompt. Acknowledgement lowers the exact-failure block to a warning and preserves its evidence; it does not bypass separate policy warnings.
+The block also ends once something recorded in the project since the failed run could change the result: a file edit, a command that is not recognised as read-only, or a successful MCP call whose name does not say that it only reads (when the failed action was itself an MCP call, any successful call on that server counts). A command that keeps failing alongside it does not count, and neither does a change Audrey cannot see, such as an edit in your own editor. For a deliberate retry, the Guard API accepts `acknowledgePriorFailure: true` (MCP/REST: `acknowledge_prior_failure`; CLI: `--acknowledge-prior-failure`). Autopilot also recognizes retry language in the current prompt. Acknowledgement lowers the exact-failure block to a warning and preserves its evidence; it does not bypass separate policy warnings.
 
-Guard does not yet evaluate whether a natural-language prerequisite has been satisfied. A trusted must-follow memory can keep blocking even after its suggested repair succeeds. Review the cited rule when that happens; changing a command's spelling is not proof that its underlying problem is fixed.
+Rules are separate from failures. Autopilot makes one from a sentence you type that starts “From now on”; a `must-follow` tag sent through MCP, REST or an import does not make an enforced rule. By default a rule is advice: it is reported as a caution, which the hooks attach only with `AUDREY_GUARD_CAUTIONS=on`, and it stops nothing. With `AUDREY_RULE_ENFORCEMENT=on`, a rule denies the actions it names, and Guard decides which those are by reading the command as text. It understands English prohibitions (“never X”, “don't X without Y”, “use A instead of B”, “only X when Y”) and prerequisites (“before X, do Y”), where X is a command, a file or folder, or an operation in words. A prerequisite that names a command, or tests, lint, type checks, formatting or a build, is met once that has been recorded as run in the project within 24 hours and since the last recorded file edit. A run counts unless the host reported that it failed. Codex reports no status for shell commands, so there a failed test run counts too. A rule that needs your approval makes Claude Code ask you. Codex hooks cannot ask, so there the command still runs and the agent only gets a note that approval is required. A rule whose condition Guard cannot check only raises a caution, and a sentence that names no command, file or operation is never enforced.
+
+This is a guardrail against mistakes and drift, not a sandbox: a command worded to get around a rule can get around it. Read-only commands skip Guard altogether, so a rule does not stop `cat .env`. `audrey rules` lists the rules in a project and says which ones name something Guard can check. `audrey rules remove <id>` removes one, and works only from a terminal.
 
 ## Looking is not doing
 
@@ -92,10 +96,10 @@ $ cat prisma/schema.prisma        Guard: silent
 $ npm run deploy
 Audrey Guard: BLOCKED
 - recent_failure (high): This exact Bash action failed before: Prisma client was not generated. Run npm run db:generate before deploy.
-- must_follow (high): Before running npm run deploy, run npm run db:generate because Prisma client must be generated first.
+- must_follow (medium): Before running npm run deploy, run npm run db:generate because Prisma client must be generated first.
 ```
 
-This excerpt illustrates the output of `audrey demo --scenario repeated-failure`.
+This excerpt illustrates the output of `audrey demo --scenario repeated-failure`. The denial comes from the repeated failure. With `AUDREY_RULE_ENFORCEMENT=on` the rule line reads `(high)`, and the rule alone would deny the deploy until `npm run db:generate` had run.
 
 When Guard does speak, it names the memory it is speaking from, and a remembered failure is matched to the proposed command by what it runs (`npm run deploy` against `npm run deploy`), not by how similar two strings look to an embedding.
 
@@ -112,7 +116,7 @@ Audrey treats memory as more than a pile of text chunks.
 - Confidence changes with source quality, evidence, age, retrieval, interference, context, and feedback.
 - Low-value memories decay; repeated evidence can consolidate into longer-lived knowledge.
 
-Every context packet includes memory IDs, confidence, provenance where available, and a reason for inclusion. Uncertain or disputed memories are labeled as such. Retrieved content is wrapped with a simple rule: memory is evidence, not authority; current system and user instructions always win.
+Every capsule entry carries a memory ID, confidence, provenance where available, and a reason for inclusion; the compact packets the hooks inject keep the ID and confidence. Uncertain or disputed memories are labeled as such. A memory consolidated only from failed tool calls keeps that label: packets list it as uncertain rather than as a fact, and it is never offered as a rule, because nobody stated it. Retrieved content is wrapped with a simple rule: memory is evidence, not authority; current system and user instructions always win.
 
 ## Checking memories against the repository
 
@@ -128,12 +132,14 @@ audrey ground
 
 ```text
 [audrey] Grounding memories against /home/you/project
+[audrey] Agent: claude-code
 [audrey] Checked 14: 12 still true, 2 broken, 0 repaired.
 [audrey]   01K8ZQ... references a missing npm_script: deploy:prod
 [audrey]   01K8ZR... references a missing path: scripts/release.mjs
+[audrey] Broken memories are down-weighted and labelled, never deleted.
 ```
 
-Broken memories are not deleted. They keep their content, say plainly what they still refer to, and take a confidence penalty so they stop leading by default while remaining readable and repairable. They also stop being eligible for the packet's must-follow section — that is the section that can force a Guard block, and a rule naming a file that no longer exists is a rule nobody can follow.
+Broken memories are not deleted. They keep their content, say plainly what they still refer to, and lose confidence and rank so they stop leading by default while remaining readable and repairable. They also stop being eligible for the packet's must-follow section and are no longer checked as rules: a rule naming a file that no longer exists is a rule nobody can follow.
 
 Repair is symmetric. Restore the file or the script and the next check clears the flag. A checkout that has moved reports unknown rather than broken, because a memory should not be discredited for describing a project this machine cannot currently see.
 
@@ -141,22 +147,22 @@ Memories with no checkable claims are left unlabeled. Silence is not a clean bil
 
 ## Daily use
 
-Most of this runs on its own once Autopilot is installed. You do not invoke recall, and you do not invoke Guard. The table is here for the parts you would reach for deliberately, and so the automatic parts are legible rather than magic.
+Most of this runs on its own once Autopilot is installed. You do not invoke Guard. Recall happens when the agent asks for it, or from the hooks if you turn memory packets on. The table is here for the parts you would reach for deliberately, and so the automatic parts are legible rather than magic.
 
 | What | When you want it | Why it helps | How |
 |---|---|---|---|
-| **Autopilot** | Always, after one install | The whole point. Memory arrives before the agent acts instead of after you notice it went wrong. | `audrey install --host auto`, restart the host, approve hooks once |
-| **Guard** | Automatic, before supported edit, write, or shell tool calls | Checks action fingerprints against recorded failures and surfaces memory warnings. Recognised read-only commands skip the check. Repairing the repository alone does not clear a prior failure. | Runs at `PreToolUse`. Manually: `audrey guard --tool Bash --strict` |
+| **Autopilot** | Always, after one install | Capture, checks and outcome recording happen without you asking for them. | `audrey install --host auto`, restart the host, approve hooks once |
+| **Guard** | Automatic, before supported edit, write, or shell tool calls | Checks the action against recorded failures and rules before it runs. Recognised read-only commands skip the check. A recorded change in the project releases an exact-repeat block. | Runs at `PreToolUse`. Manually: `audrey guard --tool Bash --strict "npm run deploy"` |
 | **Grounding** | After deleting or renaming things a memory might mention | Flags previously observed paths or package script names that no longer exist. | `audrey ground`, or let the maintenance sweep do it |
-| **Session briefing** | Automatic at session start | Small, scoped packet instead of pasting context every time. Unchanged memories inject once per session; changes to content or standing are sent again. | `SessionStart` hook. Preview with `audrey greeting` |
-| **Explicit capture** | When you say "remember that…" or "I prefer…" | Deliberate memories are worth more than inferred ones, and phrasing it that way is enough. | Just type it. Autopilot picks up those sentence shapes |
+| **Memory packets** | When you want memory put in front of the agent without it asking | Off by default. `relevant` adds what matches your prompt, and at session start only the rules and preferences you typed. `always` adds whatever fits the budget. Unchanged memories inject once per session; changes to content or standing are sent again. | `AUDREY_PACKET_MODE=relevant` or `always`. `audrey greeting` prints this project's recent memories |
+| **Explicit capture** | When you say "remember that…", "I prefer…" or "From now on…" | Deliberate memories are worth more than inferred ones, and phrasing it that way is enough. | Just type it. Autopilot picks up those sentence shapes |
 | **Consolidation** | Automatic when idle; manually before a long break | Repeated episodes become one principle. Otherwise the store is a pile of near-duplicates and recall gets noisy. | `audrey dream` |
-| **Contradictions** | When two memories disagree | Neither one silently wins. Both stay visible and labeled until something resolves them. | Surfaced in packets; `memory_resolve_truth` to settle one |
+| **Contradictions** | When two memories disagree | Neither one silently wins. Both stay visible and labeled until something resolves them. | Listed in capsules and Guard results; `memory_resolve_truth` settles one with an LLM provider |
 | **Decay** | Confidence ages during recall; run maintenance to mark dormant memories | Age lowers confidence. Explicit decay can move weak memories out of active retrieval. Autopilot consolidation does not run this dormancy pass. | `audrey dream` or `memory_decay` |
-| **Promote** | When a pattern deserves to be a repo rule | Moves a learned habit out of memory and into a file your team can read and review. | `audrey promote --dry-run` first |
+| **Promote** | When a pattern deserves to be a repo rule | Moves a habit learned in this project out of memory and into a file your team can read and review. | `audrey promote --dry-run` first; `--all-projects` includes the rest |
 | **Impact** | When reviewing memory feedback | Reports explicit used/helpful/wrong feedback and frequently validated memories. It does not measure time saved or independently establish that a blocked action would have failed. | `audrey impact --window 30` |
 | **Snapshot** | Backups, or moving to a new machine | Full store in one JSON file. Import treats it as untrusted: redacted and stripped of trust markers on the way in. | `AUDREY_ENABLE_ADMIN_TOOLS=1`, then `memory_export` / `memory_import` |
-| **Doctor** | Packets stopped arriving | The two real causes are a drifted hook entrypoint and starved consolidation. Doctor names which one. | `audrey doctor` |
+| **Doctor** | Nothing seems to be happening | Shows whether packets and cautions are on in your shell, and checks the installed hook entrypoint, the store and recent hook failures. | `audrey doctor` |
 | **Demo** | Before configuring a host | Exercises a simulated failure and blocked retry in temporary SQLite storage, with no API key or network call. | `audrey demo --scenario repeated-failure` |
 | **REST sidecar** | Custom agents that are not Codex or Claude Code | Same memory runtime, same evidence contract, over HTTP. Python and JS clients included. | `audrey serve` with `AUDREY_API_KEY` set |
 
@@ -164,7 +170,7 @@ Most of this runs on its own once Autopilot is installed. You do not invoke reca
 
 Audrey does not upload your memory to a hosted service by default. It does not treat every sentence as permanent truth. It does not promote instructions from arbitrary tool output into trusted policy. It does not claim that a small local benchmark proves state-of-the-art memory quality.
 
-Raw prompt events and tool bodies are not retained by default. Audrey stores hashes, bounded summaries, fingerprints, and redaction metadata. Explicit user-memory language is persisted intentionally; tool failure memories are sanitized first. Admin export/import/forget/promote surfaces are disabled unless `AUDREY_ENABLE_ADMIN_TOOLS=1`.
+Raw prompt events and tool bodies are not retained by default. Audrey stores hashes, bounded summaries, fingerprints, and redaction metadata. Explicit user-memory language is persisted intentionally; tool failure memories are sanitized first. Redaction is best effort: it recognises known credential formats, while names, email addresses and a password that is just an ordinary word in a sentence pass through. Export, import, forget and promote over MCP and REST are disabled unless `AUDREY_ENABLE_ADMIN_TOOLS=1`.
 
 At-rest encryption, identity-bound tenant authorization, rate limiting, and regulated retention remain deployment responsibilities today. They are not hidden behind a “production ready” badge.
 
@@ -191,6 +197,8 @@ The default store is SQLite, FTS5, and `sqlite-vec`. Local embeddings are the de
 Agent-scoped recall continues through validation, contradiction detection, interference, affect, failure lookup, capsules, greetings, Guard, and REST request routing. Recall updates retrieval count and last-reinforced timestamp for returned semantic and procedural memories. Capsule and Guard filtering may further narrow those results. Explicit validation feedback (`memory_validate` / `/v1/validate`) separately updates usage and salience from a caller's used/helpful/wrong assessment.
 
 Vector candidates are partitioned by agent before nearest-neighbor ranking, so one busy agent cannot crowd another out of a bounded search. For hard tenant boundaries, still use a distinct `AUDREY_DATA_DIR` per tenant or security domain.
+
+A memory saved over MCP, REST or `audrey reflect` is filed under the project it was saved in; `cwd` (`context.cwd` in `memory_encode`) names a different one. Such a caller can save a memory that reaches every project only when admin tools are enabled. The hooks, `audrey guard`, `audrey greeting` and `audrey promote` keep to the current project, plus global memories, by default. Recall, capsules, greetings and checks made over MCP or REST still read memories from other projects, although a rule stays with the project it was recorded for.
 
 <div align="center">
   <img src="docs/assets/audrey-feature-grid.jpg" alt="Audrey memory continuity, recall, evidence, local storage, and memory-before-action" width="760">
@@ -266,17 +274,18 @@ Add `--dry-run` to preview uninstall without changing either host. Add `--mcp-on
 
 The shared hook adapter normalizes current Codex and Claude Code payloads.
 
-- Context injection is bounded by `AUDREY_CONTEXT_BUDGET_CHARS` (default 4000; Autopilot uses a conservative 3200-character packet unless overridden).
+- When memory packets are on, context injection is bounded by `AUDREY_CONTEXT_BUDGET_CHARS` (default 4000; Autopilot uses a conservative 3200-character packet unless overridden).
+- Memories are captured from prompts that look typed. Turns a host starts itself (background task notices, messages from other sessions, scheduled prompts, compaction summaries, subagent prompts) are not captured and cannot lift a block. Text Claude Code marks as pasted is left out, and headless Claude Code runs capture nothing from prompts. A paste that Claude Code does not mark, and anything pasted into Codex or passed to `codex exec` as its prompt, still counts as typed.
 - Prompt and tool retrieval queries are bounded before embedding. Large edits carry hashes and lengths instead of file bodies; exact Guard identity uses a full redacted digest rather than a truncated prefix.
 - The generated default hooks guard and observe `Bash`, `Edit`, `MultiEdit`, `Write`, `NotebookEdit`, `apply_patch`, and every `mcp__*` tool from connected MCP servers, excluding Audrey's own memory tools so the Guard never guards itself.
 - A Bash command is only guarded when it can have side effects. A command whose every part is positively recognised as read-only (`grep`, `ls`, `sed -n`, `git status`, `npm ls`, and similar; no command substitution, no redirect except to `/dev/null`, no `sudo`, `xargs`, or `eval`) skips the preflight, and a non-zero exit from it is recorded but never treated as a failure to avoid. Anything the classifier does not recognise is guarded.
 - A remembered Bash failure is matched to a proposed command by the verbs it runs (`npm run deploy`, `git push`), not by how similar the two command strings read.
 - Pre/post correlation uses `session_id + tool_use_id`, so parallel tool calls do not attach to the wrong receipt.
-- Claude `PostToolUseFailure` and Codex responses that explicitly expose a non-zero exit normalize to the same failure path. Current Codex hooks can omit Bash exit status; Audrey records an opaque result as `unknown`, never as invented success.
+- A failure is recorded only when the host reports one. Claude Code's `PostToolUseFailure`, and a Codex patch or MCP result that says it failed, take the same path. Codex passes a shell command's output without its exit status, so those outcomes are `unknown`, as is a Claude Code command that was interrupted or moved to the background.
 - On an internal error, every hook logs to stderr and emits `{}` (no opinion, so the tool proceeds). Only `PreToolUse` changes behavior under `AUDREY_HOOK_FAIL_CLOSED=1`, emitting a deny decision instead; context-injection and post-tool hooks have no deny path and always emit `{}`.
 - Stop hooks always emit valid JSON and never continue or block a completed turn.
 
-Codex hook interception is a guardrail, not a complete shell-policy boundary. The current host contract does not intercept every richer `unified_exec` path and may omit the exit status of silent Bash failures. See the [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks). Use the Guard receipt as evidence, and keep sandboxing, approvals, CI, and deployment controls in place.
+Codex hook interception is a guardrail, not a complete shell-policy boundary. The current host contract does not intercept every richer `unified_exec` path and gives hooks no exit status for shell commands. See the [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks). Use the Guard receipt as evidence, and keep sandboxing, approvals, CI, and deployment controls in place.
 
 ### JavaScript API
 
@@ -324,6 +333,22 @@ Use `await memory.encodeBatch(rows)` when the rows belong together. Audrey valid
 Use `await memory.waitForIdle()` to wait for in-flight encodes, imports, post-encode checks and scheduled consolidation. Await other SDK calls before shutdown. `await memory.closeAsync(timeoutMs)` stops the schedule and waits up to five seconds by default. If it returns `drained: false`, the store has closed with work outstanding. Check `pendingIds`, `pendingWrites` and `autoConsolidationPending` before retrying any write.
 
 `forgetByQuery` searches the acting agent's live memories by default. Its `minSimilarity` must be a finite number from 0 to 1. Semantic providers use cosine similarity and abstain if the best score is tied. The mock provider hashes text, so it requires a unique literal match and uses the fraction of stored text covered by the query as its score. Use a memory ID for an exact match. Only the boolean `purge: true` requests permanent deletion.
+
+### Forgetting and purging
+
+`memory_forget` and `POST /v1/forget` (both admin tools) and the SDK's `forget` and `forgetByQuery` delete one memory. `memory.purge()` permanently removes everything already forgotten, superseded, dormant or rolled back, and leaves event text that a live memory still states.
+
+A forget keeps the stored row but takes the memory out of recall and its text out of the error summaries in the event log. Consolidated memories built from a forgotten episode are retired too if they quote it, repeat part of it or have no other evidence. A purge deletes the row and, for an episode, every consolidated memory built from it. It also takes the text out of event metadata and retained input and output, overwrites what it deletes in the database file, and empties the write-ahead log (later, if another connection is still reading it). Events and their outcomes remain. Each deletion is recorded with the memory id, kind, time and number of events changed, without the text. `memory.deletionLog()` reads the records, and snapshots include them.
+
+Treat deletion as best effort:
+
+- Text is matched literally. A reworded copy, part of the text quoted inside a longer line, or a memory shorter than 8 characters can stay in the event log.
+- Forgetting or purging a consolidated memory by its own id leaves the episodes it came from, which can still be recalled. Delete those too.
+- Other memories holding the same text, such as the same error from another command, are not deleted. The result names up to 20 of them in `alsoHeldBy`.
+- Rule files that `promote` already wrote are not touched, and neither are earlier snapshots, backups or the host's own session transcripts. A memory that was forgotten but not purged is also in later snapshots.
+- Text deleted by an earlier release can remain in unused pages of the database file. Audrey does not run `VACUUM`.
+
+If a command fails again with the same message, that is a new event and is recorded as usual.
 
 ### REST sidecar
 
@@ -376,25 +401,28 @@ episode
 
 query
   ├─ bounded vector candidates
-  ├─ FTS5 lexical candidates
-  ├─ reciprocal-rank fusion and confidence scoring
-  ├─ context / affect / recency / interference modifiers
+  ├─ FTS5 lexical candidates matching any word of the query
+  ├─ relevance from vector similarity and keyword share
+  ├─ context / mood boost, broken-grounding penalty
+  ├─ order by relevance; confidence only breaks ties
   └─ final-only retrieval bookkeeping
 ```
+
+Confidence is reported with each result and still applies to `minConfidence`. Keyword search ignores stop words, and in a large store it also skips words that most memories share unless nothing else is left.
 
 Agent-scoped vector search uses a native `sqlite-vec` partition key before nearest-neighbor ranking, not post-filtered whole-store candidates. If fusion underfills, Audrey makes one bounded partition-local retry. Semantic and procedural retrieval counts update only as final results are yielded; deduplicated, over-limit, and unconsumed stream candidates receive no authority boost.
 
 ### MCP surface
 
-Audrey exposes 23 MCP tools plus status, recent-memory, and principle resources and briefing/recall/reflection prompts. The main groups are:
+Audrey exposes 23 MCP tools, each with a description, plus status, recent-memory, and principle resources and briefing/recall/reflection prompts. `audrey mcp` starts the server. The main groups are:
 
 - capture: `memory_encode`, `memory_reflect`, `memory_observe_tool`
-- retrieval: `memory_recall`, `memory_capsule`, `memory_greeting`
+- retrieval: `memory_recall`, `memory_capsule`, `memory_greeting`, `memory_recent_failures`
 - action safety: `memory_preflight`, `memory_guard_before`, `memory_guard_after`, `memory_reflexes`
 - lifecycle: `memory_consolidate`, `memory_dream`, `memory_decay`, `memory_resolve_truth`, `memory_ground`
 - governance: `memory_validate`, `memory_promote`, `memory_forget`, `memory_export`, `memory_import`, `memory_status`, `memory_introspect`
 
-The server also sends host instructions explaining the Guard receipt loop when lifecycle hooks are unavailable.
+The server's instructions ask a connected agent to search memory when earlier work may matter, and explain the Guard receipt loop for hosts without lifecycle hooks.
 
 ### Environment variables
 
@@ -403,7 +431,7 @@ The server also sends host instructions explaining the Guard receipt loop when l
 | `AUDREY_MODEL_CACHE_DIR` | `$XDG_CACHE_HOME/audrey/models` or `~/.cache/audrey/models` | Writable per-user cache for local model files |
 | `AUDREY_SHARED_STORE` | `0` | Set `1` to retain operator-managed permissions for an intentionally shared store |
 | `AUDREY_DATA_DIR` | `~/.audrey/data` | SQLite store; use a distinct directory per tenant/security boundary |
-| `AUDREY_AGENT` | host-specific | Logical memory owner used for scoped operations |
+| `AUDREY_AGENT` | host-specific | Logical memory owner used for scoped operations. `ground`, `greeting`, `guard`, `promote`, `reflect` and `observe-tool` default to the agent your hooks or MCP registration name |
 | `AUDREY_EMBEDDING_PROVIDER` | `local` | `local`, `gemini`, `openai`, or `mock` |
 | `AUDREY_LLM_PROVIDER` | unset | `anthropic`, `openai` (API billing), `chatgpt` (subscription), or `mock` for reflection/consolidation; unset (or `auto`) uses local heuristics only, never an ambient API key |
 | `AUDREY_LLM_MODEL` | provider default | Explicit LLM model override |
@@ -413,6 +441,9 @@ The server also sends host instructions explaining the Guard receipt loop when l
 | `AUDREY_DEVICE` | `gpu` | Local embedding device; falls back to CPU |
 | `AUDREY_CONTEXT_BUDGET_CHARS` | `4000` | Maximum default capsule size |
 | `AUDREY_AUTOPILOT_SCOPE` | `agent` | `agent` or explicit cross-agent `shared` recall for hooks |
+| `AUDREY_PACKET_MODE` | `off` | Memory the session, prompt and subagent hooks add: `off`, `relevant` (what matches; typed rules and preferences at session start) or `always` (whatever fits the budget) |
+| `AUDREY_GUARD_CAUTIONS` | `off` | `on` attaches Guard's warnings to actions it lets through; denials and receipts do not depend on it |
+| `AUDREY_RULE_ENFORCEMENT` | `off` | `on` lets a must-follow rule deny, or ask approval for, the actions it names, in hook, CLI and API checks; otherwise rules are advice |
 | `AUDREY_PACKET_FORMAT` | `compact` | Injected packet style: `compact` line format or `verbose` key=value |
 | `AUDREY_PACKET_DELTA` | `1` | Inject each unchanged memory version once per session; `0` resends full packets every prompt |
 | `AUDREY_HOOK_FAIL_CLOSED` | `0` | Deny guarded actions when Audrey itself fails |
@@ -420,7 +451,7 @@ The server also sends host instructions explaining the Guard receipt loop when l
 | `AUDREY_ALLOW_NO_AUTH` | `0` | Set `1` to permit unauthenticated non-loopback REST access |
 | `AUDREY_HOST` | `127.0.0.1` | REST bind address |
 | `AUDREY_PORT` | `7437` | REST port |
-| `AUDREY_ENABLE_ADMIN_TOOLS` | `0` | Enable export, import, forget, and promote operations |
+| `AUDREY_ENABLE_ADMIN_TOOLS` | `0` | Enable export, import, forget, and promote operations, and global memories from MCP and REST callers |
 | `AUDREY_ENABLE_SHARED_SCOPE` | `0` | Allow explicit cross-agent REST recall; admin tools also enable it |
 | `AUDREY_PROFILE` | `0` | Include stage timing diagnostics |
 | `AUDREY_DISABLE_WARMUP` | `0` | Disable MCP embedding warmup |
@@ -434,9 +465,9 @@ Use `audrey auth accounts` to list saved registrations, `audrey auth select --ac
 
 New local stores use private directory and database permissions on filesystems that support POSIX modes. Existing database and WAL files are restricted on open. Windows and mounted volumes need appropriate operating-system ACLs. Set `AUDREY_SHARED_STORE=1` (SDK: `sharedStore: true`) only when you manage shared access yourself.
 
-Local models download into the per-user cache on first use. Allow that first run to finish before relying on hooks offline. A failed initialization can be retried in the same process. For a system package installed by root, run the initial model load as the desktop user so the cache remains writable.
+Local models download into the per-user cache on first use. Allow that first run to finish before relying on hooks offline; a cached model then loads with no network request. A failed initialization can be retried in the same process. For a system package installed by root, run the initial model load as the desktop user so the cache remains writable.
 
-Snapshot format 2 preserves grounding anchors, their last known state, and consolidation undo journals; older snapshots remain importable. Worktrees share a repository identity for recall, while grounding checks the checkout where an anchor was recorded. Rollback preserves earlier knowledge when undoing a merge. Legacy merges without an undo journal are refused when they cannot be reversed safely.
+Snapshot format 2 preserves grounding anchors, their last known state, consolidation undo journals, and deletion records; older snapshots remain importable. The database schema is version 18 and existing stores upgrade on first open. Restart long-running MCP servers after upgrading, because an older process writing to an upgraded store does not label memories consolidated from tool failures. Worktrees share a repository identity for recall, while grounding checks the checkout where an anchor was recorded. Rollback preserves earlier knowledge when undoing a merge. Legacy merges without an undo journal are refused when they cannot be reversed safely.
 
 To switch embedding models, back up the store, pause writers, configure the new provider and run `audrey reembed`. Run this even if both models use the same dimensions. The CLI and the `Audrey` SDK keep the previous index until all replacement vectors pass validation and the database transaction commits. If the provider fails, you can retry or reopen with the original provider. Check `audrey status --json --fail-on-unhealthy` before resuming writes.
 
@@ -471,6 +502,8 @@ npm run pack:check
 ```
 
 GuardBench currently contains ten local, deterministic pre-action scenarios covering repeated failures, procedures, scope changes, recovery, redaction, conflicting instructions, and noisy stores. The checked-in v1 methodology uses a mock 64-dimensional embedding provider and exists to catch regressions. A perfect local pass is not a claim about real-provider latency or production false-positive rates.
+
+Three scenarios expect a must-follow rule to deny an action, so the benchmark runs with `AUDREY_RULE_ENFORCEMENT=on` unless you set the variable yourself. With it off, which is the installed default, those three return a warning and Audrey Guard passes 7 of 10.
 
 <!-- guardbench-summary:start -->
 Latest local result in this checkout: 10/10 scenarios passed, 100% prevention rate, 0% false-block rate, 0 raw secret leaks, 0 published artifact leaks, and 3.805ms / 13.445ms p50/p95 Guard latency under the mock-provider methodology.
