@@ -94,6 +94,7 @@ describe('audrey rules', () => {
         encoding: 'utf8',
         env: {
           ...process.env,
+          NODE_NO_WARNINGS: '1',
           AUDREY_DATA_DIR: resolve(TEST_DIR),
           AUDREY_EMBEDDING_PROVIDER: 'local',
           AUDREY_ENABLE_ADMIN_TOOLS: '',
@@ -106,9 +107,12 @@ describe('audrey rules', () => {
     expect(refused.stderr).toMatch(/needs a person at a terminal/);
     expect(rules()).toContain(id);
 
-    const allowed = run({ AUDREY_ENABLE_ADMIN_TOOLS: '1' });
-    expect([allowed.status, allowed.stderr]).toEqual([0, '']);
-    expect(rules()).not.toContain(id);
+    // Nor does a setting the agent can give its own process stand in for one.
+    const stillRefused = run({ AUDREY_ENABLE_ADMIN_TOOLS: '1' });
+    expect(stillRefused.status).toBe(1);
+    expect(stillRefused.stderr).toMatch(/needs a person at a terminal/);
+    expect(stillRefused.stderr).not.toMatch(/AUDREY_/);
+    expect(rules()).toContain(id);
     // Opening the store for this must not resize its vector index.
     expect(readStoredDimensions(TEST_DIR)).toBe(8);
   });

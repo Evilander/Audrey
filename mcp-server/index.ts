@@ -4964,7 +4964,7 @@ async function rulesCli(): Promise<void> {
   try {
     const output = rulesCommand(audrey, process.argv.slice(3), {
       cwd: process.cwd(),
-      canRemove: process.stdin.isTTY === true || isAdminToolsEnabled(process.env),
+      canRemove: process.stdin.isTTY === true,
     });
     process.stdout.write(`${output}\n`);
   } finally {
@@ -5107,6 +5107,7 @@ Environment:
   AUDREY_AUTOPILOT_SCOPE        agent | shared (default: agent)
   AUDREY_PACKET_MODE            off | relevant | always: memory the hooks add to the context (default: off)
   AUDREY_GUARD_CAUTIONS=on      Attach Guard's warnings to actions it lets through (default: off)
+  AUDREY_RULE_ENFORCEMENT=on    Let a must-follow rule deny the actions it names (default: off, rules are advice)
   AUDREY_HOOK_FAIL_CLOSED=1     Deny guarded actions when Audrey itself fails
   AUDREY_ENABLE_ADMIN_TOOLS=1   Enable export, import, and forget tools/routes, and global memories
   AUDREY_ENABLE_SHARED_SCOPE=1  Allow explicit cross-agent REST recall
