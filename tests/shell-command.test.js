@@ -113,7 +113,7 @@ const READ_ONLY = [
   'tasklist | findstr node',
   'env -C /tmp grep foo file',
   'env -i grep foo file',
-  'env -u PATH grep foo file',
+  'env -u NODE_OPTIONS grep foo file',
   'env --chdir=/tmp grep foo file',
   'nice -n 5 grep foo file',
   'nice -5 grep foo file',

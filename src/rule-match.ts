@@ -666,7 +666,7 @@ export function commandOperations(action: RuleAction): string[] {
 /** Whether the shell classifier recognises the whole action as read-only. */
 export function isReadOnlyShellAction(action: RuleAction): boolean {
   if (!SHELL_TOOLS.has(action.tool?.toLowerCase() ?? '')) return false;
-  return profileShellCommand(action.command ?? action.action).readOnly;
+  return profileShellCommand(action.command ?? action.action, { tool: action.tool }).readOnly;
 }
 
 /** Projects the files of an edit belong to, which need not be where the agent stands. */
